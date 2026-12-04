@@ -7,17 +7,17 @@ burn-in and 3 timed runs (1 when the burn-in exceeds 60 s) and prints one
 (keyed by config, T, tool; later runs replace earlier ones) and the whole CSV is
 rendered into ``RESULTS.md``.
 
-Gates (plan 8.5). Stata: PASS iff the fereg median is below the median of every
-competitor that finished; a competitor timeout counts as slower when fereg
+Gates (plan 8.5). Stata: PASS iff the fixreg median is below the median of every
+competitor that finished; a competitor timeout counts as slower when fixreg
 finished. Competitor errors are excluded from the comparison and shown as such.
-The fereg Python (``fereg_py``) and R (``fereg_r``) packages have their own gates
+The fixreg Python (``fixreg_py``) and R (``fixreg_r``) packages have their own gates
 with the same rule against fixest, pyfixest MAP and pyfixest LSMR (LANG_GATES);
 they never enter the Stata gate.
 
 Examples:
   uv run python run.py --grid smoke --tools reghdfe,fixest
   uv run python run.py --grid gate --groups G1,G4 --threads 16
-  uv run python run.py --grid gate --tools fereg_py,fereg_r --missing
+  uv run python run.py --grid gate --tools fixreg_py,fixreg_r --missing
   uv run python run.py --report-only
 """
 
@@ -48,25 +48,25 @@ RAW_DIR = RESULTS_DIR / "raw"
 RESULTS_CSV = RESULTS_DIR / "results.csv"
 RESULTS_MD = HERE / "RESULTS.md"
 
-ALL_TOOLS = ["fereg", "reghdfe", "ivreghdfe", "ppmlhdfe", "xhdfe", "fixest", "pyfixest_map", "pyfixest_lsmr",
-             "fereg_py", "fereg_r"]
-STATA_TOOLS = {"fereg", "reghdfe", "ivreghdfe", "ppmlhdfe", "xhdfe"}
-R_TOOLS = {"fixest": "run_fixest.R", "fereg_r": "run_fereg.R"}  # tool -> Rscript runner (CSV input)
-# Tools per group of the Stata gate (plan 8.4 table); fereg is the candidate in every group.
+ALL_TOOLS = ["fixreg", "reghdfe", "ivreghdfe", "ppmlhdfe", "xhdfe", "fixest", "pyfixest_map", "pyfixest_lsmr",
+             "fixreg_py", "fixreg_r"]
+STATA_TOOLS = {"fixreg", "reghdfe", "ivreghdfe", "ppmlhdfe", "xhdfe"}
+R_TOOLS = {"fixest": "run_fixest.R", "fixreg_r": "run_fixreg.R"}  # tool -> Rscript runner (CSV input)
+# Tools per group of the Stata gate (plan 8.4 table); fixreg is the candidate in every group.
 GROUP_TOOLS = {
-    "G1": ["fereg", "reghdfe", "xhdfe", "fixest", "pyfixest_map", "pyfixest_lsmr"],
-    "G2": ["fereg", "reghdfe", "xhdfe", "fixest", "pyfixest_map", "pyfixest_lsmr"],
-    "G3": ["fereg", "reghdfe", "xhdfe", "fixest", "pyfixest_map", "pyfixest_lsmr"],
-    "G4": ["fereg", "ivreghdfe", "xhdfe", "fixest", "pyfixest_map", "pyfixest_lsmr"],
-    "G5": ["fereg", "ppmlhdfe", "fixest", "pyfixest_map", "pyfixest_lsmr"],
-    "G6": ["fereg", "fixest", "pyfixest_map", "pyfixest_lsmr"],
-    "G7": ["fereg", "reghdfe", "xhdfe", "fixest", "pyfixest_map", "pyfixest_lsmr"],
+    "G1": ["fixreg", "reghdfe", "xhdfe", "fixest", "pyfixest_map", "pyfixest_lsmr"],
+    "G2": ["fixreg", "reghdfe", "xhdfe", "fixest", "pyfixest_map", "pyfixest_lsmr"],
+    "G3": ["fixreg", "reghdfe", "xhdfe", "fixest", "pyfixest_map", "pyfixest_lsmr"],
+    "G4": ["fixreg", "ivreghdfe", "xhdfe", "fixest", "pyfixest_map", "pyfixest_lsmr"],
+    "G5": ["fixreg", "ppmlhdfe", "fixest", "pyfixest_map", "pyfixest_lsmr"],
+    "G6": ["fixreg", "fixest", "pyfixest_map", "pyfixest_lsmr"],
+    "G7": ["fixreg", "reghdfe", "xhdfe", "fixest", "pyfixest_map", "pyfixest_lsmr"],
 }
 # Language-package gates: candidate -> (section title, competitors, coefficient reference).
 # Both packages run in every group (fixest syntax covers IV, Poisson, logit and fe[x] slopes).
 LANG_GATES = {
-    "fereg_py": ("Python package `fereg`", ["pyfixest_map", "pyfixest_lsmr", "fixest"], "fixest"),
-    "fereg_r": ("R package `fereg`", ["fixest", "pyfixest_map", "pyfixest_lsmr"], "fixest"),
+    "fixreg_py": ("Python package `fixreg`", ["pyfixest_map", "pyfixest_lsmr", "fixest"], "fixest"),
+    "fixreg_r": ("R package `fixreg`", ["fixest", "pyfixest_map", "pyfixest_lsmr"], "fixest"),
 }
 GROUP_TITLES = {
     "G1": "G1 OLS (fixest DGP)",
@@ -207,8 +207,8 @@ def stata_command(tool: str, c: Config, threads: int) -> str | None:
     x = " ".join(c.xvars)
     iv = f"({' '.join(c.endog)} = {' '.join(c.inst)})" if c.endog else ""
     vce = _stata_vce(tool, c.vcov)
-    if tool == "fereg":
-        cmd = {"ols": "fereg", "iv": "fereg", "ppml": "feppml", "logit": "felogit"}[c.model]
+    if tool == "fixreg":
+        cmd = {"ols": "fixreg", "iv": "fixreg", "ppml": "fixppml", "logit": "fixlogit"}[c.model]
         return f"{cmd} {c.depvar} {x} {iv}, absorb({absorb}) {vce} threads({threads})"
     if tool == "reghdfe" and c.model == "ols":
         return f"reghdfe {c.depvar} {x}, absorb({absorb}) {vce}"
@@ -319,8 +319,8 @@ def run_job(job: Job, reps: int, timeout: float) -> None:
     else:
         if r_tool:
             argv = ["Rscript", str(HERE / R_TOOLS[job.tool]), f"data={paths['csv']}"]
-        elif job.tool == "fereg_py":
-            argv = [sys.executable, str(HERE / "run_fereg_py.py"), f"data={paths['parquet']}"]
+        elif job.tool == "fixreg_py":
+            argv = [sys.executable, str(HERE / "run_fixreg_py.py"), f"data={paths['parquet']}"]
         else:
             argv = [sys.executable, str(HERE / "run_pyfixest.py"), f"data={paths['parquet']}",
                     f"demeaner={job.tool.split('_', 1)[1]}"]
@@ -412,7 +412,7 @@ def _gap(a: dict, ref: dict) -> float | None:
     return max(abs(a[k] - ref[k]) / max(abs(ref[k]), 1e-300) for k in common)
 
 
-def gate(rows_by_tool: dict[str, dict], cand: str = "fereg", comps: list[str] | None = None) -> tuple[str, str]:
+def gate(rows_by_tool: dict[str, dict], cand: str = "fixreg", comps: list[str] | None = None) -> tuple[str, str]:
     """(ratio cand/best finished competitor, PASS/FAIL/n/a); comps defaults to every other tool of the row."""
     rf = rows_by_tool.get(cand)
     comps_r = {t: r for t, r in rows_by_tool.items() if t != cand and (comps is None or t in comps)}
@@ -485,7 +485,7 @@ def _thin_keys(rows: list[dict], margin: float) -> set[tuple[str, str, str]]:
     for r in rows:
         by_cell.setdefault((r["config"], str(r["threads"])), {})[r["tool"]] = r
         groups[(r["config"], str(r["threads"]))] = r["group"]
-    gates = {"fereg": None} | {c: comps for c, (_, comps, _) in LANG_GATES.items()}
+    gates = {"fixreg": None} | {c: comps for c, (_, comps, _) in LANG_GATES.items()}
     out = set()
     for (cfg, T), byt in by_cell.items():
         for cand, comps in gates.items():
@@ -499,20 +499,20 @@ def _thin_keys(rows: list[dict], margin: float) -> set[tuple[str, str, str]]:
 
 def write_report(rows: list[dict]) -> None:
     lines = [
-        "# fereg benchmark results",
+        "# fixreg benchmark results",
         "",
         f"Generated {datetime.now().isoformat(timespec='seconds')} by `run.py` from `results/results.csv`.",
         "Times are medians of the timed runs in seconds (`ms` = milliseconds); estimation call only, data in memory.",
-        "`ratio` = fereg / fastest finished competitor. Gate: PASS iff fereg is faster than every competitor that",
-        "finished (a competitor timeout counts as slower); `n/a` = fereg not run. `error`/`timeout`/`unsupported`",
+        "`ratio` = fixreg / fastest finished competitor. Gate: PASS iff fixreg is faster than every competitor that",
+        "finished (a competitor timeout counts as slower); `n/a` = fixreg not run. `error`/`timeout`/`unsupported`",
         "cells are explained in results.csv. Coefficient gap: max relative difference over shared non-constant",
-        "coefficients versus fereg (versus fixest when fereg has no result for the row).",
+        "coefficients versus fixreg (versus fixest when fixreg has no result for the row).",
         "",
     ]
     by_group: dict[str, dict[tuple[str, str], dict[str, dict]]] = {}
     for r in rows:
         by_group.setdefault(r["group"], {}).setdefault((r["config"], str(r["threads"])), {})[r["tool"]] = r
-    n_pass, n_fail, _ = _gate_section(lines, by_group, "fereg", None, ["fereg", "fixest"], "##")
+    n_pass, n_fail, _ = _gate_section(lines, by_group, "fixreg", None, ["fixreg", "fixest"], "##")
     summary = [f"**Gate summary:** {n_pass} PASS, {n_fail} FAIL.", ""]
 
     for cand, (title, comps, ref) in LANG_GATES.items():
@@ -523,12 +523,12 @@ def write_report(rows: list[dict]) -> None:
             "",
             f"`ratio` = {cand} / fastest finished competitor among {', '.join(comps)}. Gate: PASS iff {cand} is",
             "faster than every one of them that finished (a timeout counts as slower; errors and `unsupported`",
-            f"are excluded). Coefficient gap: max relative difference versus {ref} (versus the Stata fereg",
+            f"are excluded). Coefficient gap: max relative difference versus {ref} (versus the Stata fixreg",
             f"when {ref} has no coefficients for the row).",
             "",
         ]
         body: list[str] = []
-        p, f, fails = _gate_section(body, by_group, cand, {g: comps for g in GROUP_TOOLS}, [ref, "fereg"], "##")
+        p, f, fails = _gate_section(body, by_group, cand, {g: comps for g in GROUP_TOOLS}, [ref, "fixreg"], "##")
         sec += [f"**{cand} gate summary:** {p} PASS, {f} FAIL.", ""]
         if fails:
             sec += ["FAIL rows:", "", "| group | config | T | ratio |", "|---|---|---:|---:|"]
@@ -553,7 +553,7 @@ def main() -> None:
     ap.add_argument("--dry-run", action="store_true", help="list the jobs without running them")
     ap.add_argument("--missing", action="store_true", help="skip jobs that already have a row in results.csv (resume)")
     ap.add_argument("--thin", type=float, default=None, metavar="MARGIN",
-                    help="re-run only gate candidates (fereg, fereg_py, fereg_r) whose row FAILs or wins by less "
+                    help="re-run only gate candidates (fixreg, fixreg_py, fixreg_r) whose row FAILs or wins by less "
                          "than MARGIN (e.g. 1.2: ratio above 1/1.2); competitors are never selected")
     ap.add_argument("--report-only", action="store_true", help="re-render RESULTS.md from results.csv")
     a = ap.parse_args()

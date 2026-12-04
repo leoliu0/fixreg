@@ -33,13 +33,13 @@ from _bias import (
     models,
 )
 
-import fereg
+import fixreg
 
 ANALYTICAL = [(c, r) for c in models() for r in c["corrections"]]
 
 
 @functools.cache
-def corrected(cid: str, L: int, bias: str) -> fereg.FelogitBiasCorr:
+def corrected(cid: str, L: int, bias: str) -> fixreg.FelogitBiasCorr:
     c = model_case(cid)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -47,7 +47,7 @@ def corrected(cid: str, L: int, bias: str) -> fereg.FelogitBiasCorr:
 
 
 @functools.cache
-def fit_jk(fml: str, name: str) -> fereg.Felogit:
+def fit_jk(fml: str, name: str) -> fixreg.Felogit:
     return fit(fml, name)
 
 
@@ -75,8 +75,8 @@ def test_uncorrected_fit_matches_alpaca(c):
 def test_analytical_matches_alpaca(c, r):
     m = fit_case(c["id"])
     res = corrected(c["id"], r["L"], r["bias"])
-    assert isinstance(res, fereg.FelogitBiasCorr)
-    assert isinstance(res, fereg.Felogit)
+    assert isinstance(res, fixreg.FelogitBiasCorr)
+    assert isinstance(res, fixreg.Felogit)
     assert list(res.coef().index) == c["coef_names"]
     # before the fixed-effect re-solve
     assert_close(res.coef(), r["coef"], RTOL, "corrected coef")
@@ -163,10 +163,10 @@ def test_methods_on_corrected_result():
     buf = io.StringIO()
     with redirect_stdout(buf):
         res.summary()
-        fereg.summary([m, res])
+        fixreg.summary([m, res])
     text = buf.getvalue()
     assert "Bias correction: analytical (L = 1, bias = 'both')" in text
-    tab = fereg.etable([m, res])
+    tab = fixreg.etable([m, res])
     assert isinstance(tab, pd.DataFrame) and tab.shape[1] == 2
     # fixed effects re-estimated at the corrected coefficients: predictions rebuild eta
     eta = res.predict()
@@ -241,7 +241,7 @@ def test_double_jackknife_string_ids():
 def test_subpanel_failure_names_the_subpanel():
     # x3 is zero in the first time half: the ss1 time-half subpanel loses its coefficient
     d = data("classic").assign(x3=lambda df: df["d"] * (df["t"] > 4))
-    m = fereg.feglm("y ~ x1 + x2 + x3 | i + t", d, family="logit", ssc=SSC, **FIT_KW)
+    m = fixreg.feglm("y ~ x1 + x2 + x3 | i + t", d, family="logit", ssc=SSC, **FIT_KW)
     with pytest.raises(ValueError, match=exact(CORE["subpanel_lost"])):
         m.bias_corr(method="jackknife", jackknife="ss1", bias="individual")
 
@@ -272,8 +272,8 @@ def test_multiple_without_permuted_dimension_is_an_error():
         m.bias_corr(method="jackknife", jackknife="ss1", bias="time", multiple=3, split="time", seed=1)
 
 
-# Independent jackknife references: subpanels built here (fereg design 7) and refitted with plain
-# fereg.feglm calls on the subsets of the data.
+# Independent jackknife references: subpanels built here (fixreg design 7) and refitted with plain
+# fixreg.feglm calls on the subsets of the data.
 
 
 def _halves(idx: np.ndarray, m: int) -> tuple[np.ndarray, np.ndarray]:
@@ -298,7 +298,7 @@ def _subfit(d: pd.DataFrame, keep: np.ndarray, fml: str, **kw) -> np.ndarray:
     """Coefficients and APEs (divided by the subpanel's own N*) of a plain fit on ``d[keep]``."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        m = fereg.feglm(fml, d.loc[keep].reset_index(drop=True), family="logit", ssc=SSC, **FIT_KW, **kw)
+        m = fixreg.feglm(fml, d.loc[keep].reset_index(drop=True), family="logit", ssc=SSC, **FIT_KW, **kw)
         return np.concatenate([m.coef().to_numpy(), m.get_apes().coef().to_numpy()])
 
 
@@ -306,7 +306,7 @@ def _mean(fits: list[np.ndarray]) -> np.ndarray:
     return np.mean(fits, axis=0)
 
 
-def _check_combination(res: fereg.FelogitBiasCorr, combined: np.ndarray, what: str) -> None:
+def _check_combination(res: fixreg.FelogitBiasCorr, combined: np.ndarray, what: str) -> None:
     p = len(res.coef())
     assert_close(res.coef(), combined[:p], RTOL, f"{what}: coefficients")
     assert_close(res.get_apes().coef(), combined[p:], RTOL, f"{what}: APEs")
@@ -366,7 +366,7 @@ def test_string_and_categorical_time_id():
     d["t_neg"] = -d["t"]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        m = fereg.feglm(fml, d, family="logit", ssc=SSC, **FIT_KW)
+        m = fixreg.feglm(fml, d, family="logit", ssc=SSC, **FIT_KW)
 
     def jk(time_id):
         return m.bias_corr(method="jackknife", jackknife="ss1", time_id=time_id).coef().to_numpy()
@@ -378,7 +378,7 @@ def test_string_and_categorical_time_id():
     d.loc[3, "t_str"] = None
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        m = fereg.feglm(fml, d, family="logit", ssc=SSC, **FIT_KW)
+        m = fixreg.feglm(fml, d, family="logit", ssc=SSC, **FIT_KW)
     with pytest.raises(ValueError, match="^the time variable has missing values in the estimation sample$"):
         m.bias_corr(method="jackknife", time_id="t_str")
 
@@ -409,7 +409,7 @@ def test_bit_identical_across_threads():
 # Rejected combinations
 # ------------------------------------------------------------------------------------------------
 
-# The core's messages (fereg-core API section 5): identical in R, Python and Stata.
+# The core's messages (fixreg-core API section 5): identical in R, Python and Stata.
 CORE = {
     "no_fe": "bias correction and APEs need fixed effects",
     "slopes": "bias correction and APEs need intercept-only fixed effects (no varying slopes)",

@@ -88,12 +88,12 @@ def compare_multi(ours, theirs, rtol: float = 1e-8) -> None:
 
 
 def assert_same_summary(ours, theirs, capsys) -> None:
-    """``fereg.summary`` prints what ``pyfixest.summary`` prints (rounded to 3 digits)."""
+    """``fixreg.summary`` prints what ``pyfixest.summary`` prints (rounded to 3 digits)."""
     pf.summary(theirs)
     expected = capsys.readouterr().out
-    import fereg
+    import fixreg
 
-    fereg.summary(ours)
+    fixreg.summary(ours)
     got = capsys.readouterr().out
     # pyfixest prints a spurious "sample: None = all" line for unsplit models.
     expected = "\n".join(line for line in expected.splitlines() if line != "sample: None = all")

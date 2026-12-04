@@ -35,39 +35,39 @@ jobs:
         with:
           key: ${{ matrix.os }}
 
-      # fereg-py is a Python extension module (no Rust tests; linking a test binary needs libpython).
+      # fixreg-py is a Python extension module (no Rust tests; linking a test binary needs libpython).
       - name: Rust tests
-        run: cargo test --workspace --release --exclude fereg-py
+        run: cargo test --workspace --release --exclude fixreg-py
 
       - name: Build plugin
         shell: bash
         run: scripts/build_plugin.sh
 
       - name: Expected mock-host results
-        run: cargo run --release -p fereg-core --example mock_expected
+        run: cargo run --release -p fixreg-core --example mock_expected
 
       - name: Exported symbols (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          nm -D --defined-only stata/fereg.plugin | awk '{print $3}' | grep -v '^$' | sort > target/exports.txt
+          nm -D --defined-only stata/fixreg.plugin | awk '{print $3}' | grep -v '^$' | sort > target/exports.txt
           cat target/exports.txt
           grep -qx pginit target/exports.txt
           grep -qx stata_call target/exports.txt
           test "$(wc -l < target/exports.txt)" -eq 2
 
-      - name: fereg.pkg lists every ado and help file (Linux)
+      - name: fixreg.pkg lists every ado and help file (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          diff <(cd stata && ls *.ado *.sthlp | sort) <(awk '$1 == "f" {print $2}' stata/fereg.pkg | sort)
+          diff <(cd stata && ls *.ado *.sthlp | sort) <(awk '$1 == "f" {print $2}' stata/fixreg.pkg | sort)
 
       - name: Mock host (Linux, macOS)
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          cc -O2 -DSYSTEM=OPUNIX -Icrates/fereg-stata/c tests/mockhost/mockhost.c -ldl -o target/mockhost
-          target/mockhost stata/fereg.plugin
+          cc -O2 -DSYSTEM=OPUNIX -Icrates/fixreg-stata/c tests/mockhost/mockhost.c -ldl -o target/mockhost
+          target/mockhost stata/fixreg.plugin
 
       - name: MSVC environment (Windows)
         if: runner.os == 'Windows'
@@ -77,8 +77,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: cmd
         run: |
-          cl /nologo /O2 /DSYSTEM=STWIN32 /Icrates\fereg-stata\c tests\mockhost\mockhost.c /Fe:target\mockhost.exe
-          target\mockhost.exe stata\fereg.plugin
+          cl /nologo /O2 /DSYSTEM=STWIN32 /Icrates\fixreg-stata\c tests\mockhost\mockhost.c /Fe:target\mockhost.exe
+          target\mockhost.exe stata\fixreg.plugin
 
   versions:
     runs-on: ubuntu-24.04
@@ -140,7 +140,7 @@ jobs:
         with:
           packages: any::fixest
 
-      # Run from the repository root so the installed wheel (not python/fereg) is imported.
+      # Run from the repository root so the installed wheel (not python/fixreg) is imported.
       - name: pytest
         run: python -m pytest python/tests -rs
 
@@ -171,36 +171,36 @@ jobs:
         with:
           targets: ${{ runner.os == 'Windows' && 'x86_64-pc-windows-gnu' || '' }}
 
-      - name: Copy fereg-core into the R package
+      - name: Copy fixreg-core into the R package
         run: sh scripts/sync-core.sh
 
-      # The Makevars build in a temporary directory; FEREG_CARGO_TARGET_DIR points cargo at a
+      # The Makevars build in a temporary directory; FIXREG_CARGO_TARGET_DIR points cargo at a
       # cached target directory instead.
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: r/fereg/src/rust -> target
+          workspaces: r/fixreg/src/rust -> target
           key: r
       - name: Cargo target directory
-        run: echo "FEREG_CARGO_TARGET_DIR=$(pwd -W 2>/dev/null || pwd)/r/fereg/src/rust/target" >> "$GITHUB_ENV"
+        run: echo "FIXREG_CARGO_TARGET_DIR=$(pwd -W 2>/dev/null || pwd)/r/fixreg/src/rust/target" >> "$GITHUB_ENV"
 
       - uses: r-lib/actions/setup-r@v2
         with:
           use-public-rspm: true
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
-          working-directory: r/fereg
+          working-directory: r/fixreg
           extra-packages: any::fixest, any::testthat, any::data.table, any::generics
 
       - name: R CMD build
-        run: R CMD build r/fereg
+        run: R CMD build r/fixreg
 
       - name: R CMD check
-        run: R CMD check --no-manual fereg_*.tar.gz
+        run: R CMD check --no-manual fixreg_*.tar.gz
 
       - name: Check log has no WARNING or ERROR; tests ran without skips
         if: always()
         run: |
-          log=fereg.Rcheck/00check.log
+          log=fixreg.Rcheck/00check.log
           test -f "$log"
           status=$(grep '^Status:' "$log" || true)
           echo "$status"
@@ -209,7 +209,7 @@ jobs:
             grep -n -B2 -A12 -E '\.\.\. (WARNING|ERROR)$' "$log" || true
             exit 1
           fi
-          summary=$(grep -h -E '\[ FAIL [0-9]+ \| WARN [0-9]+ \| SKIP [0-9]+ \| PASS [0-9]+ \]' fereg.Rcheck/tests/testthat.Rout* | tail -1)
+          summary=$(grep -h -E '\[ FAIL [0-9]+ \| WARN [0-9]+ \| SKIP [0-9]+ \| PASS [0-9]+ \]' fixreg.Rcheck/tests/testthat.Rout* | tail -1)
           echo "testthat: $summary"
           # Test warnings are not checked: on macOS the CRAN fixest binary (the reference) warns
           # that it has no OpenMP when the tests ask it for 2 threads.
@@ -218,5 +218,5 @@ jobs:
       - name: Installation and test output
         if: failure()
         run: |
-          cat fereg.Rcheck/00install.out || true
-          cat fereg.Rcheck/tests/testthat.Rout* || true
+          cat fixreg.Rcheck/00install.out || true
+          cat fixreg.Rcheck/tests/testthat.Rout* || true

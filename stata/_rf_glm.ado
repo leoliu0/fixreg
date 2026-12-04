@@ -1,11 +1,11 @@
-*! version 0.5.1  fereg: estimation engine shared by feppml (Poisson) and felogit (logit)
-*! Syntax, messages and e() of feppml mirror ppmlhdfe 2.3.3 (Correia, Guimaraes, Zylkin).
+*! version 0.5.1  fixreg: estimation engine shared by fixppml (Poisson) and fixlogit (logit)
+*! Syntax, messages and e() of fixppml mirror ppmlhdfe 2.3.3 (Correia, Guimaraes, Zylkin).
 *
-* Usage (from feppml.ado / felogit.ado):  _rf_glm poisson|logit <command arguments>
+* Usage (from fixppml.ado / fixlogit.ado):  _rf_glm poisson|logit <command arguments>
 program _rf_glm, eclass
 	version 16
 	gettoken family 0 : 0
-	local cmd = cond("`family'" == "poisson", "feppml", "felogit")
+	local cmd = cond("`family'" == "poisson", "fixppml", "fixlogit")
 	local cmdline `"`cmd' `0'"'
 	ereturn clear
 
@@ -51,7 +51,7 @@ program _rf_glm, eclass
 	* tagsep()/zvarname(): ppmlhdfe's options to identify the separated observations (no estimation)
 	local is_tagsep = ("`tagsep'" != "")
 	if ("`family'" == "logit" & "`tagsep'`zvarname'" != "") {
-		di as err "options tagsep() and zvarname() not allowed with felogit"
+		di as err "options tagsep() and zvarname() not allowed with fixlogit"
 		exit 198
 	}
 	if ("`zvarname'" != "" & !`is_tagsep') {
@@ -73,13 +73,13 @@ program _rf_glm, eclass
 	if ("`family'" == "logit") {
 		foreach opt in exposure eform irr guess {
 			if (`"``opt''"' != "") {
-				di as err "option `opt'() not allowed with felogit"
+				di as err "option `opt'() not allowed with fixlogit"
 				exit 198
 			}
 		}
 	}
 	else if ("`or'" != "") {
-		di as err "option or not allowed with feppml (use eform or irr)"
+		di as err "option or not allowed with fixppml (use eform or irr)"
 		exit 198
 	}
 	if !(`tolerance' > 0 & `tolerance' <= 1) {
@@ -151,7 +151,7 @@ program _rf_glm, eclass
 			di as err "d() syntax error"
 			exit 198
 		}
-		local d = cond("`family'" == "poisson", "_ppmlhdfe_d", "_felogit_d")
+		local d = cond("`family'" == "poisson", "_ppmlhdfe_d", "_fixlogit_d")
 		capture drop `d' // destructive, as ppmlhdfe
 	}
 	else if ("`d'" != "") {
@@ -265,7 +265,7 @@ program _rf_glm, eclass
 		exit 198
 	}
 
-	* Bias correction and average partial effects (felogit; logitfe's options): _rf_parse_bc
+	* Bias correction and average partial effects (fixlogit; logitfe's options): _rf_parse_bc
 	_rf_parse_bc, family(`family') `analytical' `jackknife' `ape' `ss1' `ss2' `js' `sj' `jj' `double' ///
 		multiple(`multiple') `individuals' `time' lags(`lags') ibias(`ibias') tbias(`tbias') ///
 		population(`population') `network' weight(`weight') separation(`separation') g(`G') ///
@@ -315,7 +315,7 @@ program _rf_glm, eclass
 // --------------------------------------------------------------------------
 	* touse: if + in + weight. Missing values of the plain model variables (the dependent
 	* variable first), the absorbed factors, the slopes and the cluster variables exclude an
-	* observation in the plugin at -prepare- (protocol), as in fereg.ado. With exposure() or
+	* observation in the plugin at -prepare- (protocol), as in fixreg.ado. With exposure() or
 	* offset() the model and cluster variables are marked out here first, since the exposure
 	* check runs over that sample.
 	if ("`exposure'`offset'" != "") {
@@ -600,11 +600,11 @@ program _rf_glm, eclass
 			capture drop `outvars'
 			exit `rc'
 		}
-		label variable `tagsep' "[feppml: ReLU] Obs. is separated"
+		label variable `tagsep' "[fixppml: ReLU] Obs. is separated"
 		format %1.0f `tagsep'
 		if ("`zvarname'" != "") {
 			mata: _rf_prettify_z("`zvarname'", "`touse'")
-			label variable `zvarname' "[feppml: ReLU] Certificate of separation"
+			label variable `zvarname' "[fixppml: ReLU] Certificate of separation"
 			format %10.2g `zvarname'
 		}
 		if (`verbose' > -1) {
@@ -816,13 +816,13 @@ program _rf_glm, eclass
 	}
 	ereturn local separation `separation'
 	ereturn local predict `cmd'_p
-	ereturn local estat_cmd fereg_estat
+	ereturn local estat_cmd fixreg_estat
 	ereturn local cmdline `"`cmdline'"'
 	local title = cond("`family'" == "poisson", "HDFE {help `cmd'##description:PPML} regression", "HDFE Logistic regression")
 	ereturn local title "`title'"
 	ereturn local chi2type "Wald"
 	* e(vce) and e(vcetype): ppmlhdfe (robust, cluster), logit (oim), reghdfe (dkraay), regress
-	* (hc2, hc3), ivreghdfe's strings for the kernel options; crv3 and conley are fereg's
+	* (hc2, hc3), ivreghdfe's strings for the kernel options; crv3 and conley are fixreg's
 	if (`hac') {
 		_rf_hac_post, hac(1) kernel(`hac_kernel') tvar(`tvar') ivar(`xtivar') robust(`hac_robust') ///
 			clustvar(`clustvar_e') clusters(`clustervars') kiefer(`hac_kiefer') psd(`hac_psd') bwchoice(`_rf_bwchoice')
@@ -944,7 +944,7 @@ program PostScalar, eclass
 end
 
 
-* 2.rep78 -> 2bn.rep78 ; 2.rep78#1b.foreign -> 2bn.rep78#1bn.foreign (as ms_expand_varlist; same as fereg.ado)
+* 2.rep78 -> 2bn.rep78 ; 2.rep78#1b.foreign -> 2bn.rep78#1bn.foreign (as ms_expand_varlist; same as fixreg.ado)
 program AddBN
 	local part `0'
 	local re "^([0-9]+)b?([.LFSD])"

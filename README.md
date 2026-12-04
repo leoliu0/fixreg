@@ -1,12 +1,12 @@
-# fereg
+# fixreg
 
 Fast high-dimensional fixed-effects regressions for Stata, Python and R, on one Rust core.
 
 | Front end | Commands | Reproduces |
 |---|---|---|
-| Stata 16+ | `fereg`, `feppml`, `felogit` | `reghdfe` 6.13.1 / `ivreghdfe` 1.1.4, `ppmlhdfe` 2.3.3, `logit` with FE dummies |
-| Python 3.10+ | `fereg.feols`, `fepois`, `feglm` | `pyfixest` 0.60.0 |
-| R 4.2+ | `fereg::feols`, `fepois`, `feglm` | `fixest` 0.14.2 |
+| Stata 16+ | `fixreg`, `fixppml`, `fixlogit` | `reghdfe` 6.13.1 / `ivreghdfe` 1.1.4, `ppmlhdfe` 2.3.3, `logit` with FE dummies |
+| Python 3.10+ | `fixreg.feols`, `fepois`, `feglm` | `pyfixest` 0.60.0 |
+| R 4.2+ | `fixreg::feols`, `fepois`, `feglm` | `fixest` 0.14.2 |
 
 Each front end follows the syntax, defaults, small-sample corrections and output of the package
 it mirrors, so results match that package's to numerical precision. All three cover OLS, IV/2SLS,
@@ -19,8 +19,8 @@ For fixed-effects logit, all three also correct the incidental-parameter bias (F
 Weidner 2016; for trade networks, Hinz, Stammann and Wanner 2020), analytically or with
 split-panel and delete-one jackknives, and estimate average partial effects (APEs) with their
 standard errors. R and Python follow `alpaca` 0.3.5 (`biasCorr()`, `getAPEs()`), Stata follows
-`logitfe` 3.0.3 (`felogit, analytical`, `jackknife`, `ape`). Where these packages depart from the
-published formulas (for example `logitfe` with `lags()` above 1 or its single-bias jackknives), fereg
+`logitfe` 3.0.3 (`fixlogit, analytical`, `jackknife`, `ape`). Where these packages depart from the
+published formulas (for example `logitfe` with `lags()` above 1 or its single-bias jackknives), fixreg
 uses the formulas, and the help lists every difference.
 
 The solver eliminates the largest fixed effect exactly and solves the remaining system with a
@@ -35,7 +35,7 @@ The data are the fixest/pyfixest benchmark DGPs: panels of individuals × 10 yea
 assigned at random ("simple") or cyclically by row ("difficult", a fixed-effect graph that is
 hard for iterative solvers).
 
-| Model | fereg Stata | fereg Python | fereg R | Stata incumbent | xhdfe | pyfixest | fixest |
+| Model | fixreg Stata | fixreg Python | fixreg R | Stata incumbent | xhdfe | pyfixest | fixest |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | OLS `y ~ x1`, 2 FEs | 0.15 | 0.14 | 0.15 | 11.7 | 0.87 | 1.82 | 0.51 |
 | OLS `y ~ x1`, 3 FEs | 0.29 | 0.24 | 0.25 | 31.4 | 1.93 | 2.61 | 1.27 |
@@ -61,38 +61,38 @@ rerun with `cd bench && uv run python run.py --grid gate`.
 ## Stata
 
 ```stata
-net install fereg, from("https://leoliu0.github.io/fereg/stata") replace
+net install fixreg, from("https://leoliu0.github.io/fixreg/stata") replace
 
-fereg y x1 x2, absorb(firm year) cluster(firm)
-fereg y x1 x2, absorb(firm year) cluster(firm year) wildboot(x1 = 0, bootcluster(firm) reps(999))
-fereg y x1 (x2 = z), absorb(firm year) vce(robust)
-feppml trade dist, absorb(exporter#year importer#year) cluster(pair)
-felogit default x1, absorb(firm year)
+fixreg y x1 x2, absorb(firm year) cluster(firm)
+fixreg y x1 x2, absorb(firm year) cluster(firm year) wildboot(x1 = 0, bootcluster(firm) reps(999))
+fixreg y x1 (x2 = z), absorb(firm year) vce(robust)
+fixppml trade dist, absorb(exporter#year importer#year) cluster(pair)
+fixlogit default x1, absorb(firm year)
 
 xtset firm year
-felogit default x1, absorb(firm year) analytical lags(1)
-felogit default x1, absorb(firm year) jackknife ss2
+fixlogit default x1, absorb(firm year) analytical lags(1)
+fixlogit default x1, absorb(firm year) jackknife ss2
 ```
 
 Binaries are provided for Linux (x86-64), macOS (Apple Silicon and Intel) and Windows (x86-64).
 Variances follow reghdfe and ivreghdfe: `vce(unadjusted)`, `vce(robust)`, `vce(cluster ...)`
 (multiway), reghdfe's Driscoll–Kraay `vce(dkraay #)`, and ivreghdfe's HAC options `bw(#|auto)`,
 `kernel()`, `kiefer`, `dkraay()`, `psd0`/`psda` (Newey–West and the other kernels, within panels on
-`xtset` data). fereg extensions: `vce(hc2)`/`vce(hc3)` (Stata `regress` formulas, exact leverage
+`xtset` data). fixreg extensions: `vce(hc2)`/`vce(hc3)` (Stata `regress` formulas, exact leverage
 with absorbed fixed effects), `vce(crv3 clustvars)` and `vce(conley latvar lonvar, cutoff(#))`.
-`wildboot()` adds wild bootstrap tests, p-values and confidence intervals for `fereg`, `feppml`
-and `felogit` (WCR/WCU with MacKinnon–Nielsen–Webb `11`/`13`/`31`/`33`, heteroskedastic `HC1`/`HC2`/`HC3`,
+`wildboot()` adds wild bootstrap tests, p-values and confidence intervals for `fixreg`, `fixppml`
+and `fixlogit` (WCR/WCU with MacKinnon–Nielsen–Webb `11`/`13`/`31`/`33`, heteroskedastic `HC1`/`HC2`/`HC3`,
 Davidson–MacKinnon WRE for IV and score bootstrap for GLMs/IV), and `vce(bootstrap, ...)`
 adds nonparametric pairs, cluster, and stratified bootstrap with normal, percentile, and
-bias-corrected intervals (`estat bootstrap`). See `help fereg`, `help feppml` and `help felogit`.
-`felogit` adds logitfe's bias corrections and APEs: `analytical`, `jackknife` (`ss1`, `ss2`, `js`,
+bias-corrected intervals (`estat bootstrap`). See `help fixreg`, `help fixppml` and `help fixlogit`.
+`fixlogit` adds logitfe's bias corrections and APEs: `analytical`, `jackknife` (`ss1`, `ss2`, `js`,
 `sj`, `jj`, `double`, `multiple()`), `ape`, `lags()`, `ibias()`, `tbias()`, `population()` and
 `network`.
 
 ## Python
 
 ```sh
-pip install fereg
+pip install fixreg
 ```
 
 Wheels are provided for CPython 3.10–3.14 on Linux (x86-64, aarch64), macOS (Apple Silicon,
@@ -100,28 +100,28 @@ Intel) and Windows (x86-64). Other platforms build from the source distribution,
 Rust.
 
 ```python
-import fereg
+import fixreg
 
-m = fereg.feols("y ~ x1 + x2 | firm + year", data=df, vcov={"CRV1": "firm"})
-iv = fereg.feols("y ~ x1 | firm + year | x2 ~ z", data=df)
-p = fereg.fepois("count ~ x1 | firm + year", data=df, vcov="hetero")
+m = fixreg.feols("y ~ x1 + x2 | firm + year", data=df, vcov={"CRV1": "firm"})
+iv = fixreg.feols("y ~ x1 | firm + year | x2 ~ z", data=df)
+p = fixreg.fepois("count ~ x1 | firm + year", data=df, vcov="hetero")
 m.summary()
 m.wildboottest("x1", reps=999).summary()
-fereg.etable([m, iv, p], type="md")
+fixreg.etable([m, iv, p], type="md")
 m.fixef()
 
-lg = fereg.feglm("default ~ x1 | firm + year", data=df, family="logit")
+lg = fixreg.feglm("default ~ x1 | firm + year", data=df, family="logit")
 bc = lg.bias_corr(L=1)          # or method="jackknife", jackknife="ss2"
 bc.get_apes().summary()
 ```
 
 Data can be pandas or polars. The result classes (`Feols`, `Feiv`, `Fepois`, `Felogit`,
 `FixestMulti`) have pyfixest's methods: `summary`, `tidy`, `coef`, `se`, `tstat`, `pvalue`,
-`confint`, `vcov` (post hoc), `predict`, `resid` and `fixef`; `fereg.etable` and
-`fereg.summary` take lists of models. Variances as in pyfixest: `"iid"`, `"hetero"`/`"HC1"`,
+`confint`, `vcov` (post hoc), `predict`, `resid` and `fixef`; `fixreg.etable` and
+`fixreg.summary` take lists of models. Variances as in pyfixest: `"iid"`, `"hetero"`/`"HC1"`,
 `"HC2"`, `"HC3"`, `{"CRV1": "a+b"}`, `{"CRV3": "a+b"}` (up to four ways), `"NW"` and `"DK"`
 with `vcov_kwargs={"time_id": ..., "panel_id": ..., "lag": ...}`, at estimation or post hoc.
-fereg extensions: HC2/HC3 with fixed effects, CRV3 for IV and logit, Newey–West /
+fixreg extensions: HC2/HC3 with fixed effects, CRV3 for IV and logit, Newey–West /
 Driscoll–Kraay for IV, and fixest's Conley estimator (`vcov="conley"`,
 `vcov_kwargs={"lat": ..., "lon": ..., "cutoff": "100km"}`), and nonparametric pairs, cluster, and
 stratified bootstrap (`vcov="bootstrap"` or `{"bootstrap": "firm"}`, with
@@ -135,17 +135,17 @@ plotting and DiD helpers. `Felogit.bias_corr()` and `Felogit.get_apes()` follow 
 
 ```r
 # Linux, or any R >= 4.2 with Rust (cargo, rustc >= 1.85) installed:
-install.packages("https://github.com/leoliu0/fereg/releases/download/v0.5.1/fereg_0.5.1.tar.gz",
+install.packages("https://github.com/leoliu0/fixreg/releases/download/v0.5.1/fixreg_0.5.1.tar.gz",
                  repos = NULL, type = "source")
 ```
 
-Binaries for R 4.6 on macOS (`fereg_0.5.1_R4.6_macos-arm64.tgz`,
-`fereg_0.5.1_R4.6_macos-x86_64.tgz`) and Windows (`fereg_0.5.1.zip`) are on the
-[release page](https://github.com/leoliu0/fereg/releases/tag/v0.5.1); download one and run
+Binaries for R 4.6 on macOS (`fixreg_0.5.1_R4.6_macos-arm64.tgz`,
+`fixreg_0.5.1_R4.6_macos-x86_64.tgz`) and Windows (`fixreg_0.5.1.zip`) are on the
+[release page](https://github.com/leoliu0/fixreg/releases/tag/v0.5.1); download one and run
 `install.packages("<path to file>", repos = NULL, type = "binary")`.
 
 ```r
-library(fereg)
+library(fixreg)
 
 m  <- feols(y ~ x1 + x2 | firm + year, df, cluster = ~firm)
 iv <- feols(y ~ x1 | firm + year | x2 ~ z, df)
@@ -169,16 +169,16 @@ clustering (`~firm`, `~firm + year`, `"twoway"`), Newey–West (`NW(2) ~ firm + 
 `NW ~ year` for a time series, or `"NW"` with `panel.id = ~firm + year`), Driscoll–Kraay
 (`DK(2) ~ year`), Conley (`conley(100) ~ lat + lon`, `conley("60mi")`) and fixest's request
 objects (`NW()`, `vcov_NW()`, `vcov_conley()`, `vcov_hetero(type = "hc3")`, ...). CRV3
-(`vcov = crv3 ~ firm`, `vcov_crv3()`) is a fereg extension with fixest's cluster correction,
+(`vcov = crv3 ~ firm`, `vcov_crv3()`) is a fixreg extension with fixest's cluster correction,
 nonparametric pairs/cluster/stratified bootstrap (`vcov = "bootstrap"`, `bootstrap(...) ~ firm`,
 `vcov_bootstrap()`, `confint(type = ...)`, `bootstrap_summary()`) is available across OLS, IV,
 Poisson, and logit, and `boottest()` provides wild bootstrap tests and confidence intervals across OLS, IV and GLMs.
 Not implemented: `fixef.rm = "infinite_coef"`, panel operators `l()`/`f()`/`d()`, `mvsw()`, the
 `.[]`/`..ctrl` formula macros, and variances given as functions or matrices. `fixef.tol` and
-`fixef.iter` are the settings of fereg's solver (defaults 1e-8 and 16000), which stops on a
+`fixef.iter` are the settings of fixreg's solver (defaults 1e-8 and 16000), which stops on a
 different criterion than fixest's (defaults 1e-6 and 10000).
 `biasCorr()` and `getAPEs()` take alpaca's arguments and give its numbers; the jackknife options
-(`method = "jackknife"`, `jackknife`, `bias`, `multiple`, `split`) are fereg extensions defined as
+(`method = "jackknife"`, `jackknife`, `bias`, `multiple`, `split`) are fixreg extensions defined as
 in Stata's logitfe.
 
 ## Build from source
@@ -186,11 +186,11 @@ in Stata's logitfe.
 Requires Rust (stable) and a C compiler.
 
 ```sh
-cargo test --workspace --exclude fereg-py --release   # the Rust core and the Stata plugin crate
+cargo test --workspace --exclude fixreg-py --release   # the Rust core and the Stata plugin crate
 scripts/build_plugin.sh        # builds the Stata plugin and copies it to stata/
 scripts/install_local.sh       # installs the ado files and plugin into your PERSONAL ado directory
 cd python && maturin develop --release                # the Python package (needs maturin)
-sh scripts/sync-core.sh && R CMD INSTALL r/fereg      # the R package
+sh scripts/sync-core.sh && R CMD INSTALL r/fixreg      # the R package
 ```
 
 Release steps: [`PUBLISHING.md`](PUBLISHING.md).

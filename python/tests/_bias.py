@@ -16,11 +16,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import fereg
+import fixreg
 
 DATA_DIR = pathlib.Path(__file__).parent / "data"
 
-# Tolerances (fereg design 3.3): everything evaluated at the uncorrected fit or before the
+# Tolerances (fixreg design 3.3): everything evaluated at the uncorrected fit or before the
 # fixed-effect re-solve (coefficients, bias terms, uncorrected APEs) to 1e-8; quantities at the
 # corrected point (after the exact re-solve) to 1e-6. Jackknife combinations amplify the subpanel
 # fits' convergence error by up to N + T, hence 1e-6 for them too.
@@ -33,7 +33,7 @@ RTOL_UNCORR_VCOV = 1e-4
 FIT_KW = {"iwls_tol": 1e-12, "iwls_maxiter": 200, "fixef_tol": 1e-12}
 # alpaca's variances: vcov(type = "hessian") = iid with ssc(k_adj = FALSE); sandwich = hetero and
 # clustered = CRV1, both with ssc(k_adj = FALSE, G_adj = FALSE).
-SSC = fereg.ssc(k_adj=False, G_adj=False)
+SSC = fixreg.ssc(k_adj=False, G_adj=False)
 
 
 @functools.cache
@@ -60,15 +60,15 @@ def jackknife_cases() -> list[dict]:
     return fixtures()["jackknife"]
 
 
-def fit(fml: str, name: str, vcov="iid", nthreads: int | None = None, **kw) -> fereg.Felogit:
+def fit(fml: str, name: str, vcov="iid", nthreads: int | None = None, **kw) -> fixreg.Felogit:
     with warnings.catch_warnings():
         # constant-outcome groups (drops data) warn about separation
         warnings.simplefilter("ignore")
-        return fereg.feglm(fml, data(name), family="logit", vcov=vcov, ssc=SSC, nthreads=nthreads, **{**FIT_KW, **kw})
+        return fixreg.feglm(fml, data(name), family="logit", vcov=vcov, ssc=SSC, nthreads=nthreads, **{**FIT_KW, **kw})
 
 
 @functools.cache
-def fit_case(case_id: str) -> fereg.Felogit:
+def fit_case(case_id: str) -> fixreg.Felogit:
     c = model_case(case_id)
     return fit(c["fml"], c["data"], weights=c.get("weights"), offset=c.get("offset"))
 
@@ -76,7 +76,7 @@ def fit_case(case_id: str) -> fereg.Felogit:
 NO_NPOP = "has no effect without n_pop"
 
 
-def apes_for(m, e: dict, corrected: bool = False, **kw) -> fereg.APEs:
+def apes_for(m, e: dict, corrected: bool = False, **kw) -> fixreg.APEs:
     """``m.get_apes`` for fixture entry ``e``. Without n_pop, ``sampling_fe="unrestricted"`` and
     ``weak_exo=True`` have no effect (both terms are multiplied by 0): they are errors, and the
     expected numbers are those of the defaults. A corrected model takes weak_exo from its

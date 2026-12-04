@@ -52,26 +52,26 @@ jobs:
       - name: Build
         run: |
           . "$HOME/.cargo/env"
-          cargo build --release -p fereg-stata
-          cp target/release/libfereg_stata.so fereg.linux64.plugin
+          cargo build --release -p fixreg-stata
+          cp target/release/libfixreg_stata.so fixreg.linux64.plugin
 
       - name: glibc floor (<= 2.28)
         run: |
-          max=$(objdump -T fereg.linux64.plugin | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          max=$(objdump -T fixreg.linux64.plugin | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
           echo "highest glibc symbol: $max"
           test "$(printf '%s\nGLIBC_2.28\n' "$max" | sort -V | tail -1)" = "GLIBC_2.28"
 
       - name: Mock host
         run: |
           . "$HOME/.cargo/env"
-          cargo run --release -p fereg-core --example mock_expected
-          cc -O2 -DSYSTEM=OPUNIX -Icrates/fereg-stata/c tests/mockhost/mockhost.c -ldl -o target/mockhost
-          target/mockhost ./fereg.linux64.plugin
+          cargo run --release -p fixreg-core --example mock_expected
+          cc -O2 -DSYSTEM=OPUNIX -Icrates/fixreg-stata/c tests/mockhost/mockhost.c -ldl -o target/mockhost
+          target/mockhost ./fixreg.linux64.plugin
 
       - uses: actions/upload-artifact@v4
         with:
           name: plugin-linux
-          path: fereg.linux64.plugin
+          path: fixreg.linux64.plugin
 
   macos:
     needs: version
@@ -85,24 +85,24 @@ jobs:
 
       - name: Build universal plugin
         run: |
-          MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release -p fereg-stata --target aarch64-apple-darwin
-          MACOSX_DEPLOYMENT_TARGET=10.13 cargo build --release -p fereg-stata --target x86_64-apple-darwin
-          lipo -create -output fereg.macos-universal.plugin \
-            target/aarch64-apple-darwin/release/libfereg_stata.dylib \
-            target/x86_64-apple-darwin/release/libfereg_stata.dylib
-          codesign --force -s - fereg.macos-universal.plugin
-          lipo -info fereg.macos-universal.plugin
+          MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release -p fixreg-stata --target aarch64-apple-darwin
+          MACOSX_DEPLOYMENT_TARGET=10.13 cargo build --release -p fixreg-stata --target x86_64-apple-darwin
+          lipo -create -output fixreg.macos-universal.plugin \
+            target/aarch64-apple-darwin/release/libfixreg_stata.dylib \
+            target/x86_64-apple-darwin/release/libfixreg_stata.dylib
+          codesign --force -s - fixreg.macos-universal.plugin
+          lipo -info fixreg.macos-universal.plugin
 
       - name: Mock host (arm64)
         run: |
-          cargo run --release -p fereg-core --example mock_expected
-          cc -O2 -DSYSTEM=OPUNIX -Icrates/fereg-stata/c tests/mockhost/mockhost.c -o target/mockhost
-          target/mockhost ./fereg.macos-universal.plugin
+          cargo run --release -p fixreg-core --example mock_expected
+          cc -O2 -DSYSTEM=OPUNIX -Icrates/fixreg-stata/c tests/mockhost/mockhost.c -o target/mockhost
+          target/mockhost ./fixreg.macos-universal.plugin
 
       - uses: actions/upload-artifact@v4
         with:
           name: plugin-macos
-          path: fereg.macos-universal.plugin
+          path: fixreg.macos-universal.plugin
 
   windows:
     needs: version
@@ -115,22 +115,22 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          cargo build --release -p fereg-stata --target x86_64-pc-windows-msvc
-          cp target/x86_64-pc-windows-msvc/release/fereg_stata.dll fereg.win64.plugin
+          cargo build --release -p fixreg-stata --target x86_64-pc-windows-msvc
+          cp target/x86_64-pc-windows-msvc/release/fixreg_stata.dll fixreg.win64.plugin
 
       - uses: ilammy/msvc-dev-cmd@v1
 
       - name: Mock host
         shell: cmd
         run: |
-          cargo run --release -p fereg-core --example mock_expected
-          cl /nologo /O2 /DSYSTEM=STWIN32 /Icrates\fereg-stata\c tests\mockhost\mockhost.c /Fe:target\mockhost.exe
-          target\mockhost.exe fereg.win64.plugin
+          cargo run --release -p fixreg-core --example mock_expected
+          cl /nologo /O2 /DSYSTEM=STWIN32 /Icrates\fixreg-stata\c tests\mockhost\mockhost.c /Fe:target\mockhost.exe
+          target\mockhost.exe fixreg.win64.plugin
 
       - uses: actions/upload-artifact@v4
         with:
           name: plugin-windows
-          path: fereg.win64.plugin
+          path: fixreg.win64.plugin
 
   stata-dist:
     needs: [version, linux, macos, windows]
@@ -150,10 +150,10 @@ jobs:
         run: |
           mkdir -p dist/stata
           cp stata/*.ado stata/*.sthlp stata/stata.toc dist/stata/
-          sed "s/^d Distribution-Date: .*/d Distribution-Date: $(date -u +%Y%m%d)/" stata/fereg.pkg > dist/stata/fereg.pkg
-          cp artifacts/fereg.linux64.plugin artifacts/fereg.macos-universal.plugin artifacts/fereg.win64.plugin dist/stata/
+          sed "s/^d Distribution-Date: .*/d Distribution-Date: $(date -u +%Y%m%d)/" stata/fixreg.pkg > dist/stata/fixreg.pkg
+          cp artifacts/fixreg.linux64.plugin artifacts/fixreg.macos-universal.plugin artifacts/fixreg.win64.plugin dist/stata/
           ls -l dist/stata
-          (cd dist && zip -r "../fereg-v${VERSION}-stata.zip" stata)
+          (cd dist && zip -r "../fixreg-v${VERSION}-stata.zip" stata)
 
       - uses: actions/upload-artifact@v7
         with:
@@ -162,7 +162,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: stata-zip
-          path: fereg-v${{ needs.version.outputs.version }}-stata.zip
+          path: fixreg-v${{ needs.version.outputs.version }}-stata.zip
 
   # ---------------------------------------------------------------------------------------------
   # Python: wheels for CPython 3.10-3.14 on 5 platforms, sdist
@@ -237,7 +237,7 @@ jobs:
         run: |
           ls -l python/dist
           test "$(ls python/dist/*.whl | wc -l)" -eq 5
-          for v in 310 311 312 313 314; do ls python/dist/fereg-*-cp$v-cp$v-*.whl; done
+          for v in 310 311 312 313 314; do ls python/dist/fixreg-*-cp$v-cp$v-*.whl; done
 
       - uses: actions/upload-artifact@v7
         with:
@@ -255,11 +255,11 @@ jobs:
           command: sdist
           working-directory: python
           args: --out dist
-      - run: ls -l python/dist && tar -tzf python/dist/fereg-*.tar.gz
+      - run: ls -l python/dist && tar -tzf python/dist/fixreg-*.tar.gz
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-sdist
-          path: python/dist/fereg-*.tar.gz
+          path: python/dist/fixreg-*.tar.gz
 
   wheel-smoke:
     needs: [version, wheels]
@@ -292,7 +292,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install --only-binary :all: numpy pandas
-          python -m pip install --no-index --find-links wheels --only-binary :all: fereg
+          python -m pip install --no-index --find-links wheels --only-binary :all: fixreg
           cd "$RUNNER_TEMP" && python "$GITHUB_WORKSPACE/scripts/smoke_python.py" "${{ needs.version.outputs.version }}"
 
   sdist-smoke:
@@ -311,9 +311,9 @@ jobs:
       - name: Build from the sdist outside the repository and run a tiny feols
         run: |
           python -m pip install --upgrade pip
-          cp sdist/fereg-*.tar.gz "$RUNNER_TEMP/"
+          cp sdist/fixreg-*.tar.gz "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP"
-          python -m pip install -v fereg-*.tar.gz
+          python -m pip install -v fixreg-*.tar.gz
           python "$GITHUB_WORKSPACE/scripts/smoke_python.py" "${{ needs.version.outputs.version }}"
 
   # ---------------------------------------------------------------------------------------------
@@ -331,14 +331,14 @@ jobs:
         with:
           use-public-rspm: true
 
-      - name: Build the source tarball (fereg-core copied in, crates vendored)
+      - name: Build the source tarball (fixreg-core copied in, crates vendored)
         run: |
           sh scripts/sync-core.sh
-          python3 r/fereg/tools/vendor-crates.py
-          R CMD build r/fereg
-          ls -l fereg_${VERSION}.tar.gz
-          tar -tzf fereg_${VERSION}.tar.gz | grep -x fereg/src/rust/vendor.tar.xz
-          tar -tzf fereg_${VERSION}.tar.gz | grep -x fereg/src/rust/fereg-core/Cargo.toml
+          python3 r/fixreg/tools/vendor-crates.py
+          R CMD build r/fixreg
+          ls -l fixreg_${VERSION}.tar.gz
+          tar -tzf fixreg_${VERSION}.tar.gz | grep -x fixreg/src/rust/vendor.tar.xz
+          tar -tzf fixreg_${VERSION}.tar.gz | grep -x fixreg/src/rust/fixreg-core/Cargo.toml
 
       # The Makevars build offline from vendor.tar.xz with an empty CARGO_HOME; the proxy
       # settings make any network access by cargo fail.
@@ -349,13 +349,13 @@ jobs:
           https_proxy: http://127.0.0.1:9
         run: |
           mkdir -p "$RUNNER_TEMP/rlib"
-          R CMD INSTALL -l "$RUNNER_TEMP/rlib" fereg_${VERSION}.tar.gz
+          R CMD INSTALL -l "$RUNNER_TEMP/rlib" fixreg_${VERSION}.tar.gz
           R_LIBS="$RUNNER_TEMP/rlib" Rscript scripts/smoke_r.R "$VERSION"
 
       - uses: actions/upload-artifact@v7
         with:
           name: r-source
-          path: fereg_${{ needs.version.outputs.version }}.tar.gz
+          path: fixreg_${{ needs.version.outputs.version }}.tar.gz
 
   r-binary:
     needs: [version, r-source]
@@ -387,16 +387,16 @@ jobs:
       - name: R CMD INSTALL --build
         run: |
           mkdir -p buildlib
-          R CMD INSTALL --build -l buildlib fereg_${VERSION}.tar.gz
+          R CMD INSTALL --build -l buildlib fixreg_${VERSION}.tar.gz
           # macOS binaries carry the R minor version and architecture in the name (both are
-          # .tgz). Windows keeps R's name fereg_<version>.zip: install.packages() derives the
+          # .tgz). Windows keeps R's name fixreg_<version>.zip: install.packages() derives the
           # package name of a Windows binary from the file name.
           if [ "${{ matrix.ext }}" = tgz ]; then
             rver=$(Rscript -e 'cat(R.version$major, sub("[.].*", "", R.version$minor), sep = ".")')
-            out="fereg_${VERSION}_R${rver}_${{ matrix.platform }}.tgz"
-            mv "fereg_${VERSION}.tgz" "$out"
+            out="fixreg_${VERSION}_R${rver}_${{ matrix.platform }}.tgz"
+            mv "fixreg_${VERSION}.tgz" "$out"
           else
-            out="fereg_${VERSION}.zip"
+            out="fixreg_${VERSION}.zip"
           fi
           ls -l "$out"
           echo "R_BINARY=$out" >> "$GITHUB_ENV"
@@ -431,13 +431,13 @@ jobs:
           ls -l release
           count() { n=$(ls release | grep -c -E "$2" || true); echo "$1: $n (expected $3)"; [ "$n" -eq "$3" ]; }
           ok=0
-          count "Stata zip" "^fereg-v${VERSION}-stata\.zip$" 1 || ok=1
-          count "wheels" "^fereg-${VERSION}-cp31[0-4]-cp31[0-4]-.*\.whl$" 25 || ok=1
-          count "sdist" "^fereg-${VERSION}\.tar\.gz$" 1 || ok=1
-          count "R source" "^fereg_${VERSION}\.tar\.gz$" 1 || ok=1
-          count "R macOS binaries" "^fereg_${VERSION}_R[0-9.]+_macos-(arm64|x86_64)\.tgz$" 2 || ok=1
-          count "R Windows binary" "^fereg_${VERSION}\.zip$" 1 || ok=1
-          unzip -l release/fereg-v${VERSION}-stata.zip | grep -c -E 'fereg\.(linux64|macos-universal|win64)\.plugin$' | grep -qx 3 || { echo "Stata zip lacks a plugin"; ok=1; }
+          count "Stata zip" "^fixreg-v${VERSION}-stata\.zip$" 1 || ok=1
+          count "wheels" "^fixreg-${VERSION}-cp31[0-4]-cp31[0-4]-.*\.whl$" 25 || ok=1
+          count "sdist" "^fixreg-${VERSION}\.tar\.gz$" 1 || ok=1
+          count "R source" "^fixreg_${VERSION}\.tar\.gz$" 1 || ok=1
+          count "R macOS binaries" "^fixreg_${VERSION}_R[0-9.]+_macos-(arm64|x86_64)\.tgz$" 2 || ok=1
+          count "R Windows binary" "^fixreg_${VERSION}\.zip$" 1 || ok=1
+          unzip -l release/fixreg-v${VERSION}-stata.zip | grep -c -E 'fixreg\.(linux64|macos-universal|win64)\.plugin$' | grep -qx 3 || { echo "Stata zip lacks a plugin"; ok=1; }
           test "$(ls release | wc -l)" -eq 31 || { echo "unexpected extra files"; ok=1; }
           exit $ok
       - uses: actions/upload-artifact@v7
@@ -478,7 +478,7 @@ jobs:
     runs-on: ubuntu-24.04
     environment:
       name: pypi
-      url: https://pypi.org/project/fereg/${{ needs.version.outputs.version }}/
+      url: https://pypi.org/project/fixreg/${{ needs.version.outputs.version }}/
     permissions:
       id-token: write
     steps:

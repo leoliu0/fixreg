@@ -1,4 +1,4 @@
-"""fereg.design vs pyfixest 0.60.0 model matrices (names, values, sample)."""
+"""fixreg.design vs pyfixest 0.60.0 model matrices (names, values, sample)."""
 
 import sys
 import time
@@ -8,8 +8,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from fereg.design import build_design, factor_column, term_labels
-from fereg.formula import FormulaSyntaxError, parse
+from fixreg.design import build_design, factor_column, term_labels
+from fixreg.formula import FormulaSyntaxError, parse
 
 pf = pytest.importorskip("pyfixest")
 pl = pytest.importorskip("polars")

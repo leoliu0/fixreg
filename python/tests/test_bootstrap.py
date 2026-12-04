@@ -1,4 +1,4 @@
-"""Tests for nonparametric pairs and cluster bootstrap inference in fereg (Python)."""
+"""Tests for nonparametric pairs and cluster bootstrap inference in fixreg (Python)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import fereg
+import fixreg
 
 
 def _synth_data(n: int = 240, seed: int = 20261124) -> pd.DataFrame:
@@ -62,7 +62,7 @@ def _synth_data(n: int = 240, seed: int = 20261124) -> pd.DataFrame:
 
 def test_ols_pairs_cluster_strata_and_methods():
     df = _synth_data()
-    m = fereg.feols(
+    m = fixreg.feols(
         "y ~ x1 + x2 | fe1 + fe2",
         df,
         vcov="bootstrap",
@@ -110,20 +110,20 @@ def test_ols_pairs_cluster_strata_and_methods():
     with redirect_stdout(buf):
         m.summary()
     assert "bootstrap" in buf.getvalue()
-    tab = fereg.etable(m)
+    tab = fixreg.etable(m)
     assert tab.loc[("stats", "S.E. type")].iloc[0] == "bootstrap"
 
 
 def test_cluster_interaction_strata_and_determinism():
     df = _synth_data()
-    m1 = fereg.feols(
+    m1 = fixreg.feols(
         "y ~ x1 + x2 | fe1 + fe2[w]",
         df,
         vcov={"bootstrap": "c1^reg"},
         vcov_kwargs={"reps": 20, "seed": 123, "strata": "reg^fe2"},
         nthreads=1,
     )
-    m4 = fereg.feols(
+    m4 = fixreg.feols(
         "y ~ x1 + x2 | fe1 + fe2[w]",
         df,
         vcov={"bootstrap": "c1^reg"},
@@ -133,13 +133,13 @@ def test_cluster_interaction_strata_and_determinism():
     np.testing.assert_allclose(m1._vcov, m4._vcov, rtol=1e-13, atol=1e-14)
     np.testing.assert_allclose(m1._bootstrap["draws"], m4._bootstrap["draws"], rtol=1e-13, atol=1e-14)
     assert m1._is_clustered
-    tab = fereg.etable(m1)
+    tab = fixreg.etable(m1)
     assert tab.loc[("stats", "S.E. type")].iloc[0] == "bootstrap: c1^reg"
 
 
 def test_iv_poisson_logit_and_weights():
     df = _synth_data()
-    iv = fereg.feols(
+    iv = fixreg.feols(
         "y_iv ~ x1 + x2 | fe1 | endog ~ z1 + z2",
         df,
         vcov={"bootstrap": "c1"},
@@ -160,12 +160,12 @@ def test_iv_poisson_logit_and_weights():
     # L9: wald_test defaults to chi2 under bootstrap and first_stage works
     wt = iv.wald_test()
     assert wt["pvalue"] == pytest.approx(
-        float(fereg._binding.pchisq_upper(np.array([float(wt["statistic"])]), iv._k)[0]), rel=1e-12
+        float(fixreg._binding.pchisq_upper(np.array([float(wt["statistic"])]), iv._k)[0]), rel=1e-12
     )
     iv.first_stage()
     assert np.isfinite(iv._f_stat_1st_stage)
 
-    pois = fereg.fepois(
+    pois = fixreg.fepois(
         "y_pois ~ x1 + x2 | fe1",
         df,
         vcov={"bootstrap": "c1"},
@@ -174,7 +174,7 @@ def test_iv_poisson_logit_and_weights():
     assert pois._df_t is None
     assert pois.bootstrap_summary().shape == (2, 10)
 
-    logit = fereg.feglm(
+    logit = fixreg.feglm(
         "y_bin ~ x1 + x2 | fe1",
         df,
         family="logit",
@@ -184,7 +184,7 @@ def test_iv_poisson_logit_and_weights():
     assert logit._df_t is None
     assert logit.confint(ci_type="percentile").shape == (2, 2)
 
-    m_fw = fereg.feols(
+    m_fw = fixreg.feols(
         "y ~ x1 + x2 | fe1",
         df,
         weights="fw",
@@ -195,7 +195,7 @@ def test_iv_poisson_logit_and_weights():
     assert m_fw._N == int(df["fw"].sum())
 
     with pytest.raises(ValueError, match="frequency weights"):
-        fereg.feols(
+        fixreg.feols(
             "y ~ x1 + x2 | fe1",
             df,
             weights="fw",
@@ -207,8 +207,8 @@ def test_iv_poisson_logit_and_weights():
 
 def test_posthoc_vcov_refit_matches_direct():
     df = _synth_data()
-    base = fereg.feols("y ~ x1 + x2 | fe1", df, vcov="iid")
-    direct = fereg.feols(
+    base = fixreg.feols("y ~ x1 + x2 | fe1", df, vcov="iid")
+    direct = fixreg.feols(
         "y ~ x1 + x2 | fe1",
         df,
         vcov={"bootstrap": "c1^reg"},
@@ -236,15 +236,15 @@ def test_posthoc_vcov_refit_matches_direct():
 def test_bootstrap_validation_errors():
     df = _synth_data()
     with pytest.raises(ValueError, match="at most one cluster"):
-        fereg.feols("y ~ x1 | fe1", df, vcov={"bootstrap": "c1+reg"})
+        fixreg.feols("y ~ x1 | fe1", df, vcov={"bootstrap": "c1+reg"})
     with pytest.raises(ValueError, match="at most one strata"):
-        fereg.feols("y ~ x1 | fe1", df, vcov="bootstrap", vcov_kwargs={"strata": "c1+reg"})
+        fixreg.feols("y ~ x1 | fe1", df, vcov="bootstrap", vcov_kwargs={"strata": "c1+reg"})
     with pytest.raises(ValueError, match="reps"):
-        fereg.feols("y ~ x1 | fe1", df, vcov="bootstrap", vcov_kwargs={"reps": 1})
+        fixreg.feols("y ~ x1 | fe1", df, vcov="bootstrap", vcov_kwargs={"reps": 1})
     with pytest.raises(ValueError, match="level"):
-        fereg.feols("y ~ x1 | fe1", df, vcov="bootstrap", vcov_kwargs={"level": 1.0})
+        fixreg.feols("y ~ x1 | fe1", df, vcov="bootstrap", vcov_kwargs={"level": 1.0})
 
-    iid_m = fereg.feols("y ~ x1 | fe1", df, vcov="iid")
+    iid_m = fixreg.feols("y ~ x1 | fe1", df, vcov="iid")
     with pytest.raises(ValueError, match="bootstrap"):
         iid_m.confint(ci_type="bc")
     with pytest.raises(ValueError, match="ci_type"):
@@ -252,9 +252,9 @@ def test_bootstrap_validation_errors():
 
     # N4: bootstrap kwargs rejected on non-bootstrap vcov
     with pytest.raises(ValueError, match="Bootstrap option 'reps'"):
-        fereg.feols("y ~ x1 | fe1", df, vcov="iid", vcov_kwargs={"reps": 20})
+        fixreg.feols("y ~ x1 | fe1", df, vcov="iid", vcov_kwargs={"reps": 20})
     with pytest.raises(ValueError, match="Bootstrap option 'strata'"):
-        fereg.feols("y ~ x1 | fe1", df, vcov="hetero", vcov_kwargs={"strata": "reg"})
+        fixreg.feols("y ~ x1 | fe1", df, vcov="hetero", vcov_kwargs={"strata": "reg"})
 
     # M4: missing cluster/strata rejected cleanly; post-hoc refit also guards sample/coef mismatch
     df_na = df.copy()
@@ -262,17 +262,17 @@ def test_bootstrap_validation_errors():
     df_na["st_na"] = df_na["reg"].astype(float)
     df_na.loc[:2, "cl_na"] = np.nan
     df_na.loc[:2, "st_na"] = np.nan
-    base_na = fereg.feols("y ~ x1 + x2 | fe1", df_na, vcov="iid")
+    base_na = fixreg.feols("y ~ x1 + x2 | fe1", df_na, vcov="iid")
     with pytest.raises(ValueError, match="missing values in the cluster variable"):
         base_na.vcov({"bootstrap": "cl_na"}, vcov_kwargs={"reps": 15, "seed": 1})
     with pytest.raises(ValueError, match="missing values in the strata variable"):
         base_na.vcov("bootstrap", vcov_kwargs={"reps": 15, "seed": 1, "strata": "st_na"})
 
     from dataclasses import replace as _replace
-    from fereg._vcov import parse_vcov
+    from fixreg._vcov import parse_vcov
 
     spec_clean = parse_vcov({"bootstrap": "c1"}, {"reps": 15, "seed": 1}, columns=list(df.columns))
-    base_clean = fereg.feols("y ~ x1 + x2 | fe1", df, vcov="iid")
+    base_clean = fixreg.feols("y ~ x1 + x2 | fe1", df, vcov="iid")
     y_orig = np.array(base_clean._design.y, dtype=float, copy=True)
 
     y_na = y_orig.copy()

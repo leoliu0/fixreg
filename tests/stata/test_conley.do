@@ -1,19 +1,19 @@
-* test_conley.do -- fereg/feppml/felogit vce(conley latvar lonvar, cutoff() pixel() distance()) vs fixest
+* test_conley.do -- fixreg/fixppml/fixlogit vce(conley latvar lonvar, cutoff() pixel() distance()) vs fixest
 *
 * Reference: conley_ref.csv, written by gen_conley_fixture.R with fixest 0.14.2 on the data in
-* conley_geo.csv (b, fixest's Conley V without small-sample factor, the cutoff used). fereg's convention
-* (a fereg extension, help fereg): the same meat times N/(N - df_m - df_a) (fereg OLS and IV, df_r =
-* N - df_m - df_a) or N/(N - 1) (feppml, felogit). Assertions: b and V within 1e-8 (V on the correlation
+* conley_geo.csv (b, fixest's Conley V without small-sample factor, the cutoff used). fixreg's convention
+* (a fixreg extension, help fixreg): the same meat times N/(N - df_m - df_a) (fixreg OLS and IV, df_r =
+* N - df_m - df_a) or N/(N - 1) (fixppml, fixlogit). Assertions: b and V within 1e-8 (V on the correlation
 * scale), e(conley_cutoff) equal to fixest's (also the deduced one), e(vce) conley.
 *
-* Run from tests/stata (needs fereg.plugin on the adopath): stata-mp -b do test_conley.do
+* Run from tests/stata (needs fixreg.plugin on the adopath): stata-mp -b do test_conley.do
 version 16
 clear all
 set more off
-capture confirm file "../../stata/fereg.ado"
+capture confirm file "../../stata/fixreg.ado"
 if (!_rc) adopath ++ "`c(pwd)'/../../stata"
-which fereg
-findfile fereg.plugin
+which fixreg
+findfile fixreg.plugin
 di as text "plugin: `r(fn)'"
 
 capture program drop check
@@ -100,27 +100,27 @@ import delimited using conley_ref.csv, clear stringcols(_all) case(preserve)
 mata: rf_load_ref()
 
 import delimited using conley_geo.csv, clear case(preserve) asdouble
-check ols_tri ols fereg y x1 x2, absorb(g) vce(conley lat lon, cutoff(500)) tol(1e-12)
+check ols_tri ols fixreg y x1 x2, absorb(g) vce(conley lat lon, cutoff(500)) tol(1e-12)
 assert e(df_r) == e(N) - e(df_m) - e(df_a) & "`e(conley_distance)'" == "triangular"
-check ols_sph ols fereg y x1 x2, absorb(g) vce(conley lat lon, cutoff(300) distance(spherical)) tol(1e-12)
-check ols_pixel ols fereg y x1 x2, absorb(g) vce(conley lat lon, cutoff(500) pixel(100)) tol(1e-12)
+check ols_sph ols fixreg y x1 x2, absorb(g) vce(conley lat lon, cutoff(300) distance(spherical)) tol(1e-12)
+check ols_pixel ols fixreg y x1 x2, absorb(g) vce(conley lat lon, cutoff(500) pixel(100)) tol(1e-12)
 assert e(conley_pixel) == 100
-check ols_deduce ols fereg y x1 x2, absorb(g) vce(conley lat lon) tol(1e-12)
-check ols_aw ols fereg y x1 x2 [aw=w], absorb(g) vce(conley lat lon, cut(400) dist(spherical)) tol(1e-12)
-check ols_nofe ols fereg y x1 x2, vce(conley lat lon, cutoff(600)) tol(1e-12)
-check iv_tri ols fereg y x1 (en = z1), absorb(g) vce(conley lat lon, cutoff(500)) tol(1e-12)
-check ppml_tri glm feppml yp x1 x2, absorb(g) vce(conley lat lon, cutoff(500)) tol(1e-12)
-check logit_sph glm felogit yb x1 x2, absorb(g) vce(conley lat lon, cutoff(400) pixel(50) distance(spherical)) tol(1e-12)
+check ols_deduce ols fixreg y x1 x2, absorb(g) vce(conley lat lon) tol(1e-12)
+check ols_aw ols fixreg y x1 x2 [aw=w], absorb(g) vce(conley lat lon, cut(400) dist(spherical)) tol(1e-12)
+check ols_nofe ols fixreg y x1 x2, vce(conley lat lon, cutoff(600)) tol(1e-12)
+check iv_tri ols fixreg y x1 (en = z1), absorb(g) vce(conley lat lon, cutoff(500)) tol(1e-12)
+check ppml_tri glm fixppml yp x1 x2, absorb(g) vce(conley lat lon, cutoff(500)) tol(1e-12)
+check logit_sph glm fixlogit yb x1 x2, absorb(g) vce(conley lat lon, cutoff(400) pixel(50) distance(spherical)) tol(1e-12)
 di as result "fixest parity passed"
 
 * missing coordinates drop the observation (as a cluster variable would)
 replace lat = . in 1/5
-fereg y x1 x2, absorb(g) vce(conley lat lon, cutoff(500))
+fixreg y x1 x2, absorb(g) vce(conley lat lon, cutoff(500))
 assert e(N) == 395
-* errors (fereg's texts)
+* errors (fixreg's texts)
 foreach o in "conley lat" "conley lat lon x1" "conley lat lon, cutoff(-1)" "conley lat lon, cutoff(abc)" ///
 	"conley lat lon, pixel(-2)" "conley lat lon, distance(manhattan)" "conley lat lon, bogus(1)" {
-	capture fereg y x1 x2, absorb(g) vce(`o')
+	capture fixreg y x1 x2, absorb(g) vce(`o')
 	assert _rc == 198
 }
 di as result "test_conley passed"

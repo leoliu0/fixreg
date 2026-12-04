@@ -1,4 +1,4 @@
-* run_all.do -- fereg Stata test suite (needs fereg.plugin on the adopath and the reference commands
+* run_all.do -- fixreg Stata test suite (needs fixreg.plugin on the adopath and the reference commands
 * below, e.g. with -sysdir set PLUS- pointing to a directory that holds them)
 * Run from tests/stata:  stata-mp -b do run_all.do   -> last line of run_all.log: ALL TESTS PASSED
 * (test_ado_mock.do is a separate dry run against a fake plugin and is not part of this suite)
@@ -35,7 +35,7 @@ rf_need ivreg2.ado "ivreg2 4.1.12 "
 rf_need ranktest.ado "ranktest 2.0.04 "
 rf_need ppmlhdfe.ado "version 2.3.3 "
 rf_need logitfe.ado "logitfe v3.0.3 mgonza 24Feb2017"
-* moremata's mm_sample() (logitfe's multiple(), the reference of test_logitfe; felogit does not need
+* moremata's mm_sample() (logitfe's multiple(), the reference of test_logitfe; fixlogit does not need
 * it); a library added to the adopath in a running session is found after -mata mlib index-
 capture mata: mata which mm_sample()
 if (_rc) {

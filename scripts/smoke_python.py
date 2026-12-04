@@ -1,4 +1,4 @@
-"""Release smoke test of an installed fereg wheel: version and a tiny feols.
+"""Release smoke test of an installed fixreg wheel: version and a tiny feols.
 
 Usage: python scripts/smoke_python.py [expected-version]
 Run it outside the repository's python/ directory so the installed package is imported.
@@ -9,12 +9,12 @@ import sys
 import numpy as np
 import pandas as pd
 
-import fereg
+import fixreg
 
 expected = sys.argv[1] if len(sys.argv) > 1 else None
-print(f"fereg {fereg.__version__} from {fereg.__file__} on Python {sys.version.split()[0]}")
-if expected is not None and fereg.__version__ != expected:
-    sys.exit(f"installed fereg {fereg.__version__} != expected {expected}")
+print(f"fixreg {fixreg.__version__} from {fixreg.__file__} on Python {sys.version.split()[0]}")
+if expected is not None and fixreg.__version__ != expected:
+    sys.exit(f"installed fixreg {fixreg.__version__} != expected {expected}")
 
 # Deterministic data with two fixed effects; the reference is OLS on explicit dummies.
 n = 2000
@@ -30,11 +30,11 @@ design = np.column_stack(
 )
 ref = np.linalg.lstsq(design, y, rcond=None)[0][0]
 
-fit = fereg.feols("y ~ x | f1 + f2", df)
+fit = fixreg.feols("y ~ x | f1 + f2", df)
 got = float(fit.coef()["x"])
-print(f"coef(x): fereg {got:.12f}, dummy OLS {ref:.12f}")
+print(f"coef(x): fixreg {got:.12f}, dummy OLS {ref:.12f}")
 if not np.isclose(got, ref, rtol=1e-7, atol=0):
-    sys.exit("fereg.feols coefficient does not match the dummy-variable OLS reference")
+    sys.exit("fixreg.feols coefficient does not match the dummy-variable OLS reference")
 if fit._N != n:
     sys.exit(f"nobs {fit._N} != {n}")
 print("python smoke test passed")

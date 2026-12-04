@@ -1,7 +1,7 @@
 # Tuning log (plan Phase 8.6)
 
 Each entry: the change, the rows it targets, and the measured effect. Timings are wall-clock
-seconds of the estimation command inside `stata-mp` (`timer` around `quietly fereg ...`,
+seconds of the estimation command inside `stata-mp` (`timer` around `quietly fixreg ...`,
 data in memory, `set processors T` and `threads(T)`), on the machine of `ENVIRONMENT.md`
 (Ryzen 9 9950X, 16 cores). Ranges are the spread over 5–9 repetitions after one warm-up run.
 Data: `bench/data/fx_simple_<n>.dta` (fixest "simple" DGP; `y x1` unless noted).
@@ -67,7 +67,7 @@ skips the touse read (one of the 5–6 SPI reads per observation).
 
 ### Rejected
 
-Target: 1e5, 3 FEs, T=1 (gate: fereg 0.011 s vs fixest 0.011 s). Profile of the 10.6 ms:
+Target: 1e5, 3 FEs, T=1 (gate: fixreg 0.011 s vs fixest 0.011 s). Profile of the 10.6 ms:
 SPI read 2.4, session 1.9 (factorize 0.5, structure 0.7, weights 0.5), estimate 5.5, of which
 the dense small-block preconditioner 4.3 (assembly 3.6 + LDLᵀ of the 444×444 Schur complement
 0.65); the rest is ado code. Times below are `bench_solve --n 1e5 --fe 3` residualize phases.
@@ -120,7 +120,7 @@ resolution:
 
 | Tool | Measurement | Time |
 |---|---|---|
-| fereg | mean of 50 consecutive runs (one timer around the loop) | 10.5–10.7 ms |
+| fixreg | mean of 50 consecutive runs (one timer around the loop) | 10.5–10.7 ms |
 | fixest | 50 runs, `Sys.time()` per run | median 11.6 ms, mean 12.9 ms, min 10.3 ms |
 
 With a timer around the `plugin call` in a throwaway copy of `_rf_load` (50 commands), the two
@@ -150,20 +150,20 @@ column; the assembly 8e-10 s per unit of Σ_s d_s², the LDLT `C_FLOP`·m³/3.
 | R=11 | | | not deferred |
 
 The difficult rows pay the bounded cost of the policy (6 Jacobi iterations and a restart).
-Gate rows that changed (1 ms resolution, medians of 3; full fereg grid re-run):
+Gate rows that changed (1 ms resolution, medians of 3; full fixreg grid re-run):
 
 | 1e5, 3 FEs | T | Before | After |
 |---|---|---|---|
-| `fereg y x1`, simple | 1 | 11 | 10 (fixest 11: the former FAIL) |
-| `fereg y x1`, simple | 16 | 9 | 8 |
-| `fereg y x1`, difficult | 1 / 16 | 11 / 8 | 12 / 9 |
-| `feppml negbin_y x1`, simple | 1 / 16 | 100 / 52 | 77 / 42 |
-| `felogit binary_y x1`, simple | 1 / 16 | 83 / 41 | 66 / 32 |
+| `fixreg y x1`, simple | 1 | 11 | 10 (fixest 11: the former FAIL) |
+| `fixreg y x1`, simple | 16 | 9 | 8 |
+| `fixreg y x1`, difficult | 1 / 16 | 11 / 8 | 12 / 9 |
+| `fixppml negbin_y x1`, simple | 1 / 16 | 100 / 52 | 77 / 42 |
+| `fixlogit binary_y x1`, simple | 1 / 16 | 83 / 41 | 66 / 32 |
 
 Without the up-front rule every IRLS solve deferred again: difficult `x1` logit 87 → 134 ms,
 Poisson 95 → 142 ms (T=1). With it (Stata, T=1, difficult 1e5, interleaved means of 20 runs):
-`feppml x1` 82.4–83.2 → 81.7–83.0 ms; with `x1`–`x5`, where only the R=5 collinearity solve
-is deferred, `feppml` 102.2–104.0 → 104.4–106.1 ms and `felogit` 89.8–92.5 → 91.8–95.1 ms.
+`fixppml x1` 82.4–83.2 → 81.7–83.0 ms; with `x1`–`x5`, where only the R=5 collinearity solve
+is deferred, `fixppml` 102.2–104.0 → 104.4–106.1 ms and `fixlogit` 89.8–92.5 → 91.8–95.1 ms.
 
 In Stata, 1e5, 3 FEs, T=1, `y x1` (mean of 200 runs, three interleaved sessions each):
 10.3–10.8 ms before, 9.6–9.7 ms after. Single-run `timer` readings (100 runs): ≤ 9 ms 45%,
@@ -172,9 +172,9 @@ against `reghdfe ... tol(1e-12)` (`rf_compare_e`, b 1e-7, V 1e-6) on the simple 
 1e5 data with 1 and 2 regressors, with bitwise-identical b at 1 and 16 threads. Gate: 273 PASS,
 0 FAIL.
 
-## 2026-10-12: Python and R packages (`fereg_py`, `fereg_r`)
+## 2026-10-12: Python and R packages (`fixreg_py`, `fixreg_r`)
 
-Gate run: `uv run python run.py --grid gate --tools fereg_py,fereg_r --missing` (504 jobs, all
+Gate run: `uv run python run.py --grid gate --tools fixreg_py,fixreg_r --missing` (504 jobs, all
 `ok`). It ran while other agents were compiling (load average 7–12). The 41 FAIL or < 1.2× rows
 were then re-run on a quiet machine with `--thin 1.2`. G5/G6 were re-run in full after the
 packages were rebuilt at `98abc75` (core-glm merge; the OLS/IV/slopes paths are unchanged since
@@ -190,14 +190,14 @@ Under load the first pass showed spurious T=16 FAILs. The quiet re-run cleared t
 | R G5 1e5 k=5 | 16 | 0.101 | 0.022 |
 | Python `akm_sorting_3` | 1 | 1.117 | 0.482 |
 
-Result: `fereg_py` 265 PASS / 8 FAIL; `fereg_r` 268 PASS / 5 FAIL. Each remaining FAIL has one of
+Result: `fixreg_py` 265 PASS / 8 FAIL; `fixreg_r` 268 PASS / 5 FAIL. Each remaining FAIL has one of
 the two causes below. Neither is a solver problem. Coefficient gaps:
-- versus the Stata `fereg`, the largest relative gap is 9.4e-9 (Python) and 3.0e-8 (R);
+- versus the Stata `fixreg`, the largest relative gap is 9.4e-9 (Python) and 3.0e-8 (R);
 - versus fixest the median gap is about 1e-13 and the largest is 5.6e-5. All 20 rows above 1e-6
-  are difficult 3-FE or Poisson rows, where fixest itself sits 5.6e-5 from the Stata `fereg`
+  are difficult 3-FE or Poisson rows, where fixest itself sits 5.6e-5 from the Stata `fixreg`
   (fixest's looser `fixef.tol`).
 
-Profiling scripts timed the package call end to end and the `_core.fit` / `fereg_fit` Rust call
+Profiling scripts timed the package call end to end and the `_core.fit` / `fixreg_fit` Rust call
 separately, as medians of 3–5 runs after a warm-up. Overrides of the `_core.fit` arguments
 isolated each cause.
 
@@ -258,20 +258,20 @@ Proposals (pick one):
 
 ### P3. Python logit (all 8 Python FAILs): pyfixest's sample, not speed
 
-All 8 rows are G6 at T=1, where `fereg_py` is 1.0–1.8× fixest. At T=16 every G6 row passes.
-`fereg_py` reproduces pyfixest's `fe` separation check, which drops all-zero FE groups but keeps
+All 8 rows are G6 at T=1, where `fixreg_py` is 1.0–1.8× fixest. At T=16 every G6 row passes.
+`fixreg_py` reproduces pyfixest's `fe` separation check, which drops all-zero FE groups but keeps
 all-one groups. On those groups η diverges, and IRLS iterates until their deviance change falls
-under `glm_tol`. fixest, `fereg_r` and the Stata `fereg` drop the groups.
+under `glm_tol`. fixest, `fixreg_r` and the Stata `fixreg` drop the groups.
 
 Evidence on `fx_simple_1000000 binary_y~x1|indiv_id+year`, T=1 (Rust call):
 
 | run | N | IRLS iterations | time (s) | per iteration (s) |
 |---|---:|---:|---:|---:|
-| pyfixest flavor (`fereg_py`, matches pyfixest) | 972,820 | 14 | 0.719 | 0.051 |
-| fixest flavor (`fereg_r`, matches fixest) | 964,110 | 5 | 0.343 | 0.069 |
+| pyfixest flavor (`fixreg_py`, matches pyfixest) | 972,820 | 14 | 0.719 | 0.051 |
+| fixest flavor (`fixreg_r`, matches fixest) | 964,110 | 5 | 0.343 | 0.069 |
 
 At 1e5 the counts are 15 vs 5 iterations, 0.078 vs 0.036 s. The two flavors' β differ by 1.4e-9
-relative. Against pyfixest itself (MAP 1.5 s, LSMR 6.2 s on this row) `fereg_py` is 2–9× faster.
+relative. Against pyfixest itself (MAP 1.5 s, LSMR 6.2 s on this row) `fixreg_py` is 2–9× faster.
 
 Proposal (Python package and core owners): under the pyfixest flavor, exclude all-one (and
 all-zero) FE groups from the IRLS iterations, as fixest does. Their linear predictor diverges, so
@@ -299,8 +299,8 @@ Excluded:
 - **Build profile and flags.**
   - Both crates build with opt-level 3, fat LTO, 1 codegen unit, and the same dependency versions
     (faer 0.24.4, rayon 1.12.0, pulp 0.22.3, approx-chol 0.6.0).
-  - The in-place `R CMD INSTALL r/fereg` build uses the repository `.cargo/config.toml`
-    (x86-64-v2): 182 SSE4.x/POPCNT instructions in `fereg.so`, 177 in the Python `_core`.
+  - The in-place `R CMD INSTALL r/fixreg` build uses the repository `.cargo/config.toml`
+    (x86-64-v2): 182 SSE4.x/POPCNT instructions in `fixreg.so`, 177 in the Python `_core`.
   - A tarball install (`R CMD build` + `R CMD INSTALL`, i.e. CRAN or r-universe) builds outside the
     repository for baseline x86-64: 0 such instructions. It times the same: 0.218 vs 0.218 s
     (2 FEs, 1e7), 1.064 vs 1.079 s (3 FEs, 1e7), 0.040 vs 0.039 s (2 FEs, 1e6, T=1).
@@ -319,11 +319,11 @@ Stage D (`c583aa9`, `c55608f`, `de7a893`, `888d8ec`) implements P1–P3:
 - R fills `resid`/`fitted`/`eta`/weights in parallel;
 - the pyfixest-flavor logit runs IRLS without its diverging all-0/all-1 levels.
 
-Both packages were rebuilt at `888d8ec` (0.2.1). All 546 `fereg_py`/`fereg_r` gate jobs were
+Both packages were rebuilt at `888d8ec` (0.2.1). All 546 `fixreg_py`/`fixreg_r` gate jobs were
 re-run (all `ok`), then the five rows with ratio > 1/1.2 were re-run with `--thin 1.2` on a quiet
 machine. No competitor or Stata row changed.
 
-Result: `fereg_py` 273 PASS / 0 FAIL, `fereg_r` 273 PASS / 0 FAIL. No new FAILs.
+Result: `fixreg_py` 273 PASS / 0 FAIL, `fixreg_r` 273 PASS / 0 FAIL. No new FAILs.
 
 The 13 former FAIL rows (T = threads; ratio = candidate / fastest finished competitor):
 
@@ -356,16 +356,16 @@ The R-vs-Python gap is gone.
 
 Rows still within 1.2×, all T=1 and all PASS:
 - G6 1e6 `binary_y~x1` FE2 vs fixest: Python 0.90–0.91, R 0.87–0.88. Both run 5 IRLS iterations,
-  on par with the Stata `fereg` on the same row (0.359 s).
+  on par with the Stata `fixreg` on the same row (0.359 s).
 - Python `akm_scale_1` 1e4: 0.88 (10.9 ms vs pyfixest LSMR 12.4 ms; mostly fixed per-call overhead).
 
 Coefficient gaps are unchanged:
 - versus fixest: median 5.7e-14, max 5.6e-5 (fixest's tolerance on difficult 3-FE/Poisson rows);
-- versus the Stata `fereg`: max 3.0e-8.
+- versus the Stata `fixreg`: max 3.0e-8.
 
 ## 2026-10-13: GLM loop, scatter accumulators, cluster variances, elimination choice
 
-Measured with `crates/fereg-core/examples/bench_csv.rs` (one model on a `bench/data` CSV:
+Measured with `crates/fixreg-core/examples/bench_csv.rs` (one model on a `bench/data` CSV:
 median of `--reps` fits, the first coefficient and its SE, and an FNV hash of the bits of the
 coefficients and the variance matrix; `--verbose` adds one fit with phase timings). Ryzen 9
 9950X, otherwise idle. Each row: minimum over 2 alternating rounds of the median.
@@ -513,7 +513,7 @@ differ in the last places (item 17).
 | IV / slopes 1e6, T=1 | 0.105 / 0.095 s | 0.098 / 0.093 s | 0.93 / 0.98 |
 | Poisson / logit 1e6, T=1 | 0.517 / 0.483 s | 0.464 / 0.367 s | 0.90 / 0.76 |
 
-Stata, `fereg y x1, absorb(indiv_id year firm_id) threads(16)` at 1e7 (the phase table of the
+Stata, `fixreg y x1, absorb(indiv_id year firm_id) threads(16)` at 1e7 (the phase table of the
 article), median of 5 calls: 0.221 → 0.175 s (structure 0.021 → 0.010 s, weights and degrees of
 freedom 0.035 → 0.007 s, PCG 0.040 → 0.034 s).
 
@@ -524,7 +524,7 @@ core of the waker's CCD before an idle core of the other CCD, and every kernel w
 task per worker waits for the slowest one: a matvec task took 2.2–2.4 ms alone on its core and
 3.5–3.7 ms next to another worker. A pool with as many workers as the calling thread may use
 physical cores now binds worker i to the hardware threads of core i (`cores.rs`; other pool
-sizes, the calling thread and other platforms are untouched; `FEREG_PIN=0` turns it off).
+sizes, the calling thread and other platforms are untouched; `FIXREG_PIN=0` turns it off).
 
 | Row | T=32 | T=16 | T=16 bound | T=32 bound (rejected) |
 |---|---|---|---|---|

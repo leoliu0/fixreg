@@ -1,4 +1,4 @@
-"""Tests for wild bootstrap inference in fereg (Python)."""
+"""Tests for wild bootstrap inference in fixreg (Python)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import fereg
+import fixreg
 
 
 def _synth_data(n: int = 240, seed: int = 42) -> pd.DataFrame:
@@ -92,7 +92,7 @@ def _explicit_dummy_wls_oracle(
     uniq_cl = np.unique(clusters)
     G = len(uniq_cl)
 
-    # Nonnested cluster SSC matching fereg / pyfixest
+    # Nonnested cluster SSC matching fixreg / pyfixest
     df_k = k + (p_tot - k if ssc_k_fixef == "full" else (len(df["fe1"].unique()) + len(df["fe2"].unique()) - 2))
     if ssc_k_fixef == "nonnested":
         # Check which FEs are nested in cluster
@@ -159,7 +159,7 @@ def test_explicit_dummy_oracle_parity():
     df = _synth_data(96, seed=7)
     # 4 clusters not nested with fe1 or fe2, 16 full-enumeration draws
     df["cl"] = np.arange(len(df)) % 4
-    m = fereg.feols("y ~ x1 + x2 | fe1 + fe2", data=df, weights="w", vcov={"CRV1": "cl"})
+    m = fixreg.feols("y ~ x1 + x2 | fe1 + fe2", data=df, weights="w", vcov={"CRV1": "cl"})
 
     R1 = np.array([[1.0, 2.0]])
     r1 = np.array([0.2])
@@ -175,7 +175,7 @@ def test_explicit_dummy_oracle_parity():
     R2 = np.eye(2)
     r2 = np.array([0.1, -0.2])
     stat_j, p_j, tb_j = _explicit_dummy_wls_oracle(df, R2, r2, impose_null=False)
-    wb_j = fereg.wildboottest(
+    wb_j = fixreg.wildboottest(
         m, R=R2, r=r2, reps=16, weights="rademacher", boot_type="11", impose_null=False, seed=1
     )
     assert wb_j.q == 2
@@ -187,7 +187,7 @@ def test_explicit_dummy_oracle_parity():
 
 def test_ols_mnw_weights_and_pval_types():
     df = _synth_data(240, seed=11)
-    m = fereg.feols("y ~ x1 + x2 | fe1 + fe2", data=df, vcov={"CRV1": "c1"})
+    m = fixreg.feols("y ~ x1 + x2 | fe1 + fe2", data=df, vcov={"CRV1": "c1"})
 
     for bt in ("11", "13", "31", "33"):
         res = m.wildboottest("x1", reps=99, boot_type=bt, seed=123, nthreads=1) if False else m.wildboottest(
@@ -226,7 +226,7 @@ def test_ols_mnw_weights_and_pval_types():
 
 def test_hetero_full_enum_and_fweights():
     df = _synth_data(120, seed=19)
-    m = fereg.feols("y ~ x1 + x2 | fe1", data=df, vcov="HC1")
+    m = fixreg.feols("y ~ x1 + x2 | fe1", data=df, vcov="HC1")
     for bt in ("11", "21", "31", "13", "33"):
         r_h = m.wildboottest("x1", reps=49, boot_type=bt, seed=9)
         assert r_h.method == "hetero"
@@ -237,7 +237,7 @@ def test_hetero_full_enum_and_fweights():
     # Full enumeration under Webb with G = 3 -> 6^3 = 216
     df_w = df.copy()
     df_w["g3"] = np.arange(len(df_w)) % 3
-    m3 = fereg.feols("y ~ x1 + x2 | fe1", data=df_w, vcov={"CRV1": "g3"})
+    m3 = fixreg.feols("y ~ x1 + x2 | fe1", data=df_w, vcov={"CRV1": "g3"})
     r_webb = m3.wildboottest("x1", reps=500, weights="webb", conf_int=False, seed=1)
     assert r_webb.full_enumeration is True
     assert r_webb.reps == 216
@@ -245,8 +245,8 @@ def test_hetero_full_enum_and_fweights():
     # fweights vs expanded rows parity
     df_fw = _synth_data(60, seed=23)
     df_exp = df_fw.loc[df_fw.index.repeat(df_fw["fw"])].reset_index(drop=True)
-    m_fw = fereg.feols("y ~ x1 + x2 | fe1", data=df_fw, weights="fw", weights_type="fweights", vcov={"CRV1": "c1"})
-    m_ex = fereg.feols("y ~ x1 + x2 | fe1", data=df_exp, vcov={"CRV1": "c1"})
+    m_fw = fixreg.feols("y ~ x1 + x2 | fe1", data=df_fw, weights="fw", weights_type="fweights", vcov={"CRV1": "c1"})
+    m_ex = fixreg.feols("y ~ x1 + x2 | fe1", data=df_exp, vcov={"CRV1": "c1"})
     r_fw = m_fw.wildboottest("x1", reps=49, seed=3, conf_int=False)
     r_ex = m_ex.wildboottest("x1", reps=49, seed=3, conf_int=False)
     assert r_fw.statistic == pytest.approx(r_ex.statistic, rel=1e-11, abs=1e-11)
@@ -255,7 +255,7 @@ def test_hetero_full_enum_and_fweights():
 
 def test_multicluster_bootcluster_posthoc_and_polars():
     df = _synth_data(200, seed=31)
-    m = fereg.feols("y ~ x1 + x2 | fe1", data=df, vcov={"CRV1": "c1 + c2"})
+    m = fixreg.feols("y ~ x1 + x2 | fe1", data=df, vcov={"CRV1": "c1 + c2"})
     r_2w = m.wildboottest("x1", reps=49, seed=17)
     assert r_2w.cluster == ["c1", "c2"]
     assert r_2w.n_clusters == 24
@@ -268,7 +268,7 @@ def test_multicluster_bootcluster_posthoc_and_polars():
     assert r_bc_list.n_clusters == 24
 
     # Post-hoc vcov override should be respected
-    m_iid = fereg.feols("y ~ x1 + x2 | fe1", data=df, vcov="iid")
+    m_iid = fixreg.feols("y ~ x1 + x2 | fe1", data=df, vcov="iid")
     m_iid.vcov({"CRV1": "c1"})
     r_post = m_iid.wildboottest("x1", reps=49, seed=17)
     assert r_post.method == "wildcluster"
@@ -276,14 +276,14 @@ def test_multicluster_bootcluster_posthoc_and_polars():
     assert r_post.n_clusters == 12
 
     # Cluster override from IID
-    m_plain = fereg.feols("y ~ x1 + x2 | fe1", data=df, vcov="iid")
+    m_plain = fixreg.feols("y ~ x1 + x2 | fe1", data=df, vcov="iid")
     r_ov = m_plain.wildboottest("x1", reps=49, cluster="c1", seed=17)
     assert r_ov.statistic == pytest.approx(r_post.statistic, rel=1e-12)
     assert r_ov.p_value == r_post.p_value
 
     # Polars input support
     pl = pytest.importorskip("polars")
-    m_pl = fereg.feols("y ~ x1 + x2 | fe1", data=pl.from_pandas(df), vcov="iid")
+    m_pl = fixreg.feols("y ~ x1 + x2 | fe1", data=pl.from_pandas(df), vcov="iid")
     r_pl = m_pl.wildboottest("x1", reps=49, cluster="c1", seed=17)
     assert r_pl.statistic == pytest.approx(r_ov.statistic, rel=1e-12)
     assert r_pl.p_value == r_ov.p_value
@@ -293,7 +293,7 @@ def test_iv_glm_ci_inversion_threads_and_outputs(capsys):
     df = _synth_data(240, seed=41)
 
     # IV WRE & score
-    iv = fereg.feols("y ~ x1 | fe1 | endog ~ z1 + z2", data=df, vcov={"CRV1": "c1"})
+    iv = fixreg.feols("y ~ x1 | fe1 | endog ~ z1 + z2", data=df, vcov={"CRV1": "c1"})
     r_wre = iv.wildboottest("endog", reps=99, method="wre", seed=5)
     assert r_wre.method == "wre"
     assert r_wre.stat_type == "t"
@@ -305,19 +305,19 @@ def test_iv_glm_ci_inversion_threads_and_outputs(capsys):
     assert r_score_iv.stat_type == "score F"
 
     # Poisson & Logit score
-    p = fereg.fepois("y_pois ~ x1 + x2 | fe1", data=df, vcov={"CRV1": "c1"})
+    p = fixreg.fepois("y_pois ~ x1 + x2 | fe1", data=df, vcov={"CRV1": "c1"})
     rp = p.wildboottest("x1", reps=99, seed=8)
     assert rp.method == "score"
     assert rp.stat_type == "score t"
     assert rp.conf_int is not None
 
-    lg = fereg.feglm("y_bin ~ x1 + x2 | fe2", data=df, family="logit", vcov={"CRV1": "c1"})
+    lg = fixreg.feglm("y_bin ~ x1 + x2 | fe2", data=df, family="logit", vcov={"CRV1": "c1"})
     rl = lg.wildboottest("x2", reps=99, seed=8)
     assert rl.method == "score"
     assert rl.stat_type == "score t"
 
     # CI inversion check: testing r = lo and r = hi gives p_val near alpha = 0.05
-    m = fereg.feols("y ~ x1 + x2 | fe1", data=df, vcov={"CRV1": "c1"})
+    m = fixreg.feols("y ~ x1 + x2 | fe1", data=df, vcov={"CRV1": "c1"})
     r_ci = m.wildboottest("x1", reps=199, level=0.95, seed=11, tol=1e-6)
     lo, hi = r_ci.conf_int
     assert lo < r_ci.point_estimate < hi
@@ -351,7 +351,7 @@ def test_iv_glm_ci_inversion_threads_and_outputs(capsys):
 def test_wildboot_errors():
     df = _synth_data(120, seed=53)
     df["x_collin"] = df["x1"] * 2.0
-    m = fereg.feols("y ~ x1 + x_collin + x2 | fe1", data=df, vcov={"CRV1": "c1"})
+    m = fixreg.feols("y ~ x1 + x_collin + x2 | fe1", data=df, vcov={"CRV1": "c1"})
 
     with pytest.raises(ValueError, match="collinearity"):
         m.wildboottest("x_collin", reps=19)
@@ -374,15 +374,15 @@ def test_wildboot_errors():
 
     df_t = df.copy()
     df_t["t"] = np.arange(len(df_t))
-    m_nw = fereg.feols("y ~ x1 + x2 | fe1", data=df_t, vcov="NW", vcov_kwargs={"time_id": "t", "lag": 2})
+    m_nw = fixreg.feols("y ~ x1 + x2 | fe1", data=df_t, vcov="NW", vcov_kwargs={"time_id": "t", "lag": 2})
     with pytest.raises(ValueError, match="not defined for 'NW'"):
         m_nw.wildboottest("x1", reps=19)
 
-    multi = fereg.feols("y + y_pois ~ x1 | fe1", data=df)
+    multi = fixreg.feols("y + y_pois ~ x1 | fe1", data=df)
     with pytest.raises(TypeError, match="FixestMulti"):
-        fereg.wildboottest(multi, "x1", reps=19)
+        fixreg.wildboottest(multi, "x1", reps=19)
 
-    lg = fereg.feglm("y_bin ~ x1 + x2 | fe2", data=df, family="logit")
+    lg = fixreg.feglm("y_bin ~ x1 + x2 | fe2", data=df, family="logit")
     bc = lg.bias_corr()
     with pytest.raises(ValueError, match="bias-corrected"):
         bc.wildboottest("x1", reps=19)

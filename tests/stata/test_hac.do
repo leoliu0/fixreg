@@ -1,24 +1,24 @@
-* test_hac.do -- fereg's ivreghdfe kernel options (bw, kernel, kiefer, dkraay(#), psd0/psda) vs
+* test_hac.do -- fixreg's ivreghdfe kernel options (bw, kernel, kiefer, dkraay(#), psd0/psda) vs
 * ivreghdfe 1.1.4 on IV and on OLS (ivreghdfe without endogenous regressors)
 *
 * IV: rf_compare_e of everything ivreghdfe posts (b and V within 1e-8, integer e() exact, other e()
 * scalars rtol 1e-6, every e() macro incl. e(vce) e(kernel) e(tvar) e(ivar) e(bwchoice)
 * e(hacsubtitleV) e(hacsubtitleV2), e(sample)) and the header lines (rf_display_diff of the part
-* above the coefficient table). OLS: fereg posts reghdfe's e(); b and V of the regressors within
+* above the coefficient table). OLS: fixreg posts reghdfe's e(); b and V of the regressors within
 * 1e-8, and N, df_r, F, N_clust, e(bw), e(kernel), e(tvar), e(ivar), e(bwchoice), e(vce),
 * e(vcetype), e(hacsubtitleV), e(hacsubtitleV2) equal to ivreghdfe's.
-* feppml/felogit (borrowed): a kernel with bw(1) (no lags) equals robust / clustering on time.
+* fixppml/fixlogit (borrowed): a kernel with bw(1) (no lags) equals robust / clustering on time.
 *
-* Run from tests/stata (needs fereg.plugin on the adopath and ivreghdfe/ivreg2/ranktest installed):
+* Run from tests/stata (needs fixreg.plugin on the adopath and ivreghdfe/ivreg2/ranktest installed):
 *   stata-mp -b do test_hac.do
 version 16
 clear all
 set more off
-capture confirm file "../../stata/fereg.ado"
+capture confirm file "../../stata/fixreg.ado"
 if (!_rc) adopath ++ "`c(pwd)'/../../stata"
-which fereg
+which fixreg
 which ivreghdfe
-findfile fereg.plugin
+findfile fixreg.plugin
 di as text "plugin: `r(fn)'"
 
 global IV_XMACROS version ivreg2cmd firsteqs
@@ -30,7 +30,7 @@ program header
 	tempfile fR fT
 	foreach side in R T {
 		local est = cond("`side'" == "R", "`ref'", "`test'")
-		local cmd = cond("`side'" == "R", "ivreghdfe", "fereg")
+		local cmd = cond("`side'" == "R", "ivreghdfe", "fixreg")
 		qui estimates restore `est'
 		qui log using "`f`side''", text replace name(rf_hdr)
 		`cmd'
@@ -39,20 +39,20 @@ program header
 	mata: rf_header_cmp("`fR'", "`fT'")
 end
 
-* check <ivreghdfe/fereg arguments> : IV, compare everything
+* check <ivreghdfe/fixreg arguments> : IV, compare everything
 capture program drop check
 program check
 	local spec `"`0'"'
 	if (!strpos(`"`spec'"', ",")) local spec `"`spec',"'
 	quietly ivreghdfe `spec' tol(1e-12)
 	estimates store R
-	fereg `spec' tol(1e-12)
+	fixreg `spec' tol(1e-12)
 	estimates store F
 	rf_compare_e R F, xscalars(ic) xmacros($IV_XMACROS) btol(1e-8) vtol(1e-8)
 	header R F
 end
 
-* checkols <arguments> : OLS through ivreghdfe (no endogenous regressors) vs fereg
+* checkols <arguments> : OLS through ivreghdfe (no endogenous regressors) vs fixreg
 capture program drop checkols
 program checkols
 	local spec `"`0'"'
@@ -63,12 +63,12 @@ program checkols
 	foreach m in vce vcetype kernel tvar ivar bwchoice hacsubtitleV hacsubtitleV2 clustvar1 clustvar2 {
 		local R_`m' `"`e(`m')'"'
 	}
-	* (fereg's reghdfe-style e(clustvar1) is also set with one cluster)
+	* (fixreg's reghdfe-style e(clustvar1) is also set with one cluster)
 	local xm = cond(`"`R_clustvar2'"' == "", "clustvar1", "")
 	foreach s in N df_r F N_clust bw {
 		local R_`s' = e(`s')
 	}
-	fereg `spec' tol(1e-12)
+	fixreg `spec' tol(1e-12)
 	estimates store F
 	local ms vce vcetype kernel tvar ivar bwchoice hacsubtitleV hacsubtitleV2 clustvar1 clustvar2
 	local ms : list ms - xm
@@ -274,11 +274,11 @@ di as result "time series passed"
 * ---------------------------------------------------------------------------
 capture program drop errcheck
 program errcheck
-	* errcheck "<arguments>" : fereg and ivreghdfe fail with the same rc and the same last line
+	* errcheck "<arguments>" : fixreg and ivreghdfe fail with the same rc and the same last line
 	args spec
 	tempfile fR fT
 	foreach side in R T {
-		local cmd = cond("`side'" == "R", "ivreghdfe", "fereg")
+		local cmd = cond("`side'" == "R", "ivreghdfe", "fixreg")
 		qui log using "`f`side''", text replace name(rf_err)
 		capture noisily `cmd' `spec'
 		local rc`side' = _rc
@@ -324,24 +324,24 @@ foreach spec in "bw(2)" "kiefer" "dkraay(2)" {
 	errcheck `"`iv', absorb(idcode) `spec'"'
 }
 xtset idcode year
-* fereg-only rules (no reference): kernels with hc2/hc3/crv3/dkraay/conley, psd without a kernel
+* fixreg-only rules (no reference): kernels with hc2/hc3/crv3/dkraay/conley, psd without a kernel
 gen double lat = 30 + mod(idcode, 17)
 gen double lon = -100 + mod(idcode, 23)
 foreach spec in "vce(hc2) bw(2)" "vce(crv3 idcode) bw(2)" "vce(dkraay) bw(2)" "vce(conley lat lon) bw(2)" "psd0" ///
 	"bw(2) sw" "bw(2) center" "bw(2) dofminus(1)" "bw(2) sdofminus(1)" {
-	capture fereg `ols', absorb(idcode) `spec'
+	capture fixreg `ols', absorb(idcode) `spec'
 	assert _rc == 198
 }
-capture fereg `iv', absorb(idcode) vce(hc3)
+capture fixreg `iv', absorb(idcode) vce(hc3)
 assert _rc == 198
 di as result "error paths passed"
 
 * ---------------------------------------------------------------------------
-* feppml / felogit (borrowed): no lags = robust / clustering on time; every kernel runs
+* fixppml / fixlogit (borrowed): no lags = robust / clustering on time; every kernel runs
 * ---------------------------------------------------------------------------
 gen int wks = round(hours / 4)
-foreach cmd in feppml felogit {
-	local y = cond("`cmd'" == "feppml", "wks", "union")
+foreach cmd in fixppml fixlogit {
+	local y = cond("`cmd'" == "fixppml", "wks", "union")
 	quietly `cmd' `y' age tenure, absorb(idcode) vce(robust)
 	estimates store A
 	`cmd' `y' age tenure, absorb(idcode) vce(robust) bw(1)
@@ -361,12 +361,12 @@ foreach cmd in feppml felogit {
 	`cmd' `y' age tenure, absorb(idcode) dkraay(3)
 	`cmd' `y' age tenure, absorb(idcode) vce(cluster idcode year) bw(2) kernel(tru)
 }
-felogit union age tenure, absorb(idcode) bw(3)
+fixlogit union age tenure, absorb(idcode) bw(3)
 assert "`e(vce)'" == "ac bartlett bw=3" & "`e(vcetype)'" == ""
-felogit union age tenure, absorb(idcode) kiefer
+fixlogit union age tenure, absorb(idcode) kiefer
 assert "`e(vce)'" == "ac truncated bw=" + string(e(bw))
-capture feppml wks age tenure, absorb(idcode) kiefer
+capture fixppml wks age tenure, absorb(idcode) kiefer
 assert _rc == 198
-di as result "feppml/felogit passed"
+di as result "fixppml/fixlogit passed"
 
 di as result "test_hac passed"

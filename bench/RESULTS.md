@@ -1,21 +1,21 @@
-# fereg benchmark results
+# fixreg benchmark results
 
 Generated 2026-10-12T22:14:10 by `run.py` from `results/results.csv`.
 Times are medians of the timed runs in seconds (`ms` = milliseconds); estimation call only, data in memory.
-`ratio` = fereg / fastest finished competitor. Gate: PASS iff fereg is faster than every competitor that
-finished (a competitor timeout counts as slower); `n/a` = fereg not run. `error`/`timeout`/`unsupported`
+`ratio` = fixreg / fastest finished competitor. Gate: PASS iff fixreg is faster than every competitor that
+finished (a competitor timeout counts as slower); `n/a` = fixreg not run. `error`/`timeout`/`unsupported`
 cells are explained in results.csv. Coefficient gap: max relative difference over shared non-constant
-coefficients versus fereg (versus fixest when fereg has no result for the row).
+coefficients versus fixreg (versus fixest when fixreg has no result for the row).
 
 **Gate summary:** 273 PASS, 0 FAIL.
 
-**fereg_py gate summary:** 273 PASS, 0 FAIL (section below).
+**fixreg_py gate summary:** 273 PASS, 0 FAIL (section below).
 
-**fereg_r gate summary:** 273 PASS, 0 FAIL (section below).
+**fixreg_r gate summary:** 273 PASS, 0 FAIL (section below).
 
 ## G1 OLS (fixest DGP)
 
-| config | T | fereg | reghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
+| config | T | fixreg | reghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | `fx_difficult_10000 y~x1 fe=indiv_id+year vcov=iid` | 16 | 2.0ms | 18.0ms | 9.0ms | 22.0ms | 6.6ms | 7.2ms | 0.30 | PASS |
 | `fx_difficult_10000 y~x1 fe=indiv_id+year vcov=iid` | 1 | 2.0ms | 19.0ms | 6.0ms | 5.0ms | 6.4ms | 7.2ms | 0.40 | PASS |
@@ -116,108 +116,108 @@ coefficients versus fereg (versus fixest when fereg has no result for the row).
 
 Coefficient gap:
 
-| config | T | vs | fereg | reghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr |
+| config | T | vs | fixreg | reghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
-| `fx_difficult_10000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 3.8e-15 | 3.5e-15 | 4.6e-15 | 3.8e-15 | 3.8e-15 |
-| `fx_difficult_10000 y~x1 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 3.1e-15 | 3.5e-15 | 4.6e-15 | 3.8e-15 | 3.8e-15 |
-| `fx_difficult_10000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 2.7e-15 | 4.5e-15 | 2.6e-13 | 4.2e-12 | 5.7e-15 |
-| `fx_difficult_10000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 1.8e-15 | 4.5e-15 | 2.6e-13 | 2.1e-13 | 5.7e-15 |
-| `fx_difficult_10000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 5.6e-15 | 3.7e-15 | 8.9e-16 | 4.7e-15 | 4.7e-15 |
-| `fx_difficult_10000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 5.3e-15 | 3.7e-15 | 8.9e-16 | 4.7e-15 | 4.4e-15 |
-| `fx_difficult_10000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 6.1e-15 | 5.7e-15 | 1.8e-12 | 1.3e-11 | 6.9e-15 |
-| `fx_difficult_10000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 5.5e-15 | 5.7e-15 | 1.8e-12 | 1.3e-11 | 6.7e-15 |
-| `fx_difficult_10000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.1e-14 | 8.6e-15 | 2.0e-15 | 8.5e-15 | 7.8e-15 |
-| `fx_difficult_10000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 1.0e-14 | 8.5e-15 | 2.0e-15 | 8.5e-15 | 7.8e-15 |
-| `fx_difficult_10000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 1.0e-14 | 6.8e-15 | 5.9e-12 | 6.7e-11 | 7.0e-15 |
-| `fx_difficult_10000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 1.1e-14 | 6.8e-15 | 5.9e-12 | 1.1e-11 | 7.0e-15 |
-| `fx_difficult_100000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 6.2e-15 | 8.8e-16 | 7.9e-15 | 8.8e-16 | 1.1e-15 |
-| `fx_difficult_100000 y~x1 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 6.2e-15 | 8.8e-16 | 7.9e-15 | 1.3e-15 | 6.6e-16 |
-| `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 2.2e-13 | 1.3e-15 | 3.3e-10 | 6.7e-08 | 2.9e-15 |
-| `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 2.2e-13 | 1.3e-15 | 3.3e-10 | 6.7e-08 | 3.1e-15 |
-| `fx_difficult_100000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.3e-14 | 2.4e-15 | 2.1e-14 | 3.2e-15 | 3.5e-15 |
-| `fx_difficult_100000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 1.3e-14 | 2.4e-15 | 2.1e-14 | 2.6e-15 | 3.9e-15 |
-| `fx_difficult_100000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 2.3e-12 | 3.6e-15 | 1.7e-09 | 7.9e-07 | 7.3e-15 |
-| `fx_difficult_100000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 2.3e-12 | 3.6e-15 | 1.7e-09 | 7.9e-07 | 7.3e-15 |
-| `fx_difficult_100000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.4e-14 | 2.9e-15 | 2.9e-14 | 3.2e-15 | 3.7e-15 |
-| `fx_difficult_100000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 1.5e-14 | 3.2e-15 | 2.9e-14 | 3.2e-15 | 3.9e-15 |
-| `fx_difficult_100000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 2.8e-12 | 3.7e-15 | 3.3e-09 | 1.6e-06 | 7.2e-15 |
-| `fx_difficult_100000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 2.8e-12 | 3.7e-15 | 3.3e-09 | 1.5e-06 | 7.5e-15 |
-| `fx_difficult_1000000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.0e-14 | 6.6e-16 | 3.0e-14 | 6.6e-16 | 2.2e-16 |
-| `fx_difficult_1000000 y~x1 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 1.1e-14 | 6.6e-16 | 3.0e-14 | 2.4e-15 | 1.8e-15 |
-| `fx_difficult_1000000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 4.8e-14 | 1.1e-15 | 1.4e-06 | 4.0e-06 | 2.2e-16 |
-| `fx_difficult_1000000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 7.9e-14 | 1.1e-15 | 1.4e-06 | 3.7e-06 | 2.2e-16 |
-| `fx_difficult_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=cluster:indiv_id` | 16 | fereg |  | 1.9e-14 | 1.7e-15 | 7.3e-14 | 1.3e-15 | 3.3e-15 |
-| `fx_difficult_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=cluster:indiv_id` | 1 | fereg |  | 1.8e-14 | 1.7e-15 | 7.3e-14 | 1.3e-15 | 3.3e-15 |
-| `fx_difficult_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.9e-14 | 1.7e-15 | 7.3e-14 | 1.3e-15 | 3.3e-15 |
-| `fx_difficult_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 1.8e-14 | 1.7e-15 | 7.3e-14 | 1.3e-15 | 3.3e-15 |
-| `fx_difficult_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=cluster:indiv_id` | 16 | fereg |  | 2.2e-13 | 1.3e-15 | 1.4e-06 | 4.5e-06 | 3.8e-15 |
-| `fx_difficult_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=cluster:indiv_id` | 1 | fereg |  | 1.2e-13 | 1.3e-15 | 1.4e-06 | 5.6e-06 | 3.7e-15 |
-| `fx_difficult_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 2.2e-13 | 1.3e-15 | 1.4e-06 | 5.6e-06 | 3.7e-15 |
-| `fx_difficult_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 1.2e-13 | 1.3e-15 | 1.4e-06 | 5.6e-06 | 3.7e-15 |
-| `fx_difficult_1000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 6.0e-14 | 2.5e-15 | 7.3e-14 | 1.5e-15 | 4.0e-15 |
-| `fx_difficult_1000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 5.8e-14 | 2.3e-15 | 7.3e-14 | 1.5e-15 | 3.5e-15 |
-| `fx_difficult_1000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 2.7e-13 | 2.0e-15 | 4.3e-06 | 1.0e-05 | 3.3e-15 |
-| `fx_difficult_1000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 4.4e-13 | 2.0e-15 | 4.3e-06 | 1.1e-05 | 3.7e-15 |
-| `fx_difficult_10000000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 5.7e-14 | 2.0e-15 | 6.5e-14 | 1.6e-15 | 1.3e-15 |
-| `fx_difficult_10000000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  |  | 2.2e-15 | 1.6e-08 | 8.6e-07 | 1.6e-14 |
-| `fx_difficult_10000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=cluster:indiv_id` | 16 | fereg |  | 1.1e-13 | 4.3e-15 | 1.7e-13 | 8.0e-15 | 8.4e-15 |
-| `fx_difficult_10000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.1e-13 | 4.3e-15 | 1.7e-13 | 8.0e-15 | 8.4e-15 |
-| `fx_difficult_10000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=cluster:indiv_id` | 16 | fereg |  |  | 4.7e-15 | 1.5e-06 |  | 4.4e-14 |
-| `fx_difficult_10000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  |  | 4.7e-15 | 1.5e-06 |  | 7.4e-14 |
-| `fx_difficult_10000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.5e-13 | 5.2e-15 | 2.2e-13 | 8.2e-15 | 8.9e-15 |
-| `fx_difficult_10000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  |  | 4.8e-15 | 4.6e-06 |  | 1.1e-13 |
-| `fx_simple_10000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 4.4e-16 | 2.2e-16 | 3.1e-15 | 4.4e-16 | 6.6e-16 |
-| `fx_simple_10000 y~x1 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 2.2e-16 | 2.2e-16 | 3.1e-15 | 4.4e-16 | 6.6e-16 |
-| `fx_simple_10000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 1.3e-15 | 1.7e-15 | 6.8e-15 | 1.5e-15 | 2.4e-15 |
-| `fx_simple_10000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 1.1e-15 | 1.7e-15 | 6.8e-15 | 1.7e-15 | 2.4e-15 |
-| `fx_simple_10000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 6.1e-15 | 6.4e-15 | 1.3e-15 | 6.2e-15 | 6.1e-15 |
-| `fx_simple_10000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 6.1e-15 | 6.4e-15 | 1.3e-15 | 6.2e-15 | 6.1e-15 |
-| `fx_simple_10000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 9.2e-15 | 9.3e-15 | 7.5e-15 | 9.2e-15 | 1.0e-14 |
-| `fx_simple_10000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 8.9e-15 | 9.3e-15 | 7.5e-15 | 1.0e-14 | 1.0e-14 |
-| `fx_simple_10000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 8.9e-15 | 8.1e-15 | 1.5e-15 | 7.7e-15 | 7.7e-15 |
-| `fx_simple_10000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 9.7e-15 | 8.1e-15 | 1.5e-15 | 8.1e-15 | 7.7e-15 |
-| `fx_simple_10000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 9.2e-15 | 1.1e-14 | 9.9e-15 | 9.9e-15 | 1.2e-14 |
-| `fx_simple_10000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 1.1e-14 | 1.1e-14 | 9.9e-15 | 1.1e-14 | 1.2e-14 |
-| `fx_simple_100000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.7e-14 | 4.4e-16 | 7.7e-15 | 0.0e+00 | 0.0e+00 |
-| `fx_simple_100000 y~x1 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 1.6e-14 | 4.4e-16 | 7.7e-15 | 0.0e+00 | 4.4e-16 |
-| `fx_simple_100000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 1.1e-14 | 1.5e-15 | 9.7e-15 | 6.6e-16 | 4.4e-16 |
-| `fx_simple_100000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 1.1e-14 | 1.5e-15 | 9.7e-15 | 1.1e-15 | 2.2e-16 |
-| `fx_simple_100000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.7e-14 | 2.8e-15 | 2.5e-14 | 3.3e-15 | 3.4e-15 |
-| `fx_simple_100000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 1.6e-14 | 2.8e-15 | 2.5e-14 | 3.3e-15 | 3.4e-15 |
-| `fx_simple_100000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 1.3e-14 | 2.9e-15 | 2.2e-14 | 2.6e-15 | 2.9e-15 |
-| `fx_simple_100000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 1.2e-14 | 2.9e-15 | 2.2e-14 | 2.7e-15 | 2.9e-15 |
-| `fx_simple_100000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.7e-14 | 3.9e-15 | 2.5e-14 | 3.9e-15 | 3.2e-15 |
-| `fx_simple_100000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 2.0e-14 | 3.7e-15 | 2.5e-14 | 4.2e-15 | 3.7e-15 |
-| `fx_simple_100000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 2.6e-14 | 2.3e-15 | 2.2e-14 | 2.3e-15 | 2.9e-15 |
-| `fx_simple_100000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 2.5e-14 | 2.8e-15 | 2.2e-14 | 2.5e-15 | 3.1e-15 |
-| `fx_simple_1000000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 5.7e-15 | 1.0e-15 | 2.3e-15 | 1.1e-16 | 1.1e-16 |
-| `fx_simple_1000000 y~x1 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 6.4e-15 | 1.0e-15 | 2.3e-15 | 6.7e-16 | 4.4e-16 |
-| `fx_simple_1000000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 4.8e-14 | 6.7e-16 | 7.0e-15 | 4.4e-16 | 4.4e-16 |
-| `fx_simple_1000000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 4.8e-14 | 6.7e-16 | 7.0e-15 | 0.0e+00 | 1.9e-15 |
-| `fx_simple_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=cluster:indiv_id` | 16 | fereg |  | 2.7e-14 | 2.0e-15 | 8.7e-14 | 2.4e-15 | 3.1e-15 |
-| `fx_simple_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=cluster:indiv_id` | 1 | fereg |  | 2.7e-14 | 2.0e-15 | 8.7e-14 | 2.4e-15 | 2.9e-15 |
-| `fx_simple_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 2.7e-14 | 2.0e-15 | 8.7e-14 | 2.4e-15 | 3.1e-15 |
-| `fx_simple_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 2.7e-14 | 2.0e-15 | 8.7e-14 | 2.4e-15 | 2.9e-15 |
-| `fx_simple_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=cluster:indiv_id` | 16 | fereg |  | 5.4e-14 | 8.9e-16 | 5.6e-14 | 2.0e-15 | 1.8e-15 |
-| `fx_simple_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=cluster:indiv_id` | 1 | fereg |  | 5.3e-14 | 8.9e-16 | 5.6e-14 | 2.2e-15 | 1.5e-15 |
-| `fx_simple_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 5.4e-14 | 8.9e-16 | 5.6e-14 | 2.4e-15 | 1.7e-15 |
-| `fx_simple_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 5.3e-14 | 8.9e-16 | 5.6e-14 | 2.0e-15 | 1.3e-15 |
-| `fx_simple_1000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 5.7e-14 | 2.4e-15 | 8.7e-14 | 2.2e-15 | 2.9e-15 |
-| `fx_simple_1000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 5.3e-14 | 2.0e-15 | 8.7e-14 | 2.2e-15 | 2.7e-15 |
-| `fx_simple_1000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 3.9e-14 | 1.7e-15 | 5.6e-14 | 2.9e-15 | 3.7e-15 |
-| `fx_simple_1000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 3.7e-14 | 1.6e-15 | 5.6e-14 | 2.3e-15 | 3.4e-15 |
-| `fx_simple_10000000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.1e-13 | 3.2e-15 | 4.7e-14 | 1.1e-15 | 8.9e-16 |
-| `fx_simple_10000000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 1.6e-13 | 4.9e-15 | 2.0e-14 | 1.2e-15 | 1.2e-15 |
-| `fx_simple_10000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=cluster:indiv_id` | 16 | fereg |  | 2.3e-13 | 3.8e-15 | 2.7e-13 | 9.5e-15 | 1.1e-14 |
-| `fx_simple_10000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 2.3e-13 | 3.8e-15 | 2.7e-13 | 9.5e-15 | 1.1e-14 |
-| `fx_simple_10000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=cluster:indiv_id` | 16 | fereg |  | 2.3e-13 | 5.1e-15 | 1.7e-13 | 1.0e-14 | 1.1e-14 |
-| `fx_simple_10000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 2.3e-13 | 5.1e-15 | 1.7e-13 | 5.5e-15 | 1.1e-14 |
-| `fx_simple_10000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 2.3e-13 | 5.6e-15 | 2.7e-13 | 9.2e-15 | 1.1e-14 |
-| `fx_simple_10000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 1.1e-13 | 5.5e-15 | 1.7e-13 | 5.4e-15 | 1.1e-14 |
+| `fx_difficult_10000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 3.8e-15 | 3.5e-15 | 4.6e-15 | 3.8e-15 | 3.8e-15 |
+| `fx_difficult_10000 y~x1 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 3.1e-15 | 3.5e-15 | 4.6e-15 | 3.8e-15 | 3.8e-15 |
+| `fx_difficult_10000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 2.7e-15 | 4.5e-15 | 2.6e-13 | 4.2e-12 | 5.7e-15 |
+| `fx_difficult_10000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 1.8e-15 | 4.5e-15 | 2.6e-13 | 2.1e-13 | 5.7e-15 |
+| `fx_difficult_10000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 5.6e-15 | 3.7e-15 | 8.9e-16 | 4.7e-15 | 4.7e-15 |
+| `fx_difficult_10000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 5.3e-15 | 3.7e-15 | 8.9e-16 | 4.7e-15 | 4.4e-15 |
+| `fx_difficult_10000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 6.1e-15 | 5.7e-15 | 1.8e-12 | 1.3e-11 | 6.9e-15 |
+| `fx_difficult_10000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 5.5e-15 | 5.7e-15 | 1.8e-12 | 1.3e-11 | 6.7e-15 |
+| `fx_difficult_10000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.1e-14 | 8.6e-15 | 2.0e-15 | 8.5e-15 | 7.8e-15 |
+| `fx_difficult_10000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 1.0e-14 | 8.5e-15 | 2.0e-15 | 8.5e-15 | 7.8e-15 |
+| `fx_difficult_10000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 1.0e-14 | 6.8e-15 | 5.9e-12 | 6.7e-11 | 7.0e-15 |
+| `fx_difficult_10000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 1.1e-14 | 6.8e-15 | 5.9e-12 | 1.1e-11 | 7.0e-15 |
+| `fx_difficult_100000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 6.2e-15 | 8.8e-16 | 7.9e-15 | 8.8e-16 | 1.1e-15 |
+| `fx_difficult_100000 y~x1 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 6.2e-15 | 8.8e-16 | 7.9e-15 | 1.3e-15 | 6.6e-16 |
+| `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 2.2e-13 | 1.3e-15 | 3.3e-10 | 6.7e-08 | 2.9e-15 |
+| `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 2.2e-13 | 1.3e-15 | 3.3e-10 | 6.7e-08 | 3.1e-15 |
+| `fx_difficult_100000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.3e-14 | 2.4e-15 | 2.1e-14 | 3.2e-15 | 3.5e-15 |
+| `fx_difficult_100000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 1.3e-14 | 2.4e-15 | 2.1e-14 | 2.6e-15 | 3.9e-15 |
+| `fx_difficult_100000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 2.3e-12 | 3.6e-15 | 1.7e-09 | 7.9e-07 | 7.3e-15 |
+| `fx_difficult_100000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 2.3e-12 | 3.6e-15 | 1.7e-09 | 7.9e-07 | 7.3e-15 |
+| `fx_difficult_100000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.4e-14 | 2.9e-15 | 2.9e-14 | 3.2e-15 | 3.7e-15 |
+| `fx_difficult_100000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 1.5e-14 | 3.2e-15 | 2.9e-14 | 3.2e-15 | 3.9e-15 |
+| `fx_difficult_100000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 2.8e-12 | 3.7e-15 | 3.3e-09 | 1.6e-06 | 7.2e-15 |
+| `fx_difficult_100000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 2.8e-12 | 3.7e-15 | 3.3e-09 | 1.5e-06 | 7.5e-15 |
+| `fx_difficult_1000000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.0e-14 | 6.6e-16 | 3.0e-14 | 6.6e-16 | 2.2e-16 |
+| `fx_difficult_1000000 y~x1 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 1.1e-14 | 6.6e-16 | 3.0e-14 | 2.4e-15 | 1.8e-15 |
+| `fx_difficult_1000000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 4.8e-14 | 1.1e-15 | 1.4e-06 | 4.0e-06 | 2.2e-16 |
+| `fx_difficult_1000000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 7.9e-14 | 1.1e-15 | 1.4e-06 | 3.7e-06 | 2.2e-16 |
+| `fx_difficult_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=cluster:indiv_id` | 16 | fixreg |  | 1.9e-14 | 1.7e-15 | 7.3e-14 | 1.3e-15 | 3.3e-15 |
+| `fx_difficult_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=cluster:indiv_id` | 1 | fixreg |  | 1.8e-14 | 1.7e-15 | 7.3e-14 | 1.3e-15 | 3.3e-15 |
+| `fx_difficult_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.9e-14 | 1.7e-15 | 7.3e-14 | 1.3e-15 | 3.3e-15 |
+| `fx_difficult_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 1.8e-14 | 1.7e-15 | 7.3e-14 | 1.3e-15 | 3.3e-15 |
+| `fx_difficult_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=cluster:indiv_id` | 16 | fixreg |  | 2.2e-13 | 1.3e-15 | 1.4e-06 | 4.5e-06 | 3.8e-15 |
+| `fx_difficult_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=cluster:indiv_id` | 1 | fixreg |  | 1.2e-13 | 1.3e-15 | 1.4e-06 | 5.6e-06 | 3.7e-15 |
+| `fx_difficult_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 2.2e-13 | 1.3e-15 | 1.4e-06 | 5.6e-06 | 3.7e-15 |
+| `fx_difficult_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 1.2e-13 | 1.3e-15 | 1.4e-06 | 5.6e-06 | 3.7e-15 |
+| `fx_difficult_1000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 6.0e-14 | 2.5e-15 | 7.3e-14 | 1.5e-15 | 4.0e-15 |
+| `fx_difficult_1000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 5.8e-14 | 2.3e-15 | 7.3e-14 | 1.5e-15 | 3.5e-15 |
+| `fx_difficult_1000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 2.7e-13 | 2.0e-15 | 4.3e-06 | 1.0e-05 | 3.3e-15 |
+| `fx_difficult_1000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 4.4e-13 | 2.0e-15 | 4.3e-06 | 1.1e-05 | 3.7e-15 |
+| `fx_difficult_10000000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 5.7e-14 | 2.0e-15 | 6.5e-14 | 1.6e-15 | 1.3e-15 |
+| `fx_difficult_10000000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  |  | 2.2e-15 | 1.6e-08 | 8.6e-07 | 1.6e-14 |
+| `fx_difficult_10000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=cluster:indiv_id` | 16 | fixreg |  | 1.1e-13 | 4.3e-15 | 1.7e-13 | 8.0e-15 | 8.4e-15 |
+| `fx_difficult_10000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.1e-13 | 4.3e-15 | 1.7e-13 | 8.0e-15 | 8.4e-15 |
+| `fx_difficult_10000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=cluster:indiv_id` | 16 | fixreg |  |  | 4.7e-15 | 1.5e-06 |  | 4.4e-14 |
+| `fx_difficult_10000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  |  | 4.7e-15 | 1.5e-06 |  | 7.4e-14 |
+| `fx_difficult_10000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.5e-13 | 5.2e-15 | 2.2e-13 | 8.2e-15 | 8.9e-15 |
+| `fx_difficult_10000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  |  | 4.8e-15 | 4.6e-06 |  | 1.1e-13 |
+| `fx_simple_10000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 4.4e-16 | 2.2e-16 | 3.1e-15 | 4.4e-16 | 6.6e-16 |
+| `fx_simple_10000 y~x1 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 2.2e-16 | 2.2e-16 | 3.1e-15 | 4.4e-16 | 6.6e-16 |
+| `fx_simple_10000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 1.3e-15 | 1.7e-15 | 6.8e-15 | 1.5e-15 | 2.4e-15 |
+| `fx_simple_10000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 1.1e-15 | 1.7e-15 | 6.8e-15 | 1.7e-15 | 2.4e-15 |
+| `fx_simple_10000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 6.1e-15 | 6.4e-15 | 1.3e-15 | 6.2e-15 | 6.1e-15 |
+| `fx_simple_10000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 6.1e-15 | 6.4e-15 | 1.3e-15 | 6.2e-15 | 6.1e-15 |
+| `fx_simple_10000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 9.2e-15 | 9.3e-15 | 7.5e-15 | 9.2e-15 | 1.0e-14 |
+| `fx_simple_10000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 8.9e-15 | 9.3e-15 | 7.5e-15 | 1.0e-14 | 1.0e-14 |
+| `fx_simple_10000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 8.9e-15 | 8.1e-15 | 1.5e-15 | 7.7e-15 | 7.7e-15 |
+| `fx_simple_10000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 9.7e-15 | 8.1e-15 | 1.5e-15 | 8.1e-15 | 7.7e-15 |
+| `fx_simple_10000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 9.2e-15 | 1.1e-14 | 9.9e-15 | 9.9e-15 | 1.2e-14 |
+| `fx_simple_10000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 1.1e-14 | 1.1e-14 | 9.9e-15 | 1.1e-14 | 1.2e-14 |
+| `fx_simple_100000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.7e-14 | 4.4e-16 | 7.7e-15 | 0.0e+00 | 0.0e+00 |
+| `fx_simple_100000 y~x1 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 1.6e-14 | 4.4e-16 | 7.7e-15 | 0.0e+00 | 4.4e-16 |
+| `fx_simple_100000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 1.1e-14 | 1.5e-15 | 9.7e-15 | 6.6e-16 | 4.4e-16 |
+| `fx_simple_100000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 1.1e-14 | 1.5e-15 | 9.7e-15 | 1.1e-15 | 2.2e-16 |
+| `fx_simple_100000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.7e-14 | 2.8e-15 | 2.5e-14 | 3.3e-15 | 3.4e-15 |
+| `fx_simple_100000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 1.6e-14 | 2.8e-15 | 2.5e-14 | 3.3e-15 | 3.4e-15 |
+| `fx_simple_100000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 1.3e-14 | 2.9e-15 | 2.2e-14 | 2.6e-15 | 2.9e-15 |
+| `fx_simple_100000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 1.2e-14 | 2.9e-15 | 2.2e-14 | 2.7e-15 | 2.9e-15 |
+| `fx_simple_100000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.7e-14 | 3.9e-15 | 2.5e-14 | 3.9e-15 | 3.2e-15 |
+| `fx_simple_100000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 2.0e-14 | 3.7e-15 | 2.5e-14 | 4.2e-15 | 3.7e-15 |
+| `fx_simple_100000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 2.6e-14 | 2.3e-15 | 2.2e-14 | 2.3e-15 | 2.9e-15 |
+| `fx_simple_100000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 2.5e-14 | 2.8e-15 | 2.2e-14 | 2.5e-15 | 3.1e-15 |
+| `fx_simple_1000000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 5.7e-15 | 1.0e-15 | 2.3e-15 | 1.1e-16 | 1.1e-16 |
+| `fx_simple_1000000 y~x1 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 6.4e-15 | 1.0e-15 | 2.3e-15 | 6.7e-16 | 4.4e-16 |
+| `fx_simple_1000000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 4.8e-14 | 6.7e-16 | 7.0e-15 | 4.4e-16 | 4.4e-16 |
+| `fx_simple_1000000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 4.8e-14 | 6.7e-16 | 7.0e-15 | 0.0e+00 | 1.9e-15 |
+| `fx_simple_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=cluster:indiv_id` | 16 | fixreg |  | 2.7e-14 | 2.0e-15 | 8.7e-14 | 2.4e-15 | 3.1e-15 |
+| `fx_simple_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=cluster:indiv_id` | 1 | fixreg |  | 2.7e-14 | 2.0e-15 | 8.7e-14 | 2.4e-15 | 2.9e-15 |
+| `fx_simple_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 2.7e-14 | 2.0e-15 | 8.7e-14 | 2.4e-15 | 3.1e-15 |
+| `fx_simple_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 2.7e-14 | 2.0e-15 | 8.7e-14 | 2.4e-15 | 2.9e-15 |
+| `fx_simple_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=cluster:indiv_id` | 16 | fixreg |  | 5.4e-14 | 8.9e-16 | 5.6e-14 | 2.0e-15 | 1.8e-15 |
+| `fx_simple_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=cluster:indiv_id` | 1 | fixreg |  | 5.3e-14 | 8.9e-16 | 5.6e-14 | 2.2e-15 | 1.5e-15 |
+| `fx_simple_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 5.4e-14 | 8.9e-16 | 5.6e-14 | 2.4e-15 | 1.7e-15 |
+| `fx_simple_1000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 5.3e-14 | 8.9e-16 | 5.6e-14 | 2.0e-15 | 1.3e-15 |
+| `fx_simple_1000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 5.7e-14 | 2.4e-15 | 8.7e-14 | 2.2e-15 | 2.9e-15 |
+| `fx_simple_1000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 5.3e-14 | 2.0e-15 | 8.7e-14 | 2.2e-15 | 2.7e-15 |
+| `fx_simple_1000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 3.9e-14 | 1.7e-15 | 5.6e-14 | 2.9e-15 | 3.7e-15 |
+| `fx_simple_1000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 3.7e-14 | 1.6e-15 | 5.6e-14 | 2.3e-15 | 3.4e-15 |
+| `fx_simple_10000000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.1e-13 | 3.2e-15 | 4.7e-14 | 1.1e-15 | 8.9e-16 |
+| `fx_simple_10000000 y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 1.6e-13 | 4.9e-15 | 2.0e-14 | 1.2e-15 | 1.2e-15 |
+| `fx_simple_10000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=cluster:indiv_id` | 16 | fixreg |  | 2.3e-13 | 3.8e-15 | 2.7e-13 | 9.5e-15 | 1.1e-14 |
+| `fx_simple_10000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 2.3e-13 | 3.8e-15 | 2.7e-13 | 9.5e-15 | 1.1e-14 |
+| `fx_simple_10000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=cluster:indiv_id` | 16 | fixreg |  | 2.3e-13 | 5.1e-15 | 1.7e-13 | 1.0e-14 | 1.1e-14 |
+| `fx_simple_10000000 y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 2.3e-13 | 5.1e-15 | 1.7e-13 | 5.5e-15 | 1.1e-14 |
+| `fx_simple_10000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 2.3e-13 | 5.6e-15 | 2.7e-13 | 9.2e-15 | 1.1e-14 |
+| `fx_simple_10000000 y~x1+x2+x3+x4+x5+x6+x7+x8+x9+x10 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 1.1e-13 | 5.5e-15 | 1.7e-13 | 5.4e-15 | 1.1e-14 |
 
 ## G2 AKM
 
-| config | T | fereg | reghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
+| config | T | fixreg | reghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | `akm_baseline_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | 0.156 | 6.436 | 0.745 | 0.425 | 6.777 | 0.471 | 0.37 | PASS |
 | `akm_baseline_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | 0.235 | 10.744 | 2.224 | 0.829 | 10.356 | 0.949 | 0.28 | PASS |
@@ -273,63 +273,63 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg | reghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr |
+| config | T | vs | fixreg | reghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
-| `akm_baseline_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 3.7e-14 | 2.2e-15 | 4.6e-14 | 7.9e-14 | 1.3e-15 |
-| `akm_baseline_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 3.5e-14 | 2.2e-15 | 4.6e-14 | 7.7e-14 | 1.6e-15 |
-| `akm_freeze_1_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 5.1e-14 | 8.9e-16 | 2.6e-14 | 4.1e-14 | 1.6e-15 |
-| `akm_freeze_1_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 4.5e-14 | 8.9e-16 | 2.6e-14 | 2.1e-14 | 1.3e-15 |
-| `akm_freeze_2_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 8.3e-14 | 6.7e-16 | 2.7e-15 | 7.1e-13 | 2.2e-16 |
-| `akm_freeze_2_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 7.4e-14 | 6.7e-16 | 2.7e-15 | 7.1e-13 | 1.1e-15 |
-| `akm_freeze_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 1.5e-14 | 2.3e-15 | 6.9e-14 | 6.9e-14 | 4.0e-15 |
-| `akm_freeze_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 7.2e-15 | 2.3e-15 | 6.9e-14 | 9.8e-14 | 3.4e-15 |
-| `akm_freeze_4_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 2.5e-14 | 0.0e+00 | 7.4e-14 | 2.0e-13 | 2.4e-15 |
-| `akm_freeze_4_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 3.1e-14 | 0.0e+00 | 7.4e-14 | 2.0e-13 | 2.1e-15 |
-| `akm_freeze_5_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 5.7e-14 | 1.6e-15 | 1.4e-14 | 9.6e-13 | 3.8e-15 |
-| `akm_freeze_5_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 7.3e-14 | 1.6e-15 | 1.4e-14 | 9.8e-13 | 4.9e-15 |
-| `akm_freeze_6_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 9.7e-13 | 4.4e-16 | 3.2e-10 |  | 8.9e-16 |
-| `akm_freeze_6_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 9.0e-13 | 4.4e-16 | 3.2e-10 |  | 4.4e-16 |
-| `akm_interaction_1_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 3.3e-14 | 2.2e-16 | 4.4e-16 | 1.6e-15 | 4.4e-16 |
-| `akm_interaction_1_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 3.3e-14 | 2.2e-16 | 4.4e-16 | 2.4e-15 | 1.6e-15 |
-| `akm_interaction_2_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 2.8e-14 | 1.4e-15 | 1.1e-13 | 4.3e-12 | 2.7e-15 |
-| `akm_interaction_2_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 2.9e-14 | 1.4e-15 | 1.1e-13 | 4.3e-12 | 3.3e-15 |
-| `akm_interaction_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 3.9e-14 | 5.6e-16 | 3.5e-13 | 1.2e-12 | 5.6e-16 |
-| `akm_interaction_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 4.7e-14 | 5.6e-16 | 3.5e-13 | 1.2e-12 | 2.2e-15 |
-| `akm_interaction_4_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 1.1e-12 | 1.1e-16 | 2.4e-08 |  | 2.0e-15 |
-| `akm_interaction_4_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 1.1e-12 | 1.1e-16 | 2.4e-08 |  | 2.3e-15 |
-| `akm_mobility_1_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 2.3e-14 | 2.2e-16 | 6.9e-14 | 1.3e-13 | 1.3e-15 |
-| `akm_mobility_1_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 2.5e-14 | 2.2e-16 | 6.9e-14 | 1.3e-14 | 3.1e-15 |
-| `akm_mobility_2_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 3.4e-14 | 1.6e-15 | 2.0e-14 | 2.4e-15 | 2.2e-15 |
-| `akm_mobility_2_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 3.4e-14 | 1.6e-15 | 2.0e-14 | 8.9e-16 | 1.6e-15 |
-| `akm_mobility_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 2.8e-14 | 0.0e+00 | 7.0e-14 | 1.9e-13 | 2.2e-16 |
-| `akm_mobility_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 3.0e-14 | 0.0e+00 | 7.0e-14 | 2.1e-13 | 1.3e-15 |
-| `akm_mobility_4_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 4.7e-14 | 1.4e-15 | 9.1e-13 | 8.4e-13 | 1.2e-15 |
-| `akm_mobility_4_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 2.1e-14 | 1.4e-15 | 9.1e-13 | 9.4e-13 | 2.2e-15 |
-| `akm_mobility_5_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 1.3e-13 | 1.1e-16 | 4.7e-10 |  | 1.4e-15 |
-| `akm_mobility_5_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 8.5e-14 | 1.1e-16 | 4.7e-10 |  | 5.6e-16 |
-| `akm_mobility_6_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 4.6e-12 | 1.3e-15 | 5.4e-07 |  | 2.2e-15 |
-| `akm_mobility_6_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 4.8e-12 | 1.3e-15 | 5.4e-07 |  | 1.7e-15 |
-| `akm_scale_1_10000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 9.3e-15 | 3.4e-15 | 5.6e-12 | 1.2e-10 | 3.6e-15 |
-| `akm_scale_1_10000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 2.4e-14 | 3.4e-15 | 5.6e-12 | 1.2e-10 | 3.6e-15 |
-| `akm_scale_2_100000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 1.0e-15 | 1.1e-15 | 3.1e-13 | 1.1e-11 | 1.1e-15 |
-| `akm_scale_2_100000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 5.6e-16 | 1.1e-15 | 3.1e-13 | 1.1e-11 | 5.6e-16 |
-| `akm_scale_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 2.9e-14 | 6.7e-16 | 2.8e-14 | 8.4e-15 | 2.2e-16 |
-| `akm_scale_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 2.0e-14 | 6.7e-16 | 2.8e-14 | 9.8e-15 | 8.9e-16 |
-| `akm_scale_4_10000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 7.8e-14 | 1.1e-14 | 2.1e-13 | 6.7e-16 | 2.1e-15 |
-| `akm_sorting_1_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 5.0e-14 | 8.8e-16 | 8.8e-16 | 1.0e-14 | 8.8e-16 |
-| `akm_sorting_1_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 5.6e-14 | 8.8e-16 | 8.8e-16 | 1.0e-14 | 0.0e+00 |
-| `akm_sorting_2_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 5.0e-14 | 2.2e-16 | 2.0e-13 | 2.2e-13 | 1.1e-15 |
-| `akm_sorting_2_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 4.9e-14 | 2.2e-16 | 2.0e-13 | 2.2e-13 | 2.4e-15 |
-| `akm_sorting_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 1.3e-14 | 0.0e+00 | 3.0e-14 | 1.1e-13 | 1.3e-15 |
-| `akm_sorting_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 1.5e-14 | 0.0e+00 | 3.0e-14 | 1.1e-13 | 0.0e+00 |
-| `akm_sorting_4_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 2.1e-14 | 1.3e-15 | 1.0e-11 | 8.2e-11 | 2.0e-15 |
-| `akm_sorting_4_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 1.2e-14 | 1.3e-15 | 1.0e-11 | 8.2e-11 | 2.7e-15 |
-| `akm_sorting_5_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fereg |  | 8.2e-15 | 8.8e-16 | 7.1e-12 | 7.7e-11 | 1.1e-15 |
-| `akm_sorting_5_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fereg |  | 5.8e-15 | 8.8e-16 | 7.1e-12 | 6.8e-11 | 6.6e-16 |
+| `akm_baseline_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 3.7e-14 | 2.2e-15 | 4.6e-14 | 7.9e-14 | 1.3e-15 |
+| `akm_baseline_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 3.5e-14 | 2.2e-15 | 4.6e-14 | 7.7e-14 | 1.6e-15 |
+| `akm_freeze_1_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 5.1e-14 | 8.9e-16 | 2.6e-14 | 4.1e-14 | 1.6e-15 |
+| `akm_freeze_1_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 4.5e-14 | 8.9e-16 | 2.6e-14 | 2.1e-14 | 1.3e-15 |
+| `akm_freeze_2_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 8.3e-14 | 6.7e-16 | 2.7e-15 | 7.1e-13 | 2.2e-16 |
+| `akm_freeze_2_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 7.4e-14 | 6.7e-16 | 2.7e-15 | 7.1e-13 | 1.1e-15 |
+| `akm_freeze_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 1.5e-14 | 2.3e-15 | 6.9e-14 | 6.9e-14 | 4.0e-15 |
+| `akm_freeze_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 7.2e-15 | 2.3e-15 | 6.9e-14 | 9.8e-14 | 3.4e-15 |
+| `akm_freeze_4_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 2.5e-14 | 0.0e+00 | 7.4e-14 | 2.0e-13 | 2.4e-15 |
+| `akm_freeze_4_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 3.1e-14 | 0.0e+00 | 7.4e-14 | 2.0e-13 | 2.1e-15 |
+| `akm_freeze_5_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 5.7e-14 | 1.6e-15 | 1.4e-14 | 9.6e-13 | 3.8e-15 |
+| `akm_freeze_5_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 7.3e-14 | 1.6e-15 | 1.4e-14 | 9.8e-13 | 4.9e-15 |
+| `akm_freeze_6_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 9.7e-13 | 4.4e-16 | 3.2e-10 |  | 8.9e-16 |
+| `akm_freeze_6_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 9.0e-13 | 4.4e-16 | 3.2e-10 |  | 4.4e-16 |
+| `akm_interaction_1_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 3.3e-14 | 2.2e-16 | 4.4e-16 | 1.6e-15 | 4.4e-16 |
+| `akm_interaction_1_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 3.3e-14 | 2.2e-16 | 4.4e-16 | 2.4e-15 | 1.6e-15 |
+| `akm_interaction_2_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 2.8e-14 | 1.4e-15 | 1.1e-13 | 4.3e-12 | 2.7e-15 |
+| `akm_interaction_2_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 2.9e-14 | 1.4e-15 | 1.1e-13 | 4.3e-12 | 3.3e-15 |
+| `akm_interaction_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 3.9e-14 | 5.6e-16 | 3.5e-13 | 1.2e-12 | 5.6e-16 |
+| `akm_interaction_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 4.7e-14 | 5.6e-16 | 3.5e-13 | 1.2e-12 | 2.2e-15 |
+| `akm_interaction_4_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 1.1e-12 | 1.1e-16 | 2.4e-08 |  | 2.0e-15 |
+| `akm_interaction_4_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 1.1e-12 | 1.1e-16 | 2.4e-08 |  | 2.3e-15 |
+| `akm_mobility_1_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 2.3e-14 | 2.2e-16 | 6.9e-14 | 1.3e-13 | 1.3e-15 |
+| `akm_mobility_1_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 2.5e-14 | 2.2e-16 | 6.9e-14 | 1.3e-14 | 3.1e-15 |
+| `akm_mobility_2_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 3.4e-14 | 1.6e-15 | 2.0e-14 | 2.4e-15 | 2.2e-15 |
+| `akm_mobility_2_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 3.4e-14 | 1.6e-15 | 2.0e-14 | 8.9e-16 | 1.6e-15 |
+| `akm_mobility_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 2.8e-14 | 0.0e+00 | 7.0e-14 | 1.9e-13 | 2.2e-16 |
+| `akm_mobility_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 3.0e-14 | 0.0e+00 | 7.0e-14 | 2.1e-13 | 1.3e-15 |
+| `akm_mobility_4_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 4.7e-14 | 1.4e-15 | 9.1e-13 | 8.4e-13 | 1.2e-15 |
+| `akm_mobility_4_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 2.1e-14 | 1.4e-15 | 9.1e-13 | 9.4e-13 | 2.2e-15 |
+| `akm_mobility_5_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 1.3e-13 | 1.1e-16 | 4.7e-10 |  | 1.4e-15 |
+| `akm_mobility_5_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 8.5e-14 | 1.1e-16 | 4.7e-10 |  | 5.6e-16 |
+| `akm_mobility_6_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 4.6e-12 | 1.3e-15 | 5.4e-07 |  | 2.2e-15 |
+| `akm_mobility_6_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 4.8e-12 | 1.3e-15 | 5.4e-07 |  | 1.7e-15 |
+| `akm_scale_1_10000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 9.3e-15 | 3.4e-15 | 5.6e-12 | 1.2e-10 | 3.6e-15 |
+| `akm_scale_1_10000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 2.4e-14 | 3.4e-15 | 5.6e-12 | 1.2e-10 | 3.6e-15 |
+| `akm_scale_2_100000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 1.0e-15 | 1.1e-15 | 3.1e-13 | 1.1e-11 | 1.1e-15 |
+| `akm_scale_2_100000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 5.6e-16 | 1.1e-15 | 3.1e-13 | 1.1e-11 | 5.6e-16 |
+| `akm_scale_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 2.9e-14 | 6.7e-16 | 2.8e-14 | 8.4e-15 | 2.2e-16 |
+| `akm_scale_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 2.0e-14 | 6.7e-16 | 2.8e-14 | 9.8e-15 | 8.9e-16 |
+| `akm_scale_4_10000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 7.8e-14 | 1.1e-14 | 2.1e-13 | 6.7e-16 | 2.1e-15 |
+| `akm_sorting_1_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 5.0e-14 | 8.8e-16 | 8.8e-16 | 1.0e-14 | 8.8e-16 |
+| `akm_sorting_1_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 5.6e-14 | 8.8e-16 | 8.8e-16 | 1.0e-14 | 0.0e+00 |
+| `akm_sorting_2_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 5.0e-14 | 2.2e-16 | 2.0e-13 | 2.2e-13 | 1.1e-15 |
+| `akm_sorting_2_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 4.9e-14 | 2.2e-16 | 2.0e-13 | 2.2e-13 | 2.4e-15 |
+| `akm_sorting_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 1.3e-14 | 0.0e+00 | 3.0e-14 | 1.1e-13 | 1.3e-15 |
+| `akm_sorting_3_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 1.5e-14 | 0.0e+00 | 3.0e-14 | 1.1e-13 | 0.0e+00 |
+| `akm_sorting_4_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 2.1e-14 | 1.3e-15 | 1.0e-11 | 8.2e-11 | 2.0e-15 |
+| `akm_sorting_4_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 1.2e-14 | 1.3e-15 | 1.0e-11 | 8.2e-11 | 2.7e-15 |
+| `akm_sorting_5_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixreg |  | 8.2e-15 | 8.8e-16 | 7.1e-12 | 7.7e-11 | 1.1e-15 |
+| `akm_sorting_5_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixreg |  | 5.8e-15 | 8.8e-16 | 7.1e-12 | 6.8e-11 | 6.6e-16 |
 
 ## G3 AKM with occupation FE
 
-| config | T | fereg | reghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
+| config | T | fixreg | reghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | `akmocc_baseline_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | 0.135 | 7.966 | 1.310 | 0.696 | 4.653 | 0.695 | 0.19 | PASS |
 | `akmocc_baseline_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | 0.251 | 9.852 | 2.337 | 1.243 | 6.924 | 1.276 | 0.20 | PASS |
@@ -352,30 +352,30 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg | reghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr |
+| config | T | vs | fixreg | reghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
-| `akmocc_baseline_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fereg |  | 1.8e-15 | 1.1e-15 | 2.2e-14 | 1.3e-14 | 1.7e-14 |
-| `akmocc_baseline_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fereg |  | 6.4e-15 | 1.1e-15 | 2.2e-14 | 2.4e-14 | 1.6e-14 |
-| `akmocc_occlambda_1_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fereg |  | 4.5e-14 | 1.3e-15 | 4.6e-14 | 9.4e-14 | 2.8e-14 |
-| `akmocc_occlambda_1_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fereg |  | 4.3e-14 | 1.3e-15 | 4.6e-14 | 9.4e-14 | 2.6e-14 |
-| `akmocc_occlambda_2_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fereg |  | 5.8e-15 | 3.3e-16 | 3.0e-14 | 2.7e-13 | 2.2e-14 |
-| `akmocc_occlambda_2_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fereg |  | 7.2e-15 | 3.3e-16 | 3.0e-14 | 2.7e-13 | 2.1e-14 |
-| `akmocc_occlambda_3_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fereg |  | 3.4e-14 | 3.3e-16 | 3.0e-13 | 1.4e-13 | 2.1e-14 |
-| `akmocc_occlambda_3_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fereg |  | 2.8e-14 | 3.3e-16 | 3.0e-13 | 1.2e-13 | 2.2e-14 |
-| `akmocc_occlambda_4_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fereg |  | 1.5e-14 | 1.8e-15 | 1.7e-09 | 6.1e-12 | 5.4e-14 |
-| `akmocc_occlambda_4_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fereg |  | 2.2e-14 | 1.8e-15 | 1.7e-09 | 6.1e-12 | 5.4e-14 |
-| `akmocc_occsize_1_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fereg |  | 5.9e-14 | 1.6e-15 | 6.4e-15 | 1.2e-13 | 3.1e-15 |
-| `akmocc_occsize_1_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fereg |  | 5.5e-14 | 1.6e-15 | 6.4e-15 | 1.2e-13 | 3.3e-15 |
-| `akmocc_occsize_2_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fereg |  | 1.2e-14 | 1.1e-15 | 1.6e-14 | 6.9e-14 | 7.3e-15 |
-| `akmocc_occsize_2_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fereg |  | 1.1e-14 | 1.1e-15 | 1.6e-14 | 7.1e-14 | 7.5e-15 |
-| `akmocc_occsize_3_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fereg |  | 3.2e-15 | 6.7e-16 | 1.7e-12 | 1.2e-11 | 1.3e-14 |
-| `akmocc_occsize_3_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fereg |  | 5.3e-15 | 6.7e-16 | 1.7e-12 | 1.2e-11 | 6.8e-15 |
-| `akmocc_occsize_4_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fereg |  | 7.3e-14 | 1.1e-15 | 2.2e-08 | 1.6e-10 | 1.4e-13 |
-| `akmocc_occsize_4_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fereg |  | 8.1e-14 | 1.1e-15 | 2.2e-08 | 4.7e-10 | 1.6e-13 |
+| `akmocc_baseline_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fixreg |  | 1.8e-15 | 1.1e-15 | 2.2e-14 | 1.3e-14 | 1.7e-14 |
+| `akmocc_baseline_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fixreg |  | 6.4e-15 | 1.1e-15 | 2.2e-14 | 2.4e-14 | 1.6e-14 |
+| `akmocc_occlambda_1_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fixreg |  | 4.5e-14 | 1.3e-15 | 4.6e-14 | 9.4e-14 | 2.8e-14 |
+| `akmocc_occlambda_1_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fixreg |  | 4.3e-14 | 1.3e-15 | 4.6e-14 | 9.4e-14 | 2.6e-14 |
+| `akmocc_occlambda_2_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fixreg |  | 5.8e-15 | 3.3e-16 | 3.0e-14 | 2.7e-13 | 2.2e-14 |
+| `akmocc_occlambda_2_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fixreg |  | 7.2e-15 | 3.3e-16 | 3.0e-14 | 2.7e-13 | 2.1e-14 |
+| `akmocc_occlambda_3_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fixreg |  | 3.4e-14 | 3.3e-16 | 3.0e-13 | 1.4e-13 | 2.1e-14 |
+| `akmocc_occlambda_3_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fixreg |  | 2.8e-14 | 3.3e-16 | 3.0e-13 | 1.2e-13 | 2.2e-14 |
+| `akmocc_occlambda_4_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fixreg |  | 1.5e-14 | 1.8e-15 | 1.7e-09 | 6.1e-12 | 5.4e-14 |
+| `akmocc_occlambda_4_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fixreg |  | 2.2e-14 | 1.8e-15 | 1.7e-09 | 6.1e-12 | 5.4e-14 |
+| `akmocc_occsize_1_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fixreg |  | 5.9e-14 | 1.6e-15 | 6.4e-15 | 1.2e-13 | 3.1e-15 |
+| `akmocc_occsize_1_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fixreg |  | 5.5e-14 | 1.6e-15 | 6.4e-15 | 1.2e-13 | 3.3e-15 |
+| `akmocc_occsize_2_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fixreg |  | 1.2e-14 | 1.1e-15 | 1.6e-14 | 6.9e-14 | 7.3e-15 |
+| `akmocc_occsize_2_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fixreg |  | 1.1e-14 | 1.1e-15 | 1.6e-14 | 7.1e-14 | 7.5e-15 |
+| `akmocc_occsize_3_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fixreg |  | 3.2e-15 | 6.7e-16 | 1.7e-12 | 1.2e-11 | 1.3e-14 |
+| `akmocc_occsize_3_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fixreg |  | 5.3e-15 | 6.7e-16 | 1.7e-12 | 1.2e-11 | 6.8e-15 |
+| `akmocc_occsize_4_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fixreg |  | 7.3e-14 | 1.1e-15 | 2.2e-08 | 1.6e-10 | 1.4e-13 |
+| `akmocc_occsize_4_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fixreg |  | 8.1e-14 | 1.1e-15 | 2.2e-08 | 4.7e-10 | 1.6e-13 |
 
 ## G4 IV/2SLS
 
-| config | T | fereg | ivreghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
+| config | T | fixreg | ivreghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | 9.0ms | 0.205 | 33.0ms | 20.0ms | 54.4ms | 59.0ms | 0.45 | PASS |
 | `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 1 | 12.0ms | 0.286 | 36.0ms | 26.0ms | 57.4ms | 65.8ms | 0.46 | PASS |
@@ -400,32 +400,32 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg | ivreghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr |
+| config | T | vs | fixreg | ivreghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
-| `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 4.4e-16 | 3.7e-15 | 6.4e-15 | 1.3e-15 | 4.4e-16 |
-| `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 1 | fereg |  | 6.6e-16 | 3.7e-15 | 6.4e-15 | 1.3e-15 | 4.4e-16 |
-| `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  | 6.2e-14 | 5.5e-12 | 2.2e-10 | 1.2e-07 | 2.4e-15 |
-| `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 1 | fereg |  | 6.7e-14 | 5.5e-12 | 2.2e-10 | 1.2e-07 | 2.4e-15 |
-| `fx_difficult_1000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 5.6e-16 | 8.2e-15 | 7.0e-14 | 1.6e-15 | 1.9e-15 |
-| `fx_difficult_1000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 1 | fereg |  | 6.7e-16 | 8.2e-15 | 7.0e-14 | 1.6e-15 | 1.9e-15 |
-| `fx_difficult_1000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  | 2.6e-13 | 4.4e-16 | 9.0e-06 | 1.4e-05 | 8.9e-16 |
-| `fx_difficult_1000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 1 | fereg |  | 3.3e-13 | 4.4e-16 | 9.0e-06 | 1.4e-05 | 6.7e-16 |
-| `fx_difficult_10000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 1.4e-15 | 4.4e-15 | 3.5e-13 | 6.0e-15 | 6.9e-15 |
-| `fx_difficult_10000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  |  | 4.5e-14 | 2.4e-06 |  | 2.1e-14 |
-| `fx_simple_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 3.3e-15 | 3.6e-15 | 2.4e-14 | 2.8e-15 | 2.3e-15 |
-| `fx_simple_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 1 | fereg |  | 3.0e-15 | 3.6e-15 | 2.4e-14 | 2.8e-15 | 2.2e-15 |
-| `fx_simple_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  | 3.4e-16 | 6.7e-16 | 5.5e-15 | 1.6e-15 | 1.5e-15 |
-| `fx_simple_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 1 | fereg |  | 2.2e-16 | 6.7e-16 | 5.5e-15 | 1.1e-15 | 1.8e-15 |
-| `fx_simple_1000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 2.2e-16 | 3.7e-15 | 4.0e-15 | 4.0e-15 | 3.3e-15 |
-| `fx_simple_1000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 1 | fereg |  | 3.3e-16 | 3.7e-15 | 4.0e-15 | 4.0e-15 | 3.4e-15 |
-| `fx_simple_1000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  | 8.9e-16 | 8.9e-16 | 5.8e-14 | 1.4e-15 | 1.0e-15 |
-| `fx_simple_1000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 1 | fereg |  | 6.7e-16 | 8.9e-16 | 5.8e-14 | 1.6e-15 | 8.9e-16 |
-| `fx_simple_10000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 1.4e-15 | 5.7e-15 | 1.7e-13 | 2.9e-15 | 5.6e-16 |
-| `fx_simple_10000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  | 2.4e-15 | 1.4e-14 | 2.4e-13 | 6.7e-16 | 2.7e-15 |
+| `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 4.4e-16 | 3.7e-15 | 6.4e-15 | 1.3e-15 | 4.4e-16 |
+| `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 1 | fixreg |  | 6.6e-16 | 3.7e-15 | 6.4e-15 | 1.3e-15 | 4.4e-16 |
+| `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  | 6.2e-14 | 5.5e-12 | 2.2e-10 | 1.2e-07 | 2.4e-15 |
+| `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 1 | fixreg |  | 6.7e-14 | 5.5e-12 | 2.2e-10 | 1.2e-07 | 2.4e-15 |
+| `fx_difficult_1000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 5.6e-16 | 8.2e-15 | 7.0e-14 | 1.6e-15 | 1.9e-15 |
+| `fx_difficult_1000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 1 | fixreg |  | 6.7e-16 | 8.2e-15 | 7.0e-14 | 1.6e-15 | 1.9e-15 |
+| `fx_difficult_1000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  | 2.6e-13 | 4.4e-16 | 9.0e-06 | 1.4e-05 | 8.9e-16 |
+| `fx_difficult_1000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 1 | fixreg |  | 3.3e-13 | 4.4e-16 | 9.0e-06 | 1.4e-05 | 6.7e-16 |
+| `fx_difficult_10000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 1.4e-15 | 4.4e-15 | 3.5e-13 | 6.0e-15 | 6.9e-15 |
+| `fx_difficult_10000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  |  | 4.5e-14 | 2.4e-06 |  | 2.1e-14 |
+| `fx_simple_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 3.3e-15 | 3.6e-15 | 2.4e-14 | 2.8e-15 | 2.3e-15 |
+| `fx_simple_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 1 | fixreg |  | 3.0e-15 | 3.6e-15 | 2.4e-14 | 2.8e-15 | 2.2e-15 |
+| `fx_simple_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  | 3.4e-16 | 6.7e-16 | 5.5e-15 | 1.6e-15 | 1.5e-15 |
+| `fx_simple_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 1 | fixreg |  | 2.2e-16 | 6.7e-16 | 5.5e-15 | 1.1e-15 | 1.8e-15 |
+| `fx_simple_1000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 2.2e-16 | 3.7e-15 | 4.0e-15 | 4.0e-15 | 3.3e-15 |
+| `fx_simple_1000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 1 | fixreg |  | 3.3e-16 | 3.7e-15 | 4.0e-15 | 4.0e-15 | 3.4e-15 |
+| `fx_simple_1000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  | 8.9e-16 | 8.9e-16 | 5.8e-14 | 1.4e-15 | 1.0e-15 |
+| `fx_simple_1000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 1 | fixreg |  | 6.7e-16 | 8.9e-16 | 5.8e-14 | 1.6e-15 | 8.9e-16 |
+| `fx_simple_10000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 1.4e-15 | 5.7e-15 | 1.7e-13 | 2.9e-15 | 5.6e-16 |
+| `fx_simple_10000000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  | 2.4e-15 | 1.4e-14 | 2.4e-13 | 6.7e-16 | 2.7e-15 |
 
 ## G5 PPML
 
-| config | T | fereg | ppmlhdfe | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
+| config | T | fixreg | ppmlhdfe | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | 26.0ms | 0.604 | 52.0ms | 0.138 | 0.322 | 0.50 | PASS |
 | `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 1 | 47.0ms | 0.852 | 64.0ms | 0.140 | 0.501 | 0.73 | PASS |
@@ -470,52 +470,52 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg | ppmlhdfe | fixest | pyfixest_map | pyfixest_lsmr |
+| config | T | vs | fixreg | ppmlhdfe | fixest | pyfixest_map | pyfixest_lsmr |
 |---|---:|---|---:|---:|---:|---:|---:|
-| `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 4.1e-15 | 6.7e-16 | 1.7e-15 | 6.2e-13 |
-| `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 1 | fereg |  | 3.2e-15 | 6.7e-16 | 4.5e-15 | 4.2e-13 |
-| `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  | 1.8e-13 | 5.4e-12 |  | 5.4e-13 |
-| `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 1 | fereg |  | 8.2e-14 | 5.4e-12 | 7.9e-08 | 5.4e-13 |
-| `fx_difficult_100000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 1.4e-14 | 1.4e-14 | 2.7e-13 | 1.5e-12 |
-| `fx_difficult_100000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 1 | fereg |  | 1.4e-14 | 1.4e-14 | 2.6e-13 | 1.5e-12 |
-| `fx_difficult_100000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  | 1.6e-13 | 1.2e-09 |  | 1.3e-12 |
-| `fx_difficult_100000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 1 | fereg |  | 7.7e-14 | 1.2e-09 |  | 1.3e-12 |
-| `fx_difficult_1000000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 3.9e-14 | 7.8e-16 | 1.1e-16 | 3.7e-13 |
-| `fx_difficult_1000000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 1 | fereg |  | 3.8e-14 | 7.8e-16 | 0.0e+00 | 3.7e-13 |
-| `fx_difficult_1000000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  | 1.7e-09 | 1.5e-06 |  | 1.5e-12 |
-| `fx_difficult_1000000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 1 | fereg |  | 1.7e-09 | 1.5e-06 |  | 1.5e-12 |
-| `fx_difficult_1000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 5.9e-14 | 4.4e-14 | 2.0e-13 | 2.5e-12 |
-| `fx_difficult_1000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 1 | fereg |  | 5.8e-14 | 4.4e-14 | 1.1e-13 | 2.6e-12 |
-| `fx_difficult_1000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  |  | 5.6e-05 |  | 1.9e-12 |
-| `fx_difficult_1000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 1 | fereg |  |  | 5.6e-05 |  | 1.9e-12 |
-| `fx_difficult_10000000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 1.7e-13 | 1.2e-14 | 1.3e-15 | 3.7e-13 |
-| `fx_difficult_10000000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  |  | 6.6e-06 |  | 3.6e-12 |
-| `fx_difficult_10000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 1.4e-13 | 2.6e-13 | 4.6e-14 | 2.1e-12 |
-| `fx_difficult_10000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  |  |  |  | 1.9e-11 |
-| `fx_simple_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 3.9e-15 | 4.1e-15 | 6.2e-15 | 1.0e-12 |
-| `fx_simple_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 1 | fereg |  | 3.5e-15 | 4.1e-15 | 3.0e-15 | 1.0e-12 |
-| `fx_simple_100000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  | 1.8e-15 | 7.1e-15 | 8.6e-14 | 1.3e-12 |
-| `fx_simple_100000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 1 | fereg |  | 4.4e-16 | 7.1e-15 | 1.3e-13 | 1.3e-12 |
-| `fx_simple_100000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 1.4e-14 | 1.8e-14 | 9.0e-14 | 3.5e-12 |
-| `fx_simple_100000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 1 | fereg |  | 1.3e-14 | 1.8e-14 | 9.2e-14 | 3.8e-12 |
-| `fx_simple_100000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  | 7.5e-15 | 1.4e-13 | 5.0e-13 | 2.1e-12 |
-| `fx_simple_100000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 1 | fereg |  | 8.1e-15 | 1.4e-13 | 5.0e-13 | 2.0e-12 |
-| `fx_simple_1000000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 4.4e-16 | 3.3e-15 | 2.2e-16 | 4.3e-13 |
-| `fx_simple_1000000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 1 | fereg |  | 4.4e-16 | 3.3e-15 | 2.2e-16 | 4.2e-13 |
-| `fx_simple_1000000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  | 3.0e-14 | 2.2e-14 | 1.5e-13 | 7.9e-13 |
-| `fx_simple_1000000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 1 | fereg |  | 2.9e-14 | 2.2e-14 | 1.2e-13 | 8.0e-13 |
-| `fx_simple_1000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 4.6e-14 | 8.1e-14 | 2.5e-14 | 2.8e-12 |
-| `fx_simple_1000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 1 | fereg |  | 4.6e-14 | 8.1e-14 | 3.0e-14 | 2.8e-12 |
-| `fx_simple_1000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  | 4.7e-14 | 2.1e-13 | 1.7e-13 | 1.8e-12 |
-| `fx_simple_1000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 1 | fereg |  | 4.7e-14 | 2.1e-13 | 1.8e-13 | 1.8e-12 |
-| `fx_simple_10000000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 3.6e-14 | 6.1e-14 | 6.2e-15 | 4.6e-13 |
-| `fx_simple_10000000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  | 3.9e-14 | 1.1e-11 | 3.2e-15 | 3.4e-12 |
-| `fx_simple_10000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 16 | fereg |  | 5.1e-14 | 1.5e-13 | 5.5e-13 | 9.1e-13 |
-| `fx_simple_10000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fereg |  | 1.5e-13 | 2.0e-12 |  | 9.6e-12 |
+| `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 4.1e-15 | 6.7e-16 | 1.7e-15 | 6.2e-13 |
+| `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 1 | fixreg |  | 3.2e-15 | 6.7e-16 | 4.5e-15 | 4.2e-13 |
+| `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  | 1.8e-13 | 5.4e-12 |  | 5.4e-13 |
+| `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 1 | fixreg |  | 8.2e-14 | 5.4e-12 | 7.9e-08 | 5.4e-13 |
+| `fx_difficult_100000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 1.4e-14 | 1.4e-14 | 2.7e-13 | 1.5e-12 |
+| `fx_difficult_100000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 1 | fixreg |  | 1.4e-14 | 1.4e-14 | 2.6e-13 | 1.5e-12 |
+| `fx_difficult_100000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  | 1.6e-13 | 1.2e-09 |  | 1.3e-12 |
+| `fx_difficult_100000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 1 | fixreg |  | 7.7e-14 | 1.2e-09 |  | 1.3e-12 |
+| `fx_difficult_1000000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 3.9e-14 | 7.8e-16 | 1.1e-16 | 3.7e-13 |
+| `fx_difficult_1000000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 1 | fixreg |  | 3.8e-14 | 7.8e-16 | 0.0e+00 | 3.7e-13 |
+| `fx_difficult_1000000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  | 1.7e-09 | 1.5e-06 |  | 1.5e-12 |
+| `fx_difficult_1000000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 1 | fixreg |  | 1.7e-09 | 1.5e-06 |  | 1.5e-12 |
+| `fx_difficult_1000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 5.9e-14 | 4.4e-14 | 2.0e-13 | 2.5e-12 |
+| `fx_difficult_1000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 1 | fixreg |  | 5.8e-14 | 4.4e-14 | 1.1e-13 | 2.6e-12 |
+| `fx_difficult_1000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  |  | 5.6e-05 |  | 1.9e-12 |
+| `fx_difficult_1000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 1 | fixreg |  |  | 5.6e-05 |  | 1.9e-12 |
+| `fx_difficult_10000000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 1.7e-13 | 1.2e-14 | 1.3e-15 | 3.7e-13 |
+| `fx_difficult_10000000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  |  | 6.6e-06 |  | 3.6e-12 |
+| `fx_difficult_10000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 1.4e-13 | 2.6e-13 | 4.6e-14 | 2.1e-12 |
+| `fx_difficult_10000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  |  |  |  | 1.9e-11 |
+| `fx_simple_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 3.9e-15 | 4.1e-15 | 6.2e-15 | 1.0e-12 |
+| `fx_simple_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 1 | fixreg |  | 3.5e-15 | 4.1e-15 | 3.0e-15 | 1.0e-12 |
+| `fx_simple_100000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  | 1.8e-15 | 7.1e-15 | 8.6e-14 | 1.3e-12 |
+| `fx_simple_100000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 1 | fixreg |  | 4.4e-16 | 7.1e-15 | 1.3e-13 | 1.3e-12 |
+| `fx_simple_100000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 1.4e-14 | 1.8e-14 | 9.0e-14 | 3.5e-12 |
+| `fx_simple_100000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 1 | fixreg |  | 1.3e-14 | 1.8e-14 | 9.2e-14 | 3.8e-12 |
+| `fx_simple_100000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  | 7.5e-15 | 1.4e-13 | 5.0e-13 | 2.1e-12 |
+| `fx_simple_100000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 1 | fixreg |  | 8.1e-15 | 1.4e-13 | 5.0e-13 | 2.0e-12 |
+| `fx_simple_1000000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 4.4e-16 | 3.3e-15 | 2.2e-16 | 4.3e-13 |
+| `fx_simple_1000000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 1 | fixreg |  | 4.4e-16 | 3.3e-15 | 2.2e-16 | 4.2e-13 |
+| `fx_simple_1000000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  | 3.0e-14 | 2.2e-14 | 1.5e-13 | 7.9e-13 |
+| `fx_simple_1000000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 1 | fixreg |  | 2.9e-14 | 2.2e-14 | 1.2e-13 | 8.0e-13 |
+| `fx_simple_1000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 4.6e-14 | 8.1e-14 | 2.5e-14 | 2.8e-12 |
+| `fx_simple_1000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 1 | fixreg |  | 4.6e-14 | 8.1e-14 | 3.0e-14 | 2.8e-12 |
+| `fx_simple_1000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  | 4.7e-14 | 2.1e-13 | 1.7e-13 | 1.8e-12 |
+| `fx_simple_1000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 1 | fixreg |  | 4.7e-14 | 2.1e-13 | 1.8e-13 | 1.8e-12 |
+| `fx_simple_10000000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 3.6e-14 | 6.1e-14 | 6.2e-15 | 4.6e-13 |
+| `fx_simple_10000000 negbin_y~x1 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  | 3.9e-14 | 1.1e-11 | 3.2e-15 | 3.4e-12 |
+| `fx_simple_10000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=hetero` | 16 | fixreg |  | 5.1e-14 | 1.5e-13 | 5.5e-13 | 9.1e-13 |
+| `fx_simple_10000000 negbin_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=hetero` | 16 | fixreg |  | 1.5e-13 | 2.0e-12 |  | 9.6e-12 |
 
 ## G6 Logit
 
-| config | T | fereg | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
+| config | T | fixreg | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `fx_difficult_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | 20.0ms | 38.0ms | 0.135 | 0.283 | 0.53 | PASS |
 | `fx_difficult_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 1 | 42.0ms | 48.0ms | 0.144 | 0.386 | 0.88 | PASS |
@@ -560,52 +560,52 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg | fixest | pyfixest_map | pyfixest_lsmr |
+| config | T | vs | fixreg | fixest | pyfixest_map | pyfixest_lsmr |
 |---|---:|---|---:|---:|---:|---:|
-| `fx_difficult_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.0e-08 | 1.4e-14 | 3.5e-14 |
-| `fx_difficult_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 1.0e-08 | 1.4e-14 | 3.5e-14 |
-| `fx_difficult_100000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 8.9e-10 | 4.0e-14 | 8.4e-14 |
-| `fx_difficult_100000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 8.9e-10 | 4.0e-14 | 8.4e-14 |
-| `fx_difficult_100000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.6e-11 | 2.4e-14 | 3.8e-13 |
-| `fx_difficult_100000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 1.6e-11 | 2.5e-14 | 3.8e-13 |
-| `fx_difficult_100000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 3.0e-09 | 7.2e-13 | 2.2e-13 |
-| `fx_difficult_100000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 3.0e-09 | 7.2e-13 | 2.2e-13 |
-| `fx_difficult_1000000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 2.8e-09 | 8.1e-15 | 6.9e-14 |
-| `fx_difficult_1000000 binary_y~x1 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 2.8e-09 | 8.5e-15 | 6.8e-14 |
-| `fx_difficult_1000000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 5.9e-08 |  | 1.1e-13 |
-| `fx_difficult_1000000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 5.9e-08 |  | 1.2e-13 |
-| `fx_difficult_1000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 7.7e-12 | 1.2e-14 | 5.0e-14 |
-| `fx_difficult_1000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 7.7e-12 | 1.7e-14 | 5.1e-14 |
-| `fx_difficult_1000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 4.1e-07 |  | 6.8e-13 |
-| `fx_difficult_1000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 4.1e-07 |  | 6.9e-13 |
-| `fx_difficult_10000000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 2.1e-09 | 7.1e-15 | 7.5e-14 |
-| `fx_difficult_10000000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 2.2e-06 |  | 4.2e-13 |
-| `fx_difficult_10000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.9e-11 | 1.3e-14 | 6.6e-14 |
-| `fx_difficult_10000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  |  |  | 1.5e-09 |
-| `fx_simple_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.1e-09 | 1.2e-14 | 1.8e-14 |
-| `fx_simple_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 1.1e-09 | 1.2e-14 | 1.9e-14 |
-| `fx_simple_100000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 3.0e-11 | 1.7e-14 | 4.1e-14 |
-| `fx_simple_100000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 3.0e-11 | 1.6e-14 | 4.1e-14 |
-| `fx_simple_100000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.5e-11 | 1.6e-14 | 3.7e-14 |
-| `fx_simple_100000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 1.5e-11 | 1.5e-14 | 3.7e-14 |
-| `fx_simple_100000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 1.3e-09 | 3.8e-15 | 3.0e-13 |
-| `fx_simple_100000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 1.3e-09 | 5.3e-15 | 3.1e-13 |
-| `fx_simple_1000000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 1.4e-09 | 6.6e-15 | 5.7e-14 |
-| `fx_simple_1000000 binary_y~x1 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 1.4e-09 | 6.4e-15 | 5.6e-14 |
-| `fx_simple_1000000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 3.5e-10 | 9.7e-15 | 7.9e-14 |
-| `fx_simple_1000000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 3.5e-10 | 9.3e-15 | 8.2e-14 |
-| `fx_simple_1000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 2.9e-12 | 9.1e-15 | 6.7e-14 |
-| `fx_simple_1000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fereg |  | 2.9e-12 | 2.9e-14 | 6.6e-14 |
-| `fx_simple_1000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 3.0e-08 | 1.9e-11 | 1.8e-11 |
-| `fx_simple_1000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fereg |  | 3.0e-08 | 1.9e-11 | 1.8e-11 |
-| `fx_simple_10000000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 5.3e-13 | 6.1e-15 | 5.1e-14 |
-| `fx_simple_10000000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 1.8e-08 | 8.5e-15 | 1.9e-13 |
-| `fx_simple_10000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fereg |  | 2.4e-08 | 1.7e-14 | 3.0e-14 |
-| `fx_simple_10000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fereg |  | 2.1e-13 | 9.4e-09 | 9.2e-09 |
+| `fx_difficult_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.0e-08 | 1.4e-14 | 3.5e-14 |
+| `fx_difficult_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 1.0e-08 | 1.4e-14 | 3.5e-14 |
+| `fx_difficult_100000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 8.9e-10 | 4.0e-14 | 8.4e-14 |
+| `fx_difficult_100000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 8.9e-10 | 4.0e-14 | 8.4e-14 |
+| `fx_difficult_100000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.6e-11 | 2.4e-14 | 3.8e-13 |
+| `fx_difficult_100000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 1.6e-11 | 2.5e-14 | 3.8e-13 |
+| `fx_difficult_100000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 3.0e-09 | 7.2e-13 | 2.2e-13 |
+| `fx_difficult_100000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 3.0e-09 | 7.2e-13 | 2.2e-13 |
+| `fx_difficult_1000000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 2.8e-09 | 8.1e-15 | 6.9e-14 |
+| `fx_difficult_1000000 binary_y~x1 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 2.8e-09 | 8.5e-15 | 6.8e-14 |
+| `fx_difficult_1000000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 5.9e-08 |  | 1.1e-13 |
+| `fx_difficult_1000000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 5.9e-08 |  | 1.2e-13 |
+| `fx_difficult_1000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 7.7e-12 | 1.2e-14 | 5.0e-14 |
+| `fx_difficult_1000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 7.7e-12 | 1.7e-14 | 5.1e-14 |
+| `fx_difficult_1000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 4.1e-07 |  | 6.8e-13 |
+| `fx_difficult_1000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 4.1e-07 |  | 6.9e-13 |
+| `fx_difficult_10000000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 2.1e-09 | 7.1e-15 | 7.5e-14 |
+| `fx_difficult_10000000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 2.2e-06 |  | 4.2e-13 |
+| `fx_difficult_10000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.9e-11 | 1.3e-14 | 6.6e-14 |
+| `fx_difficult_10000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  |  |  | 1.5e-09 |
+| `fx_simple_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.1e-09 | 1.2e-14 | 1.8e-14 |
+| `fx_simple_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 1.1e-09 | 1.2e-14 | 1.9e-14 |
+| `fx_simple_100000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 3.0e-11 | 1.7e-14 | 4.1e-14 |
+| `fx_simple_100000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 3.0e-11 | 1.6e-14 | 4.1e-14 |
+| `fx_simple_100000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.5e-11 | 1.6e-14 | 3.7e-14 |
+| `fx_simple_100000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 1.5e-11 | 1.5e-14 | 3.7e-14 |
+| `fx_simple_100000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 1.3e-09 | 3.8e-15 | 3.0e-13 |
+| `fx_simple_100000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 1.3e-09 | 5.3e-15 | 3.1e-13 |
+| `fx_simple_1000000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 1.4e-09 | 6.6e-15 | 5.7e-14 |
+| `fx_simple_1000000 binary_y~x1 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 1.4e-09 | 6.4e-15 | 5.6e-14 |
+| `fx_simple_1000000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 3.5e-10 | 9.7e-15 | 7.9e-14 |
+| `fx_simple_1000000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 3.5e-10 | 9.3e-15 | 8.2e-14 |
+| `fx_simple_1000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 2.9e-12 | 9.1e-15 | 6.7e-14 |
+| `fx_simple_1000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 1 | fixreg |  | 2.9e-12 | 2.9e-14 | 6.6e-14 |
+| `fx_simple_1000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 3.0e-08 | 1.9e-11 | 1.8e-11 |
+| `fx_simple_1000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 1 | fixreg |  | 3.0e-08 | 1.9e-11 | 1.8e-11 |
+| `fx_simple_10000000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 5.3e-13 | 6.1e-15 | 5.1e-14 |
+| `fx_simple_10000000 binary_y~x1 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 1.8e-08 | 8.5e-15 | 1.9e-13 |
+| `fx_simple_10000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year vcov=iid` | 16 | fixreg |  | 2.4e-08 | 1.7e-14 | 3.0e-14 |
+| `fx_simple_10000000 binary_y~x1+x2+x3+x4+x5 fe=indiv_id+year+firm_id vcov=iid` | 16 | fixreg |  | 2.1e-13 | 9.4e-09 | 9.2e-09 |
 
 ## G7 Heterogeneous slopes
 
-| config | T | fereg | reghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
+| config | T | fixreg | reghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 16 | 22.0ms | 1.040 | 3.445 | 0.148 | unsupported | unsupported | 0.15 | PASS |
 | `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 1 | 29.0ms | 1.126 | 10.112 | 0.269 | unsupported | unsupported | 0.11 | PASS |
@@ -618,29 +618,29 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg | reghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr |
+| config | T | vs | fixreg | reghdfe | xhdfe | fixest | pyfixest_map | pyfixest_lsmr |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
-| `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 16 | fereg |  | 3.3e-13 | 4.0e-15 | 4.3e-11 |  |  |
-| `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 1 | fereg |  | 3.3e-13 | 4.0e-15 | 4.3e-11 |  |  |
-| `fx_difficult_1000000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 16 | fereg |  | 2.1e-14 | 3.8e-12 | 4.9e-07 |  |  |
-| `fx_difficult_1000000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 1 | fereg |  | 1.7e-14 | 3.8e-12 | 4.9e-07 |  |  |
-| `fx_simple_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 16 | fereg |  | 4.6e-15 | 4.4e-16 | 8.8e-15 |  |  |
-| `fx_simple_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 1 | fereg |  | 3.7e-15 | 4.4e-16 | 8.8e-15 |  |  |
-| `fx_simple_1000000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 16 | fereg |  | 4.4e-14 | 3.3e-16 | 2.5e-14 |  |  |
-| `fx_simple_1000000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 1 | fereg |  | 4.4e-14 | 3.3e-16 | 2.5e-14 |  |  |
+| `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 16 | fixreg |  | 3.3e-13 | 4.0e-15 | 4.3e-11 |  |  |
+| `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 1 | fixreg |  | 3.3e-13 | 4.0e-15 | 4.3e-11 |  |  |
+| `fx_difficult_1000000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 16 | fixreg |  | 2.1e-14 | 3.8e-12 | 4.9e-07 |  |  |
+| `fx_difficult_1000000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 1 | fixreg |  | 1.7e-14 | 3.8e-12 | 4.9e-07 |  |  |
+| `fx_simple_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 16 | fixreg |  | 4.6e-15 | 4.4e-16 | 8.8e-15 |  |  |
+| `fx_simple_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 1 | fixreg |  | 3.7e-15 | 4.4e-16 | 8.8e-15 |  |  |
+| `fx_simple_1000000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 16 | fixreg |  | 4.4e-14 | 3.3e-16 | 2.5e-14 |  |  |
+| `fx_simple_1000000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 1 | fixreg |  | 4.4e-14 | 3.3e-16 | 2.5e-14 |  |  |
 
-# Python package `fereg` gate
+# Python package `fixreg` gate
 
-`ratio` = fereg_py / fastest finished competitor among pyfixest_map, pyfixest_lsmr, fixest. Gate: PASS iff fereg_py is
+`ratio` = fixreg_py / fastest finished competitor among pyfixest_map, pyfixest_lsmr, fixest. Gate: PASS iff fixreg_py is
 faster than every one of them that finished (a timeout counts as slower; errors and `unsupported`
-are excluded). Coefficient gap: max relative difference versus fixest (versus the Stata fereg
+are excluded). Coefficient gap: max relative difference versus fixest (versus the Stata fixreg
 when fixest has no coefficients for the row).
 
-**fereg_py gate summary:** 273 PASS, 0 FAIL.
+**fixreg_py gate summary:** 273 PASS, 0 FAIL.
 
 ## G1 OLS (fixest DGP)
 
-| config | T | fereg_py | pyfixest_map | pyfixest_lsmr | fixest | ratio | gate |
+| config | T | fixreg_py | pyfixest_map | pyfixest_lsmr | fixest | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `fx_difficult_10000 y~x1 fe=indiv_id+year vcov=iid` | 16 | 2.6ms | 6.6ms | 7.2ms | 22.0ms | 0.40 | PASS |
 | `fx_difficult_10000 y~x1 fe=indiv_id+year vcov=iid` | 1 | 2.6ms | 6.4ms | 7.2ms | 5.0ms | 0.52 | PASS |
@@ -741,7 +741,7 @@ when fixest has no coefficients for the row).
 
 Coefficient gap:
 
-| config | T | vs | fereg_py | pyfixest_map | pyfixest_lsmr | fixest |
+| config | T | vs | fixreg_py | pyfixest_map | pyfixest_lsmr | fixest |
 |---|---:|---|---:|---:|---:|---:|
 | `fx_difficult_10000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fixest | 4.5e-15 | 8.1e-16 | 8.1e-16 |  |
 | `fx_difficult_10000 y~x1 fe=indiv_id+year vcov=iid` | 1 | fixest | 4.5e-15 | 8.1e-16 | 8.1e-16 |  |
@@ -842,7 +842,7 @@ Coefficient gap:
 
 ## G2 AKM
 
-| config | T | fereg_py | pyfixest_map | pyfixest_lsmr | fixest | ratio | gate |
+| config | T | fixreg_py | pyfixest_map | pyfixest_lsmr | fixest | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `akm_baseline_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | 0.134 | 6.777 | 0.471 | 0.425 | 0.32 | PASS |
 | `akm_baseline_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | 0.223 | 10.356 | 0.949 | 0.829 | 0.27 | PASS |
@@ -898,7 +898,7 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg_py | pyfixest_map | pyfixest_lsmr | fixest |
+| config | T | vs | fixreg_py | pyfixest_map | pyfixest_lsmr | fixest |
 |---|---:|---|---:|---:|---:|---:|
 | `akm_baseline_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixest | 4.6e-14 | 1.3e-13 | 4.5e-14 |  |
 | `akm_baseline_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixest | 4.6e-14 | 1.2e-13 | 4.4e-14 |  |
@@ -954,7 +954,7 @@ Coefficient gap:
 
 ## G3 AKM with occupation FE
 
-| config | T | fereg_py | pyfixest_map | pyfixest_lsmr | fixest | ratio | gate |
+| config | T | fixreg_py | pyfixest_map | pyfixest_lsmr | fixest | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `akmocc_baseline_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | 0.110 | 4.653 | 0.695 | 0.696 | 0.16 | PASS |
 | `akmocc_baseline_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | 0.228 | 6.924 | 1.276 | 1.243 | 0.18 | PASS |
@@ -977,7 +977,7 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg_py | pyfixest_map | pyfixest_lsmr | fixest |
+| config | T | vs | fixreg_py | pyfixest_map | pyfixest_lsmr | fixest |
 |---|---:|---|---:|---:|---:|---:|
 | `akmocc_baseline_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fixest | 2.2e-14 | 8.7e-15 | 4.2e-15 |  |
 | `akmocc_baseline_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fixest | 2.2e-14 | 4.6e-14 | 5.3e-15 |  |
@@ -1000,7 +1000,7 @@ Coefficient gap:
 
 ## G4 IV/2SLS
 
-| config | T | fereg_py | pyfixest_map | pyfixest_lsmr | fixest | ratio | gate |
+| config | T | fixreg_py | pyfixest_map | pyfixest_lsmr | fixest | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | 5.7ms | 54.4ms | 59.0ms | 20.0ms | 0.28 | PASS |
 | `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 1 | 9.6ms | 57.4ms | 65.8ms | 26.0ms | 0.37 | PASS |
@@ -1025,7 +1025,7 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg_py | pyfixest_map | pyfixest_lsmr | fixest |
+| config | T | vs | fixreg_py | pyfixest_map | pyfixest_lsmr | fixest |
 |---|---:|---|---:|---:|---:|---:|
 | `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | fixest | 6.6e-15 | 7.7e-15 | 6.8e-15 |  |
 | `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 1 | fixest | 6.6e-15 | 7.7e-15 | 6.8e-15 |  |
@@ -1050,7 +1050,7 @@ Coefficient gap:
 
 ## G5 PPML
 
-| config | T | fereg_py | pyfixest_map | pyfixest_lsmr | fixest | ratio | gate |
+| config | T | fixreg_py | pyfixest_map | pyfixest_lsmr | fixest | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | 16.3ms | 0.138 | 0.322 | 52.0ms | 0.31 | PASS |
 | `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 1 | 38.0ms | 0.140 | 0.501 | 64.0ms | 0.59 | PASS |
@@ -1095,7 +1095,7 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg_py | pyfixest_map | pyfixest_lsmr | fixest |
+| config | T | vs | fixreg_py | pyfixest_map | pyfixest_lsmr | fixest |
 |---|---:|---|---:|---:|---:|---:|
 | `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | fixest | 8.9e-16 | 1.0e-15 | 6.2e-13 |  |
 | `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 1 | fixest | 8.9e-16 | 5.1e-15 | 4.2e-13 |  |
@@ -1139,7 +1139,7 @@ Coefficient gap:
 
 ## G6 Logit
 
-| config | T | fereg_py | pyfixest_map | pyfixest_lsmr | fixest | ratio | gate |
+| config | T | fixreg_py | pyfixest_map | pyfixest_lsmr | fixest | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `fx_difficult_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | 14.5ms | 0.135 | 0.283 | 38.0ms | 0.38 | PASS |
 | `fx_difficult_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 1 | 38.7ms | 0.144 | 0.386 | 48.0ms | 0.81 | PASS |
@@ -1184,7 +1184,7 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg_py | pyfixest_map | pyfixest_lsmr | fixest |
+| config | T | vs | fixreg_py | pyfixest_map | pyfixest_lsmr | fixest |
 |---|---:|---|---:|---:|---:|---:|
 | `fx_difficult_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | fixest | 1.9e-15 | 1.0e-08 | 1.0e-08 |  |
 | `fx_difficult_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 1 | fixest | 1.9e-15 | 1.0e-08 | 1.0e-08 |  |
@@ -1228,7 +1228,7 @@ Coefficient gap:
 
 ## G7 Heterogeneous slopes
 
-| config | T | fereg_py | pyfixest_map | pyfixest_lsmr | fixest | ratio | gate |
+| config | T | fixreg_py | pyfixest_map | pyfixest_lsmr | fixest | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 16 | 14.3ms | unsupported | unsupported | 0.148 | 0.10 | PASS |
 | `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 1 | 23.1ms | unsupported | unsupported | 0.269 | 0.09 | PASS |
@@ -1241,7 +1241,7 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg_py | pyfixest_map | pyfixest_lsmr | fixest |
+| config | T | vs | fixreg_py | pyfixest_map | pyfixest_lsmr | fixest |
 |---|---:|---|---:|---:|---:|---:|
 | `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 16 | fixest | 4.3e-11 |  |  |  |
 | `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 1 | fixest | 4.3e-11 |  |  |  |
@@ -1252,18 +1252,18 @@ Coefficient gap:
 | `fx_simple_1000000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 16 | fixest | 2.5e-14 |  |  |  |
 | `fx_simple_1000000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 1 | fixest | 2.5e-14 |  |  |  |
 
-# R package `fereg` gate
+# R package `fixreg` gate
 
-`ratio` = fereg_r / fastest finished competitor among fixest, pyfixest_map, pyfixest_lsmr. Gate: PASS iff fereg_r is
+`ratio` = fixreg_r / fastest finished competitor among fixest, pyfixest_map, pyfixest_lsmr. Gate: PASS iff fixreg_r is
 faster than every one of them that finished (a timeout counts as slower; errors and `unsupported`
-are excluded). Coefficient gap: max relative difference versus fixest (versus the Stata fereg
+are excluded). Coefficient gap: max relative difference versus fixest (versus the Stata fixreg
 when fixest has no coefficients for the row).
 
-**fereg_r gate summary:** 273 PASS, 0 FAIL.
+**fixreg_r gate summary:** 273 PASS, 0 FAIL.
 
 ## G1 OLS (fixest DGP)
 
-| config | T | fereg_r | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
+| config | T | fixreg_r | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `fx_difficult_10000 y~x1 fe=indiv_id+year vcov=iid` | 16 | 1.0ms | 22.0ms | 6.6ms | 7.2ms | 0.15 | PASS |
 | `fx_difficult_10000 y~x1 fe=indiv_id+year vcov=iid` | 1 | 1.0ms | 5.0ms | 6.4ms | 7.2ms | 0.20 | PASS |
@@ -1364,7 +1364,7 @@ when fixest has no coefficients for the row).
 
 Coefficient gap:
 
-| config | T | vs | fereg_r | fixest | pyfixest_map | pyfixest_lsmr |
+| config | T | vs | fixreg_r | fixest | pyfixest_map | pyfixest_lsmr |
 |---|---:|---|---:|---:|---:|---:|
 | `fx_difficult_10000 y~x1 fe=indiv_id+year vcov=iid` | 16 | fixest | 4.5e-15 |  | 8.1e-16 | 8.1e-16 |
 | `fx_difficult_10000 y~x1 fe=indiv_id+year vcov=iid` | 1 | fixest | 4.5e-15 |  | 8.1e-16 | 8.1e-16 |
@@ -1465,7 +1465,7 @@ Coefficient gap:
 
 ## G2 AKM
 
-| config | T | fereg_r | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
+| config | T | fixreg_r | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `akm_baseline_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | 0.143 | 0.425 | 6.777 | 0.471 | 0.34 | PASS |
 | `akm_baseline_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | 0.220 | 0.829 | 10.356 | 0.949 | 0.27 | PASS |
@@ -1521,7 +1521,7 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg_r | fixest | pyfixest_map | pyfixest_lsmr |
+| config | T | vs | fixreg_r | fixest | pyfixest_map | pyfixest_lsmr |
 |---|---:|---|---:|---:|---:|---:|
 | `akm_baseline_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 16 | fixest | 4.6e-14 |  | 1.3e-13 | 4.5e-14 |
 | `akm_baseline_1000000 y~x1 fe=indiv_id+firm_id+year vcov=iid` | 1 | fixest | 4.6e-14 |  | 1.2e-13 | 4.4e-14 |
@@ -1577,7 +1577,7 @@ Coefficient gap:
 
 ## G3 AKM with occupation FE
 
-| config | T | fereg_r | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
+| config | T | fixreg_r | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `akmocc_baseline_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | 0.116 | 0.696 | 4.653 | 0.695 | 0.17 | PASS |
 | `akmocc_baseline_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | 0.232 | 1.243 | 6.924 | 1.276 | 0.19 | PASS |
@@ -1600,7 +1600,7 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg_r | fixest | pyfixest_map | pyfixest_lsmr |
+| config | T | vs | fixreg_r | fixest | pyfixest_map | pyfixest_lsmr |
 |---|---:|---|---:|---:|---:|---:|
 | `akmocc_baseline_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 16 | fixest | 2.2e-14 |  | 8.7e-15 | 4.2e-15 |
 | `akmocc_baseline_1000000 y~x1 fe=indiv_id+firm_id+year+occ_id vcov=iid` | 1 | fixest | 2.2e-14 |  | 4.6e-14 | 5.3e-15 |
@@ -1623,7 +1623,7 @@ Coefficient gap:
 
 ## G4 IV/2SLS
 
-| config | T | fereg_r | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
+| config | T | fixreg_r | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | 6.0ms | 20.0ms | 54.4ms | 59.0ms | 0.30 | PASS |
 | `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 1 | 10.0ms | 26.0ms | 57.4ms | 65.8ms | 0.38 | PASS |
@@ -1648,7 +1648,7 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg_r | fixest | pyfixest_map | pyfixest_lsmr |
+| config | T | vs | fixreg_r | fixest | pyfixest_map | pyfixest_lsmr |
 |---|---:|---|---:|---:|---:|---:|
 | `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 16 | fixest | 6.6e-15 |  | 7.7e-15 | 6.8e-15 |
 | `fx_difficult_100000 y_iv~x1+(xe=z1+z2) fe=indiv_id+year vcov=hetero` | 1 | fixest | 6.6e-15 |  | 7.7e-15 | 6.8e-15 |
@@ -1673,7 +1673,7 @@ Coefficient gap:
 
 ## G5 PPML
 
-| config | T | fereg_r | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
+| config | T | fixreg_r | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | 18.0ms | 52.0ms | 0.138 | 0.322 | 0.35 | PASS |
 | `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 1 | 43.0ms | 64.0ms | 0.140 | 0.501 | 0.67 | PASS |
@@ -1718,7 +1718,7 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg_r | fixest | pyfixest_map | pyfixest_lsmr |
+| config | T | vs | fixreg_r | fixest | pyfixest_map | pyfixest_lsmr |
 |---|---:|---|---:|---:|---:|---:|
 | `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 16 | fixest | 8.9e-16 |  | 1.0e-15 | 6.2e-13 |
 | `fx_difficult_100000 negbin_y~x1 fe=indiv_id+year vcov=hetero` | 1 | fixest | 8.9e-16 |  | 5.1e-15 | 4.2e-13 |
@@ -1762,7 +1762,7 @@ Coefficient gap:
 
 ## G6 Logit
 
-| config | T | fereg_r | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
+| config | T | fixreg_r | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `fx_difficult_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | 16.0ms | 38.0ms | 0.135 | 0.283 | 0.42 | PASS |
 | `fx_difficult_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 1 | 39.0ms | 48.0ms | 0.144 | 0.386 | 0.81 | PASS |
@@ -1807,7 +1807,7 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg_r | fixest | pyfixest_map | pyfixest_lsmr |
+| config | T | vs | fixreg_r | fixest | pyfixest_map | pyfixest_lsmr |
 |---|---:|---|---:|---:|---:|---:|
 | `fx_difficult_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 16 | fixest | 1.7e-15 |  | 1.0e-08 | 1.0e-08 |
 | `fx_difficult_100000 binary_y~x1 fe=indiv_id+year vcov=iid` | 1 | fixest | 1.7e-15 |  | 1.0e-08 | 1.0e-08 |
@@ -1851,7 +1851,7 @@ Coefficient gap:
 
 ## G7 Heterogeneous slopes
 
-| config | T | fereg_r | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
+| config | T | fixreg_r | fixest | pyfixest_map | pyfixest_lsmr | ratio | gate |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 16 | 16.0ms | 0.148 | unsupported | unsupported | 0.11 | PASS |
 | `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 1 | 25.0ms | 0.269 | unsupported | unsupported | 0.09 | PASS |
@@ -1864,7 +1864,7 @@ Coefficient gap:
 
 Coefficient gap:
 
-| config | T | vs | fereg_r | fixest | pyfixest_map | pyfixest_lsmr |
+| config | T | vs | fixreg_r | fixest | pyfixest_map | pyfixest_lsmr |
 |---|---:|---|---:|---:|---:|---:|
 | `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 16 | fixest | 4.3e-11 |  |  |  |
 | `fx_difficult_100000 y~x1 fe=indiv_id+year+firm_id[x2] vcov=iid` | 1 | fixest | 4.3e-11 |  |  |  |

@@ -1,0 +1,26 @@
+[package]
+name = "fixreg"
+version = "0.5.1"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+name = "fixreg"
+
+[dependencies]
+extendr-api = { version = "=0.9.0", features = ["result_condition"] }
+fixreg-core = { path = "fixreg-core" }
+rayon = "1.12"
+# Only for `faer::set_global_parallelism` (features come from fixreg-core).
+faer = { version = "0.24", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+
+# This crate is its own workspace root, isolated from the repository workspace.
+[workspace]

@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from _parity import TIGHT, assert_same_summary, compare, make_data, pf
 
-import fereg
+import fixreg
 
 DATA = make_data()
 GLM_KW = {"iwls_tol": 1e-12, "iwls_maxiter": 200}
@@ -29,8 +29,8 @@ POIS_CASES = [
 @pytest.mark.parametrize("fml,vcov,kw", POIS_CASES, ids=[f"{c[0]}|{c[1]}|{c[2]}" for c in POIS_CASES])
 def test_poisson_parity(fml, vcov, kw):
     theirs = pf.fepois(fml, DATA, vcov=vcov, demeaner=TIGHT, **GLM_KW, **kw)
-    ours = fereg.fepois(fml, DATA, vcov=vcov, **GLM_KW, **kw)
-    assert isinstance(ours, fereg.Fepois)
+    ours = fixreg.fepois(fml, DATA, vcov=vcov, **GLM_KW, **kw)
+    assert isinstance(ours, fixreg.Fepois)
     compare(ours, theirs, rtol=1e-6)
     np.testing.assert_allclose(ours.deviance, theirs.deviance, rtol=1e-8)
     np.testing.assert_allclose(ours._loglik, theirs._loglik, rtol=1e-8)
@@ -45,7 +45,7 @@ def test_poisson_parity(fml, vcov, kw):
 def test_poisson_predict():
     fml = "y_pois ~ x1 + x2 | f1 + f2"
     theirs = pf.fepois(fml, DATA, offset="off", demeaner=TIGHT, **GLM_KW)
-    ours = fereg.fepois(fml, DATA, offset="off", **GLM_KW)
+    ours = fixreg.fepois(fml, DATA, offset="off", **GLM_KW)
     for type_ in ("link", "response"):
         np.testing.assert_allclose(ours.predict(type=type_), theirs.predict(type=type_), rtol=1e-6)
     theirs.fixef(atol=1e-14, btol=1e-14)
@@ -68,8 +68,8 @@ LOGIT_CASES = [
 @pytest.mark.parametrize("fml,vcov", LOGIT_CASES, ids=[f"{c[0]}|{c[1]}" for c in LOGIT_CASES])
 def test_logit_parity(fml, vcov):
     theirs = pf.feglm(fml, DATA, family="logit", vcov=vcov, demeaner=TIGHT, **GLM_KW)
-    ours = fereg.feglm(fml, DATA, family="logit", vcov=vcov, **GLM_KW)
-    assert isinstance(ours, fereg.Felogit)
+    ours = fixreg.feglm(fml, DATA, family="logit", vcov=vcov, **GLM_KW)
+    assert isinstance(ours, fixreg.Felogit)
     compare(ours, theirs, rtol=1e-6)
     np.testing.assert_allclose(ours.deviance, theirs.deviance, rtol=1e-8)
     np.testing.assert_allclose(ours.predict(type="response"), theirs.predict(type="response"), rtol=1e-6)
@@ -79,9 +79,9 @@ def test_logit_parity(fml, vcov):
 def test_collinear_regressors_dropped_as_pyfixest(family):
     """xc = x1 + 2*x2 (x2 is dropped, after it) and cl, constant within f1 (absorbed)."""
     if family == "poisson":
-        fml, theirs_fit, ours_fit, kw = "y_pois ~ x1 + xc + x2 + cl | f1 + f2", pf.fepois, fereg.fepois, {}
+        fml, theirs_fit, ours_fit, kw = "y_pois ~ x1 + xc + x2 + cl | f1 + f2", pf.fepois, fixreg.fepois, {}
     else:
-        fml, theirs_fit, ours_fit, kw = "y_bin ~ x1 + xc + x2 + cl | f1 + f2", pf.feglm, fereg.feglm, {"family": "logit"}
+        fml, theirs_fit, ours_fit, kw = "y_bin ~ x1 + xc + x2 + cl | f1 + f2", pf.feglm, fixreg.feglm, {"family": "logit"}
     theirs = theirs_fit(fml, DATA, vcov="hetero", demeaner=TIGHT, **GLM_KW, **kw)
     ours = ours_fit(fml, DATA, vcov="hetero", **GLM_KW, **kw)
     assert list(ours._coefnames) == ["x1", "xc"]
@@ -89,13 +89,13 @@ def test_collinear_regressors_dropped_as_pyfixest(family):
 
 
 def test_logit_all_one_levels(capsys):
-    """FE levels with an all-one outcome stay in pyfixest's sample; their FE is +inf in fereg
+    """FE levels with an all-one outcome stay in pyfixest's sample; their FE is +inf in fixreg
     (pyfixest stops near +25) and their predictions sit at the bound."""
     data = DATA.copy()
     data.loc[data["f1"].isin([1, 2]), "y_bin"] = 1.0
     fml = "y_bin ~ x1 + x2 | f1 + f3"
     theirs = pf.feglm(fml, data, family="logit", demeaner=TIGHT, **GLM_KW)
-    ours = fereg.feglm(fml, data, family="logit", **GLM_KW)
+    ours = fixreg.feglm(fml, data, family="logit", **GLM_KW)
     compare(ours, theirs, rtol=1e-6)
     np.testing.assert_allclose(ours.deviance, theirs.deviance, rtol=1e-8, atol=1e-8)
     np.testing.assert_allclose(ours.resid(), theirs.resid(), rtol=1e-6, atol=1e-8)
@@ -112,12 +112,12 @@ def test_logit_all_one_levels(capsys):
     np.testing.assert_allclose(in_sample, ours.predict(), rtol=1e-10)
     ours.summary()
     assert "Deviance" in capsys.readouterr().out
-    fereg.etable([ours])
+    fixreg.etable([ours])
 
 
 def test_logit_rejects_nonbinary():
     with pytest.raises(ValueError, match="0 and 1"):
-        fereg.feglm("y_pois ~ x1 | f1", DATA, family="logit")
+        fixreg.feglm("y_pois ~ x1 | f1", DATA, family="logit")
 
 
 @pytest.mark.parametrize("family", ["poisson", "logit"])
@@ -128,7 +128,7 @@ def test_glm_summary_matches_pyfixest(family, capsys):
     else:
         fml = "y_bin ~ x1 + x2 | f1"
         theirs = pf.feglm(fml, DATA, family="logit", demeaner=TIGHT, **GLM_KW)
-    assert_same_summary(fereg.feglm(fml, DATA, family=family, **GLM_KW), theirs, capsys)
+    assert_same_summary(fixreg.feglm(fml, DATA, family=family, **GLM_KW), theirs, capsys)
 
 
 # --------------------------------------------------------------------------- separation
@@ -177,7 +177,7 @@ SEP_CASES = [
     ("logit", "yb ~ x + d | f + g", {"separation_check": ["fe", "ir"], "vcov": {"CRV1": "cl"}}, SEP),
     ("logit", "yb ~ x | f + g", {"fixef_rm": "none"}, SEP1),
     # pyfixest's gaussian iid variance omits the residual variance (Feglm._vcov_iid = bread),
-    # which fereg does not replicate: the gaussian cases use other estimators
+    # which fixreg does not replicate: the gaussian cases use other estimators
     ("gaussian", "yg ~ x | f + g", {"vcov": "hetero"}, SEP1),
     ("gaussian", "yg ~ x | f + g", {"vcov": {"CRV1": "cl"}}, SEP1),
     ("gaussian", "yg ~ x | f + g", {"vcov": "hetero", "fixef_rm": "none"}, SEP1),
@@ -203,7 +203,7 @@ def test_separation_matches_pyfixest(family, fml, kw, data):
         theirs, w_theirs = _fit_recording(pf.fepois, fml, data, demeaner=TIGHT, **GLM_KW, **kw)
     else:
         theirs, w_theirs = _fit_recording(pf.feglm, fml, data, family=family, demeaner=TIGHT, **GLM_KW, **kw)
-    ours, w_ours = _fit_recording(fereg.feglm, fml, data, family=family, **GLM_KW, **kw)
+    ours, w_ours = _fit_recording(fixreg.feglm, fml, data, family=family, **GLM_KW, **kw)
     assert w_ours == w_theirs
     compare(ours, theirs, rtol=1e-6)
 
@@ -218,7 +218,7 @@ def test_no_separation_check_without_fixed_effects(family, y):
         theirs, w_theirs = _fit_recording(pf.fepois, fml, SEP, **kw)
     else:
         theirs, w_theirs = _fit_recording(pf.feglm, fml, SEP, family=family, **kw)
-    ours, w_ours = _fit_recording(fereg.feglm, fml, SEP, family=family, **kw)
+    ours, w_ours = _fit_recording(fixreg.feglm, fml, SEP, family=family, **kw)
     assert not any("separation" in m for _, m in w_ours + w_theirs)
     assert ours._N == theirs._N == len(SEP)
     np.testing.assert_allclose(ours.coef()["x"], theirs.coef()["x"], rtol=1e-4)
@@ -226,11 +226,11 @@ def test_no_separation_check_without_fixed_effects(family, y):
 
 def test_gaussian_iid_uses_residual_variance():
     """Deliberate difference: pyfixest 0.60.0's gaussian iid variance is its bread alone
-    (Feglm._vcov_iid; dispersion fixed at 1), fereg's is the OLS one, SSR / (N - df_k) (X'X)^-1
+    (Feglm._vcov_iid; dispersion fixed at 1), fixreg's is the OLS one, SSR / (N - df_k) (X'X)^-1
     with the fixed effects as dummies. Everything else (sample after the separation checks,
     df_k with the levels present before them, estimates) matches pyfixest."""
     fml = "yg ~ x | f + g"
-    ours = fereg.feglm(fml, SEP1, family="gaussian", vcov="iid")
+    ours = fixreg.feglm(fml, SEP1, family="gaussian", vcov="iid")
     theirs = pf.feglm(fml, SEP1, family="gaussian", vcov="iid", demeaner=TIGHT, **GLM_KW)
     assert (ours._N, ours._df_k, ours._df_t) == (theirs._N, theirs._df_k, theirs._df_t)
     np.testing.assert_allclose(ours._beta_hat, theirs._beta_hat, rtol=1e-8)
@@ -247,12 +247,12 @@ def test_gaussian_iid_uses_residual_variance():
 
 
 def test_separation_warning_count_and_fepois():
-    _, w = _fit_recording(fereg.fepois, "y ~ x + d | f + g", SEP, separation_check=["fe", "ir"])
+    _, w = _fit_recording(fixreg.fepois, "y ~ x + d | f + g", SEP, separation_check=["fe", "ir"])
     _, w_pf = _fit_recording(pf.fepois, "y ~ x + d | f + g", SEP, separation_check=["fe", "ir"])
     sep = [m for _, m in w if "separation" in m]
     assert sep == [m for _, m in w_pf if "separation" in m]
     assert len(sep) == 1 and int(sep[0].split()[0]) > 0
-    _, w = _fit_recording(fereg.fepois, "yp ~ x | f + g", SEP)
+    _, w = _fit_recording(fixreg.fepois, "yp ~ x | f + g", SEP)
     assert not any("separation" in m for _, m in w)
 
 
@@ -261,4 +261,4 @@ def test_separation_check_errors_match_pyfixest():
         with pytest.raises(err) as theirs:
             pf.fepois("y ~ x | f", SEP, separation_check=bad)
         with pytest.raises(err, match=re.escape(str(theirs.value))):
-            fereg.fepois("y ~ x | f", SEP, separation_check=bad)
+            fixreg.fepois("y ~ x | f", SEP, separation_check=bad)

@@ -1,4 +1,4 @@
-*! version 0.5.1  fereg: estimation header (adapted from reghdfe_header.ado of reghdfe 6.13.1, MIT, (c) Sergio Correia)
+*! version 0.5.1  fixreg: estimation header (adapted from reghdfe_header.ado of reghdfe 6.13.1, MIT, (c) Sergio Correia)
 program _rf_header
 	version 16
 	if !c(noisily) exit
@@ -106,7 +106,7 @@ program _rf_header
 		.`left'.Arrpush `C1' "DK Bandwidth" `C2' "= " as res %`c2wfmt'.0fc e(dkraay_bw)
 	}
 
-	* fereg: kernel variances (ivreghdfe's lines) and the Conley cutoff
+	* fixreg: kernel variances (ivreghdfe's lines) and the Conley cutoff
 	if ("`e(kernel)'" != "") {
 		.`left'.Arrpush `C1' "  kernel=`e(kernel)'; bandwidth=" as res e(bw)
 		if ("`e(bwchoice)'" != "") .`left'.Arrpush `C1' "  `e(bwchoice)'"
@@ -130,7 +130,7 @@ program HeaderDisplay
 		di
 		if `"`title1'"' != "" {
 				* (reghdfe_header displays an undefined local here, i.e. an empty line; reghdfe's own
-				* titles always fit the left column, fereg's kernel titles may not)
+				* titles always fit the left column, fixreg's kernel titles may not)
 				di as txt `"`title1'"'
 				forval i = 2/5 {
 					if `"`title`i''"' != "" {

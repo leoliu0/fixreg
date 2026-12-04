@@ -1,25 +1,25 @@
-* test_ols.do -- fereg (OLS) vs reghdfe 6.13.1 (plan Phase 4.7)
+* test_ols.do -- fixreg (OLS) vs reghdfe 6.13.1 (plan Phase 4.7)
 *
 * Every reghdfe run uses tol(1e-12). Assertions (rf_compare_e): b rtol 1e-7, V rtol 1e-6 (correlation
 * scale), integer e() exact, other e() scalars rtol 1e-6, all e() macros equal (except cmd, cmdline,
 * predict, footnote, estat_cmd), e(dof_table) identical, e(sample) identical, omitted names identical.
 *
-* Run from tests/stata (needs fereg.plugin on the adopath and reghdfe installed):
+* Run from tests/stata (needs fixreg.plugin on the adopath and reghdfe installed):
 *   stata-mp -b do test_ols.do
 * Dry run against the mock plugin (checks this file and the ado, not the numbers):
 *   mock/build.sh, then in Stata: global RF_MOCK 1, adopath ++ mock, do test_ols.do
 version 16
 clear all
 set more off
-capture confirm file "../../stata/fereg.ado"
+capture confirm file "../../stata/fixreg.ado"
 if (!_rc) adopath ++ "`c(pwd)'/../../stata"
 if ("$RF_MOCK" != "") adopath ++ "`c(pwd)'/mock"
-which fereg
+which fixreg
 which reghdfe
-findfile fereg.plugin
+findfile fixreg.plugin
 di as text "plugin: `r(fn)'"
 
-* check <arguments common to reghdfe and fereg> : estimate both and compare everything
+* check <arguments common to reghdfe and fixreg> : estimate both and compare everything
 capture program drop check
 program check
 	local spec `"`0'"'
@@ -32,7 +32,7 @@ program check
 		if ("`indepvars'" == "") local indepvars _none
 		rf_stage_mock, indepvars(`indepvars')
 	}
-	fereg `spec'
+	fixreg `spec'
 	estimates store F
 	* (the mock plugin does not drop singletons, so e(sample) is only compared with the real plugin)
 	rf_compare_e R F, xscalars(ic) `=cond("$RF_MOCK" != "", "nosample", "")'
@@ -54,13 +54,13 @@ foreach w in "aw=mpg" "fw=fwv" "pw=mpg" {
 check price weight length, absorb(rep78 foreign)
 * Two clusters in foreign: reghdfe 6.13.1 posts e(V) = 0 here ("variance matrix is nonsymmetric
 * or highly singular") because its V after the Cameron-Gelbach-Miller fix is not exactly
-* symmetric (its triangles differ in the last bit); fereg posts the fixed V. All the rest is
+* symmetric (its triangles differ in the last bit); fixreg posts the fixed V. All the rest is
 * compared.
 quietly reghdfe price weight length, absorb(rep78 foreign) vce(cluster foreign rep78) tol(1e-12)
 mata: assert(allof(st_matrix("e(V)"), 0))
 estimates store R
 if ("$RF_MOCK" != "") rf_stage_mock, indepvars(weight length)
-fereg price weight length, absorb(rep78 foreign) vce(cluster foreign rep78)
+fixreg price weight length, absorb(rep78 foreign) vce(cluster foreign rep78)
 estimates store F
 rf_compare_e R F, xscalars(ic) nov `=cond("$RF_MOCK" != "", "nosample", "")'
 if ("$RF_MOCK" == "") {
@@ -147,7 +147,7 @@ quietly reghdfe ln_wage age ttl_exp, absorb(fR1=idcode##c.year fR2=ind_code#c.te
 estimates store R
 quietly predict double dR, d
 if ("$RF_MOCK" != "") rf_stage_mock, indepvars(age ttl_exp)
-fereg ln_wage age ttl_exp, absorb(fF1=idcode##c.year fF2=ind_code#c.tenure fF3=occ_code) resid(rF)
+fixreg ln_wage age ttl_exp, absorb(fF1=idcode##c.year fF2=ind_code#c.tenure fF3=occ_code) resid(rF)
 estimates store F
 rf_compare_e R F, xscalars(ic) xmacros(resid) `=cond("$RF_MOCK" != "", "nosample", "")'
 quietly predict double dF, d
@@ -201,7 +201,7 @@ foreach o in xb stdp residuals d xbd dresiduals score {
 	quietly predict double pR_`o', `o'
 }
 if ("$RF_MOCK" != "") rf_stage_mock, indepvars(age ttl_exp tenure)
-fereg ln_wage age ttl_exp tenure, absorb(feF1=idcode feF2=year feF3=occ_code) resid(rF) groupvar(gF)
+fixreg ln_wage age ttl_exp tenure, absorb(feF1=idcode feF2=year feF3=occ_code) resid(rF) groupvar(gF)
 estimates store F
 rf_compare_e R F, xscalars(ic) xmacros(resid) `=cond("$RF_MOCK" != "", "nosample", "")'
 assert "`e(resid)'" == "rF"
@@ -247,17 +247,17 @@ if ("$RF_MOCK" != "") {
 	quietly reghdfe ln_wage age ttl_exp tenure, absorb(idcode year) tol(1e-12)
 	rf_stage_mock, indepvars(age ttl_exp tenure)
 }
-fereg ln_wage age ttl_exp tenure, absorb(idcode year, savefe) residuals
+fixreg ln_wage age ttl_exp tenure, absorb(idcode year, savefe) residuals
 confirm variable _reghdfe_resid __hdfe1__ __hdfe2__
 assert "`e(resid)'" == "_reghdfe_resid"
 assert `"`: variable label __hdfe2__'"' == "[FE] 1.year"
-fereg ln_wage age ttl_exp tenure, absorb(idcode year, savefe) residuals
+fixreg ln_wage age ttl_exp tenure, absorb(idcode year, savefe) residuals
 predict double xbd_check, xbd
 if ("$RF_MOCK" == "") {
 	qui count if e(sample) & reldif(xbd_check, ln_wage - _reghdfe_resid) > 1e-10
 	assert r(N) == 0
 }
-capture fereg ln_wage age, absorb(fe1=idcode fe1=year)
+capture fixreg ln_wage age, absorb(fe1=idcode fe1=year)
 assert _rc == 198
 di as result "outputs passed"
 
@@ -281,7 +281,7 @@ foreach a in "ind_code##year" "idcode i.ind_code##i.year" {
 	local dfaR = e(df_a)
 	local absR `"`e(absvars)'"'
 	local extR `"`e(extended_absvars)'"'
-	quietly fereg ln_wage age ttl_exp tenure, absorb(`a') vce(cluster idcode) tol(1e-14)
+	quietly fixreg ln_wage age ttl_exp tenure, absorb(`a') vce(cluster idcode) tol(1e-14)
 	assert mreldif(e(b), bR) <= 1e-10
 	assert mreldif(e(V), VR) <= 1e-8
 	assert e(N) == `NR' & e(df_a) == `dfaR'
@@ -306,18 +306,18 @@ gen double y = x1 - x2 + id / 100 + t
 gen double y_noise = y + 1e-3 * rnormal()
 tempfile lg
 log using "`lg'", text name(exactfit) replace
-fereg y x1 x2, absorb(id t) vce(cluster id)
+fixreg y x1 x2, absorb(id t) vce(cluster id)
 log close exactfit
 rf_log_has "`lg'" "note: exact fit (rss/tss = "
 assert r(found) == 1
 assert e(rss) <= 1e-20 * e(tss)
 log using "`lg'", text name(exactfit) replace
-fereg
+fixreg
 log close exactfit
 rf_log_has "`lg'" "note: exact fit (rss/tss = "
 assert r(found) == 1
 log using "`lg'", text name(exactfit) replace
-fereg y_noise x1 x2, absorb(id t) vce(cluster id)
+fixreg y_noise x1 x2, absorb(id t) vce(cluster id)
 log close exactfit
 rf_log_has "`lg'" "note: exact fit"
 assert r(found) == 0
@@ -326,7 +326,7 @@ di as result "exact-fit note passed"
 * ---------------------------------------------------------------------------
 * two-way clustering with the Cameron-Gelbach-Miller eigenvalue fix and a reported constant:
 * the fixed V must be exactly symmetric, or Stata posts zero standard errors ("variance matrix is
-* nonsymmetric or highly singular"), as fereg 0.4.0 did on these data
+* nonsymmetric or highly singular"), as fixreg 0.4.0 did on these data
 * ---------------------------------------------------------------------------
 clear
 set seed 1
@@ -357,7 +357,7 @@ foreach cl in "c1 t" "t c1" {
 di as result "CGM fix passed"
 
 * ---------------------------------------------------------------------------
-* estat (e(estat_cmd) = fereg_estat): summarize, vce, ic as after reghdfe
+* estat (e(estat_cmd) = fixreg_estat): summarize, vce, ic as after reghdfe
 * ---------------------------------------------------------------------------
 webuse nlswork, clear
 quietly reghdfe ln_wage age ttl_exp tenure, absorb(idcode year) vce(cluster idcode) tol(1e-12)
@@ -365,8 +365,8 @@ estat summarize
 matrix sR = r(stats)
 estat ic
 matrix iR = r(S)
-quietly fereg ln_wage age ttl_exp tenure, absorb(idcode year) vce(cluster idcode)
-assert "`e(estat_cmd)'" == "fereg_estat"
+quietly fixreg ln_wage age ttl_exp tenure, absorb(idcode year) vce(cluster idcode)
+assert "`e(estat_cmd)'" == "fixreg_estat"
 estat summarize
 assert mreldif(r(stats), sR) < 1e-12
 estat ic

@@ -1,0 +1,21 @@
+[package]
+name = "fixreg-stata"
+description = "Stata plugin (SPI 3.0) exposing fixreg-core to the fixreg, fixppml and fixlogit commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "fixreg_stata"
+crate-type = ["cdylib"]
+
+[dependencies]
+fixreg-core = { path = "../fixreg-core" }
+rayon.workspace = true
+faer.workspace = true
+
+[build-dependencies]
+cc = "1"

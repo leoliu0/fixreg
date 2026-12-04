@@ -5,7 +5,7 @@
 # alpaca runs with tight controls (dev.tol = 1e-20, center.tol = 1e-14), where its fit is the exact
 # MLE and its corrected point agrees with an exact fixed-effect re-solve to ~1e-10. Groups with a
 # constant outcome are removed beforehand (iteratively), so that no observation is dropped by the fit
-# and N* = n: the sampling-of-effects term over all N* rows (fereg) then equals alpaca's.
+# and N* = n: the sampling-of-effects term over all N* rows (fixreg) then equals alpaca's.
 # Run from tests/stata:  Rscript gen_bc_network.R   (alpaca 0.3.5 on .libPaths(); here /tmp/bc/rlib)
 .libPaths(c("/tmp/bc/rlib", .libPaths()))
 suppressPackageStartupMessages({library(alpaca); library(data.table)})

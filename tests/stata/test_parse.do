@@ -1,10 +1,10 @@
-* test_parse.do -- standalone tests of the fereg ado parsers (no plugin needed)
+* test_parse.do -- standalone tests of the fixreg ado parsers (no plugin needed)
 * References: ms_parse_absvars / ms_parse_vce (ftools 2.50, used by reghdfe 6.13.1) and reghdfe's own e().
 * Run from tests/stata:  stata-mp -b do test_parse.do
 version 16
 clear all
 set more off
-capture confirm file "../../stata/fereg.ado"
+capture confirm file "../../stata/fixreg.ado"
 if (!_rc) adopath ++ "`c(pwd)'/../../stata"
 which _rf_parse_absorb
 which ms_parse_absvars
@@ -38,7 +38,7 @@ program check_absorb
 	local R_hi `s(has_intercept)'
 	local R_any `s(save_any_fe)'
 	local R_all `s(save_all_fe)'
-	* fereg
+	* fixreg
 	_rf_parse_absorb `spec'
 	local fail 0
 	if ("`s(G)'" != "`G'") local fail "G: `s(G)' vs `G'"
@@ -110,7 +110,7 @@ assert `"`lab'"' == "[FE] 1.ind_code#1.year#c.age"
 assert "`s(num_slots)'" == "5"
 di as text "ok  factor/slope/target lists"
 
-* fereg extensions (reghdfe rejects strings inside interactions)
+* fixreg extensions (reghdfe rejects strings inside interactions)
 _rf_parse_absorb sid#year i.syr
 assert "`s(absvars)'" == "sid#year i.syr" & "`s(extended_absvars)'" == "sid#year syr" & "`s(stringvars)'" == "sid syr"
 assert "`s(dof_rownames)'" == "1.sid#1.year 1.syr"
@@ -118,7 +118,7 @@ _rf_parse_absorb sid#syr##c.age
 assert "`s(absvars)'" == "sid#syr##c.age" & "`s(extended_absvars)'" == "sid#syr sid#syr#c.age"
 di as text "ok  string factors inside interactions"
 
-* Time-series operators are returned unexpanded (resolved by fereg with tsrevar)
+* Time-series operators are returned unexpanded (resolved by fixreg with tsrevar)
 xtset idcode year
 _rf_parse_absorb idcode#c.L.tenure
 assert "`s(slopevars)'" == "L.tenure" & "`s(absvars)'" == "idcode#c.L.tenure"
@@ -205,7 +205,7 @@ foreach v in "dkraay" "dkraay 3" "dk 1" {
 	_rf_parse_vce, vce(`v')
 	assert "`s(dkraay_bw)'" == "`R'"
 }
-* fereg extension: string variables inside cluster interactions (ms_parse_vce rejects them)
+* fixreg extension: string variables inside cluster interactions (ms_parse_vce rejects them)
 _rf_parse_vce, vce(cluster sid#year i.syr)
 assert "`s(clustervars)'" == "sid#year syr" & "`s(base_clustervars)'" == "sid year syr" & "`s(num_clusters)'" == "2"
 check_vce "" pweight
@@ -297,7 +297,7 @@ foreach t in "111|bw(2)" "5|kiefer" "5|dkraay(2)" "9|" {
 di as text "ok  _rf_parse_hac"
 
 * ---------------------------------------------------------------------------
-* 5) _rf_parse_bc: felogit's bias-correction and APE options (logitfe 3.0.3 names). Every
+* 5) _rf_parse_bc: fixlogit's bias-correction and APE options (logitfe 3.0.3 names). Every
 *    rejected combination and the s() of the accepted ones; _rf_bc_perm keeps the RNG state.
 * ---------------------------------------------------------------------------
 capture program drop bc_parse
@@ -423,7 +423,7 @@ assert "`s(structure)'" == "network" & "`s(which)'" == "both" & "`s(ivar)'" == "
 assert "`s(title1)'" == "Type of included effects: exporter-time, importer-time and pair effects"
 bc_parse "ape network" "idcode#year ind_code#year"
 assert "`s(title1)'" == "Type of included effects: exporter-time and importer-time effects"
-* multiple() needs no other package (felogit draws logitfe's partitions itself)
+* multiple() needs no other package (fixlogit draws logitfe's partitions itself)
 bc_parse "jackknife ss1 multiple(3) time" "idcode year"
 assert "`s(multiple)'" == "3" & "`s(perm)'" == "t" & "`s(split)'" == "time"
 assert "`s(title3)'" == "3 multiple partitions in the time dimension"

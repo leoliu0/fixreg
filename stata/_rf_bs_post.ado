@@ -1,4 +1,4 @@
-*! version 0.5.1  fereg: post nonparametric bootstrap matrices, scalars and macros
+*! version 0.5.1  fixreg: post nonparametric bootstrap matrices, scalars and macros
 * Usage (after -ereturn post-):
 *   _rf_bs_post [, b_bs() bias() se() z0() reps() cin() cip() cib()
 *                  mask() kfull(#) kall(#) repcons(0|1) strata()]

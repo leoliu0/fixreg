@@ -1,7 +1,7 @@
-* test_logitfe.do -- felogit's bias corrections and average partial effects vs logitfe 3.0.3 (live)
+* test_logitfe.do -- fixlogit's bias corrections and average partial effects vs logitfe 3.0.3 (live)
 *
-* felogit's analytical, jackknife and ape options follow logitfe (Cruz-Gonzalez, Fernandez-Val and
-* Weidner 2017) where logitfe is correct, and the correct formula where it is not (felogit.sthlp,
+* fixlogit's analytical, jackknife and ape options follow logitfe (Cruz-Gonzalez, Fernandez-Val and
+* Weidner 2017) where logitfe is correct, and the correct formula where it is not (fixlogit.sthlp,
 * "Differences from logitfe"). Compared, on panels generated here (small enough that logitfe's
 * delete-one jackknives take seconds):
 *   - against logitfe: e(b) (relative 1e-6; jackknife combinations 1e-4, logitfe's Newton-Raphson
@@ -20,22 +20,22 @@
 *   - multiple(): _rf_bc_perm's draws equal logitfe's own multiplepvar()/multipletvar() exactly, and
 *     the estimates equal logitfe's;
 *   - the fixed effects saved by d() at the corrected point satisfy the likelihood equations of
-*     every absorbed group (FE re-solve; also with an offset); felogit leaves the RNG state
+*     every absorbed group (FE re-solve; also with an offset); fixlogit leaves the RNG state
 *     unchanged; results are bit-identical for 1 and 4 threads and do not depend on the order of
 *     the absorb() terms; vce() changes e(V) only;
 *   - the network structure against alpaca 0.3.5 (gen_bc_network.R: bc_network.csv and
 *     bc_network_ref.csv): uncorrected APEs and e(V2), analytical L = 0 and L = 2.
 *
-* Run from tests/stata (needs fereg.plugin, logitfe 3.0.3 and moremata on the adopath; run_all.do
+* Run from tests/stata (needs fixreg.plugin, logitfe 3.0.3 and moremata on the adopath; run_all.do
 * checks the versions):
 *   stata-mp -b do test_logitfe.do
 version 16
 clear all
 set more off
-capture confirm file "../../stata/felogit.ado"
+capture confirm file "../../stata/fixlogit.ado"
 if (!_rc) adopath ++ "`c(pwd)'/../../stata"
-which felogit
-findfile fereg.plugin
+which fixlogit
+findfile fixreg.plugin
 which logitfe
 capture mata: mata which mm_sample()
 if (_rc) {
@@ -92,8 +92,8 @@ program lcomb
 	}
 end
 
-* fcmp <reference tag> <tol b> <tol b2> <checkV 0|1> : <felogit command>
-* Runs felogit (displayed) and compares e(b) and e(b2) (by name, relative), e(V) with the
+* fcmp <reference tag> <tol b> <tol b2> <checkV 0|1> : <fixlogit command>
+* Runs fixlogit (displayed) and compares e(b) and e(b2) (by name, relative), e(V) with the
 * reference's (when checkV), e(N), e(N_group), e(T_min), e(T_max) (when the reference has them).
 capture program drop fcmp
 program fcmp
@@ -137,7 +137,7 @@ program fecheck, sortpreserve
 end
 
 * refit <tag> <depvar> <xvars> <dummies> <touse>: the exact uncorrected fit by logit with explicit
-* dummies on felogit's sample; R_<tag>_b (regressors) and variable eta_<tag> (index incl. dummies)
+* dummies on fixlogit's sample; R_<tag>_b (regressors) and variable eta_<tag> (index incl. dummies)
 capture program drop refit
 program refit
 	args tag y xvars dummies touse
@@ -376,7 +376,7 @@ real scalar rf_ape_bias(real colvector dD, real colvector d2D, real colvector H,
 }
 
 // APE points and variance of Fernandez-Val and Weidner (2016) as alpaca's getAPEs computes them
-// (alpaca spec 5.3-5.5), with felogit's rules: evaluated at the uncorrected fit (b, eta); divisor
+// (alpaca spec 5.3-5.5), with fixlogit's rules: evaluated at the uncorrected fit (b, eta); divisor
 // N*; sampling-of-effects term over all N* observations (dropped ones: zero partial effect, own
 // fixed-effect groups) times adj; weak exogeneity (L > 0): + adj (C + C'), C over individuals in
 // time order. id/per of the estimation rows; idd/perd of the dropped rows.
@@ -483,7 +483,7 @@ real rowvector rf_binary(real matrix X)
 end
 
 * refs <tag> "<xvars>" <y> <touse> <nstar> <fe 0|1> <te 0|1> <ib> <tb> <L> [adj]
-* Mata references at felogit's sample: R_<tag>_bc (analytical, B1-fixed), R_<tag>_apebc (corrected
+* Mata references at fixlogit's sample: R_<tag>_bc (analytical, B1-fixed), R_<tag>_apebc (corrected
 * APEs at the FE re-solve of bc), R_<tag>_ape and R_<tag>_V2 (APEs and their variance at the
 * uncorrected fit, sampling term times adj, default 1). Needs variables idc (individual codes),
 * per (calendar period index). e() is left as it was.
@@ -619,7 +619,7 @@ forval t = 1991/1998 {
 matrix L_dp_i_b = 8 * L_noc_i_b - 7 * L_dp_i_b
 matrix L_dp_i_b2 = 8 * L_noc_i_b2 - 7 * L_dp_i_b2
 
-fcmp noc 1e-6 1e-6 1 : felogit `S', absorb(id year) ape tol(1e-12)
+fcmp noc 1e-6 1e-6 1 : fixlogit `S', absorb(id year) ape tol(1e-12)
 quietly gen byte s1 = e(sample)
 refs s1 "x1 x2" y s1 ns 1 1 1 1 0
 mata: rf_cmp("e(b2)", "R_s1_ape", 1e-8, "b2 vs Mata reference (noc)")
@@ -630,66 +630,66 @@ assert e(fpc) == 1 & "`e(bias)'" == "none" & e(N_full) == _N
 mata: rf_cmp("L_an_b", "R_s1_bc", 1e-6, "Mata reference vs logitfe an (b)")
 mata: rf_cmp("L_an_b2", "R_s1_apebc", 1e-6, "Mata reference vs logitfe an (b2)")
 
-fcmp noc_i 1e-6 1e-6 1 : felogit `S', absorb(id) ape tol(1e-12)
+fcmp noc_i 1e-6 1e-6 1 : fixlogit `S', absorb(id) ape tol(1e-12)
 quietly gen byte s1i = e(sample)
 refs s1io "x1 x2" y s1i ns 1 0 1 0 0
 mata: rf_cmp("e(V2)", "R_s1io_V2", 1e-7, "V2 individual effects only")
-fcmp noc_t 1e-6 1e-6 1 : felogit `S', absorb(year) ape tol(1e-12)
+fcmp noc_t 1e-6 1e-6 1 : fixlogit `S', absorb(year) ape tol(1e-12)
 quietly gen byte s1t = e(sample)
 refs s1to "x1 x2" y s1t ns 0 1 0 1 0
 mata: rf_cmp("e(V2)", "R_s1to_V2", 1e-7, "V2 time effects only")
-fcmp an 1e-6 1e-6 1 : felogit `S', absorb(id year) analytical tol(1e-12) d(dd)
+fcmp an 1e-6 1e-6 1 : fixlogit `S', absorb(id year) analytical tol(1e-12) d(dd)
 fecheck "id year"
 mata: rf_cmp("e(V2)", "R_s1_V2", 1e-7, "V2 (analytical: at the uncorrected fit)")
 assert "`e(bias)'" == "analytical" & "`e(lags)'" == "0" & "`e(id)'" == "id" & "`e(time)'" == "year"
 drop dd
-fcmp an 1e-6 1e-6 1 : felogit `S', absorb(year id) analytical tol(1e-12)
-fcmp an_ib 1e-6 1e-6 1 : felogit `S', absorb(id year) analytical ibias(no) tol(1e-12)
-fcmp an_tb 1e-6 1e-6 1 : felogit `S', absorb(id year) analytical tbias(no) tol(1e-12) d(dd)
+fcmp an 1e-6 1e-6 1 : fixlogit `S', absorb(year id) analytical tol(1e-12)
+fcmp an_ib 1e-6 1e-6 1 : fixlogit `S', absorb(id year) analytical ibias(no) tol(1e-12)
+fcmp an_tb 1e-6 1e-6 1 : fixlogit `S', absorb(id year) analytical tbias(no) tol(1e-12) d(dd)
 fecheck "id year"
 drop dd
-fcmp an_i 1e-6 1e-6 1 : felogit `S', absorb(id) analytical tol(1e-12) d(dd)
+fcmp an_i 1e-6 1e-6 1 : fixlogit `S', absorb(id) analytical tol(1e-12) d(dd)
 fecheck "id"
 drop dd
-fcmp an_t 1e-6 1e-6 1 : felogit `S', absorb(year) analytical tol(1e-12)
+fcmp an_t 1e-6 1e-6 1 : fixlogit `S', absorb(year) analytical tol(1e-12)
 * population(): logitfe's points; adj = (M - N*)/(M - 1) (B6: logitfe uses the post-drop N);
 * variance against the formula; population(N*) leaves the delta method alone
-fcmp an_pop 1e-6 1e-6 1 : felogit `S', absorb(id year) analytical population(2000) tol(1e-12)
+fcmp an_pop 1e-6 1e-6 1 : fixlogit `S', absorb(id year) analytical population(2000) tol(1e-12)
 assert reldif(e(fpc), (2000 - e(N_full)) / 1999) < 1e-15
 refs s1p "x1 x2" y s1 ns 1 1 1 1 0 `=(2000 - _N) / 1999'
 mata: rf_cmp("e(V2)", "R_s1p_V2", 1e-7, "V2 population(2000)")
-felogit `S', absorb(id year) ape population(`=_N') tol(1e-12)
+fixlogit `S', absorb(id year) ape population(`=_N') tol(1e-12)
 assert e(fpc) == 0
 refs s10 "x1 x2" y s1 ns 1 1 1 1 0 0
 mata: rf_cmp("e(V2)", "R_s10_V2", 1e-7, "V2 delta method only (adj = 0)")
 
 * jackknife: logitfe's correctly-dimensioned variants (1e-4)
-fcmp jk_ss1 1e-4 1e-4 1 : felogit `S', absorb(id year) jackknife ss1 tol(1e-12) d(dd)
+fcmp jk_ss1 1e-4 1e-4 1 : fixlogit `S', absorb(id year) jackknife ss1 tol(1e-12) d(dd)
 fecheck "id year"
 drop dd
-fcmp jk_ss1_ib 1e-4 1e-4 0 : felogit `S', absorb(id year) jackknife ss1 ibias(no) tol(1e-12)
-fcmp jk_ss1_tb 1e-4 1e-4 0 : felogit `S', absorb(id year) jackknife ss1 tbias(no) tol(1e-12)
-fcmp jk_ss2 1e-4 1e-4 1 : felogit `S', absorb(id year) jackknife tol(1e-12)
-fcmp jk_ss2_ib 1e-4 1e-4 0 : felogit `S', absorb(id year) jackknife ss2 ibias(no) tol(1e-12)
-fcmp jk_jj 1e-4 1e-4 0 : felogit `S', absorb(id year) jackknife jj tol(1e-12)
-fcmp jk_ss1_i 1e-4 1e-4 0 : felogit `S', absorb(id) jackknife ss1 tol(1e-12)
-fcmp jk_ss2_t 1e-4 1e-4 0 : felogit `S', absorb(year) jackknife ss2 tol(1e-12)
+fcmp jk_ss1_ib 1e-4 1e-4 0 : fixlogit `S', absorb(id year) jackknife ss1 ibias(no) tol(1e-12)
+fcmp jk_ss1_tb 1e-4 1e-4 0 : fixlogit `S', absorb(id year) jackknife ss1 tbias(no) tol(1e-12)
+fcmp jk_ss2 1e-4 1e-4 1 : fixlogit `S', absorb(id year) jackknife tol(1e-12)
+fcmp jk_ss2_ib 1e-4 1e-4 0 : fixlogit `S', absorb(id year) jackknife ss2 ibias(no) tol(1e-12)
+fcmp jk_jj 1e-4 1e-4 0 : fixlogit `S', absorb(id year) jackknife jj tol(1e-12)
+fcmp jk_ss1_i 1e-4 1e-4 0 : fixlogit `S', absorb(id) jackknife ss1 tol(1e-12)
+fcmp jk_ss2_t 1e-4 1e-4 0 : fixlogit `S', absorb(year) jackknife ss2 tol(1e-12)
 * B4: ss2 tbias(no) = 2b - mean(per-individual time halves) = logitfe's ss1 tbias(no) on a balanced panel
-fcmp jk_ss1_tb 1e-4 1e-4 0 : felogit `S', absorb(id year) jackknife ss2 tbias(no) tol(1e-12)
+fcmp jk_ss1_tb 1e-4 1e-4 0 : fixlogit `S', absorb(id year) jackknife ss2 tbias(no) tol(1e-12)
 * B3: delete-one individual = logitfe jj tbias(no); delete-one period = logitfe jj ibias(no);
 * individual halves = ss1 ibias(no); time halves = ss1 tbias(no)
 lcomb js_ok = 1 jk_jj_tb 1 jk_ss1_tb -1 noc
 lcomb sj_ok = 1 jk_jj_ib 1 jk_ss1_ib -1 noc
-fcmp js_ok 1e-4 1e-4 0 : felogit `S', absorb(id year) jackknife js tol(1e-12)
-fcmp sj_ok 1e-4 1e-4 0 : felogit `S', absorb(id year) jackknife sj tol(1e-12)
-fcmp jk_ss1_tb 1e-4 1e-4 0 : felogit `S', absorb(id year) jackknife js tbias(no) tol(1e-12)
-fcmp jk_jj_tb 1e-4 1e-4 0 : felogit `S', absorb(id year) jackknife js ibias(no) tol(1e-12)
-fcmp jk_jj_ib 1e-4 1e-4 0 : felogit `S', absorb(id year) jackknife sj tbias(no) tol(1e-12)
-fcmp jk_ss1_ib 1e-4 1e-4 0 : felogit `S', absorb(id year) jackknife sj ibias(no) tol(1e-12)
-fcmp jk_jj_ib 1e-4 1e-4 0 : felogit `S', absorb(id year) jackknife jj tbias(no) tol(1e-12)
-fcmp jk_jj_tb 1e-4 1e-4 0 : felogit `S', absorb(id year) jackknife jj ibias(no) tol(1e-12)
+fcmp js_ok 1e-4 1e-4 0 : fixlogit `S', absorb(id year) jackknife js tol(1e-12)
+fcmp sj_ok 1e-4 1e-4 0 : fixlogit `S', absorb(id year) jackknife sj tol(1e-12)
+fcmp jk_ss1_tb 1e-4 1e-4 0 : fixlogit `S', absorb(id year) jackknife js tbias(no) tol(1e-12)
+fcmp jk_jj_tb 1e-4 1e-4 0 : fixlogit `S', absorb(id year) jackknife js ibias(no) tol(1e-12)
+fcmp jk_jj_ib 1e-4 1e-4 0 : fixlogit `S', absorb(id year) jackknife sj tbias(no) tol(1e-12)
+fcmp jk_ss1_ib 1e-4 1e-4 0 : fixlogit `S', absorb(id year) jackknife sj ibias(no) tol(1e-12)
+fcmp jk_jj_ib 1e-4 1e-4 0 : fixlogit `S', absorb(id year) jackknife jj tbias(no) tol(1e-12)
+fcmp jk_jj_tb 1e-4 1e-4 0 : fixlogit `S', absorb(id year) jackknife jj ibias(no) tol(1e-12)
 * one fixed effect, individual effects only: jj = delete-one period
-fcmp dp_i 1e-4 1e-4 0 : felogit `S', absorb(id) jackknife jj tol(1e-12)
+fcmp dp_i 1e-4 1e-4 0 : fixlogit `S', absorb(id) jackknife jj tol(1e-12)
 
 * multiple(): logitfe's partitions (set seed 13579, mm_sample) and estimates
 set seed 4242
@@ -699,7 +699,7 @@ foreach m in "ss1" "ss2" "ss2 i" "ss2 t" "ss1 tbias(no) t" "ss1 ibias(no) i" "ss
 	local ++k
 	lfe mul`k' `S', jack `m' mul(3)
 	set seed 4242
-	fcmp mul`k' 1e-4 1e-4 0 : felogit `S', absorb(id year) jackknife `m' multiple(3) tol(1e-12)
+	fcmp mul`k' 1e-4 1e-4 0 : fixlogit `S', absorb(id year) jackknife `m' multiple(3) tol(1e-12)
 	assert c(rngstate) == "`rs'"
 }
 * the draws themselves: _rf_bc_perm (moremata's algorithm, without moremata) vs logitfe's
@@ -746,62 +746,62 @@ lfe d_an1_tb `D', an lags(1) tbias(no)
 lfe d_an1_i `D', an lags(1) teffects(no)
 lfe d_an2 `D', an lags(2)
 lfe d_jk `D', jack ss2
-fcmp d_noc 1e-6 1e-6 1 : felogit `D', absorb(id year) ape tol(1e-12)
+fcmp d_noc 1e-6 1e-6 1 : fixlogit `D', absorb(id year) ape tol(1e-12)
 quietly gen byte sd = e(sample)
 * every individual is kept or dropped whole (the weak-exogeneity term then has one definition)
 quietly bysort id: egen byte sdm = max(sd)
 assert sd == sdm if ns
 drop sdm
-fcmp d_an0 1e-6 1e-6 1 : felogit `D', absorb(id year) analytical tol(1e-12)
-fcmp d_an1 1e-6 1e-6 1 : felogit `D', absorb(id year) analytical lags(1) tol(1e-12) d(dd)
+fcmp d_an0 1e-6 1e-6 1 : fixlogit `D', absorb(id year) analytical tol(1e-12)
+fcmp d_an1 1e-6 1e-6 1 : fixlogit `D', absorb(id year) analytical lags(1) tol(1e-12) d(dd)
 fecheck "id year"
 drop dd
 refs d1 "L.y x1 x2" y sd ns 1 1 1 1 1
 mata: rf_cmp("L_d_an1_b", "R_d1_bc", 1e-6, "Mata reference vs logitfe an lags(1) (b)")
 mata: rf_cmp("L_d_an1_b2", "R_d1_apebc", 1e-6, "Mata reference vs logitfe an lags(1) (b2)")
 mata: rf_cmp("e(V2)", "R_d1_V2", 1e-7, "V2 lags(1) (weak exogeneity)")
-fcmp d_an1_tb 1e-6 1e-6 1 : felogit `D', absorb(id year) analytical lags(1) tbias(no) tol(1e-12)
-fcmp d_an1_i 1e-6 1e-6 1 : felogit `D', absorb(id) analytical lags(1) tol(1e-12)
-fcmp d_jk 1e-4 1e-4 1 : felogit `D', absorb(id year) jackknife ss2 tol(1e-12)
+fcmp d_an1_tb 1e-6 1e-6 1 : fixlogit `D', absorb(id year) analytical lags(1) tbias(no) tol(1e-12)
+fcmp d_an1_i 1e-6 1e-6 1 : fixlogit `D', absorb(id) analytical lags(1) tol(1e-12)
+fcmp d_jk 1e-4 1e-4 1 : fixlogit `D', absorb(id year) jackknife ss2 tol(1e-12)
 * B1: lags(2) against the correct formula; logitfe (psi(i,t-1) for both lags) differs
 refs d2 "L.y x1 x2" y sd ns 1 1 1 1 2
 matrix L_d2ok_b = R_d2_bc
 matrix L_d2ok_b2 = R_d2_apebc
-fcmp d2ok 1e-6 1e-6 0 : felogit `D', absorb(id year) analytical lags(2) tol(1e-12)
+fcmp d2ok 1e-6 1e-6 0 : fixlogit `D', absorb(id year) analytical lags(2) tol(1e-12)
 mata: st_numscalar("r_d2", mreldif(st_matrix("L_d_an2_b"), st_matrix("R_d2_bc")))
 assert r_d2 > 1e-4
 * errors: lags beyond the shortest panel (logitfe's check), lags with ibias(no)
-rcof "noi felogit `D', absorb(id year) analytical lags(7)" == 198
-rcof "noi felogit `D', absorb(id year) analytical lags(1) ibias(no)" == 198
+rcof "noi fixlogit `D', absorb(id year) analytical lags(7)" == 198
+rcof "noi fixlogit `D', absorb(id year) analytical lags(1) ibias(no)" == 198
 * the term order of absorb() does not matter: the panel variable's term is the lag group of the
 * weak-exogeneity term of e(V2) wherever it stands
-quietly felogit `D', absorb(id year) analytical lags(1) tol(1e-12)
+quietly fixlogit `D', absorb(id year) analytical lags(1) tol(1e-12)
 matrix O1 = e(b), e(b2)
 matrix O1V = e(V2)
-quietly felogit `D', absorb(year id) analytical lags(1) tol(1e-12)
+quietly fixlogit `D', absorb(year id) analytical lags(1) tol(1e-12)
 matrix O2 = e(b), e(b2)
 mata: st_numscalar("r_ord", max((mreldif(st_matrix("O1"), st_matrix("O2")), mreldif(st_matrix("O1V"), st_matrix("e(V2)")))))
 di as text "  absorb(year id) vs absorb(id year), lags(1): max rel. diff " %9.2e r_ord
 assert r_ord < 1e-9
-* vce(): e(V) is plain felogit's variance under it; the APEs and e(V2) do not depend on it
-quietly felogit `D', absorb(id year) vce(cluster id) tol(1e-12)
+* vce(): e(V) is plain fixlogit's variance under it; the APEs and e(V2) do not depend on it
+quietly fixlogit `D', absorb(id year) vce(cluster id) tol(1e-12)
 matrix VC = e(V)
-quietly felogit `D', absorb(id year) analytical lags(1) vce(cluster id) tol(1e-12)
+quietly fixlogit `D', absorb(id year) analytical lags(1) vce(cluster id) tol(1e-12)
 assert mreldif(VC, e(V)) < 1e-12 & "`e(vcetype)'" == "Robust" & "`e(clustvar)'" == "id"
 matrix O3 = e(b), e(b2)
 assert mreldif(O1, O3) < 1e-12 & mreldif(O1V, e(V2)) < 1e-12
 * errors: ape with a correction, population() below N* (0 included)
-rcof "noi felogit `D', absorb(id year) analytical ape" == 198
-rcof "noi felogit `D', absorb(id year) jackknife ape" == 198
-rcof "noi felogit `D', absorb(id year) ape population(0)" == 198
-rcof "noi felogit `D', absorb(id year) analytical population(0)" == 198
+rcof "noi fixlogit `D', absorb(id year) analytical ape" == 198
+rcof "noi fixlogit `D', absorb(id year) jackknife ape" == 198
+rcof "noi fixlogit `D', absorb(id year) ape population(0)" == 198
+rcof "noi fixlogit `D', absorb(id year) analytical population(0)" == 198
 * an offset: the fixed effects of d() at the corrected point solve the likelihood equations with it
 quietly gen double off = 0.4 * x1 - 0.2
-felogit y x2, absorb(id year) offset(off) analytical tol(1e-12) d(dd)
+fixlogit y x2, absorb(id year) offset(off) analytical tol(1e-12) d(dd)
 assert reldif(_b[x2], el(e(b0), 1, 1)) > 1e-6
 fecheck "id year"
 drop dd
-felogit y x2, absorb(id year) offset(off) jackknife ss2 tol(1e-12) d(dd)
+fixlogit y x2, absorb(id year) offset(off) jackknife ss2 tol(1e-12) d(dd)
 fecheck "id year"
 drop dd off
 di as result "D1 dynamic passed"
@@ -816,18 +816,18 @@ lfe u_an `S', an
 lfe u_jk_ss2 `S', jack ss2
 lfe u_jk_ss1 `S', jack ss1
 lfe ud_an1 `D', an lags(1)
-fcmp u_noc 1e-6 1e-6 1 : felogit `S', absorb(id year) ape tol(1e-12)
+fcmp u_noc 1e-6 1e-6 1 : fixlogit `S', absorb(id year) ape tol(1e-12)
 quietly gen byte su = e(sample)
 refs u "x1 x2" y su ns 1 1 1 1 0
 mata: rf_cmp("e(V2)", "R_u_V2", 1e-7, "V2 unbalanced")
-fcmp u_an 1e-6 1e-6 1 : felogit `S', absorb(id year) analytical tol(1e-12)
-fcmp u_jk_ss2 1e-4 1e-4 0 : felogit `S', absorb(id year) jackknife ss2 tol(1e-12)
-fcmp u_jk_ss1 1e-4 1e-4 0 : felogit `S', absorb(id year) jackknife ss1 tol(1e-12)
-fcmp ud_an1 1e-6 1e-6 1 : felogit `D', absorb(id year) analytical lags(1) tol(1e-12)
+fcmp u_an 1e-6 1e-6 1 : fixlogit `S', absorb(id year) analytical tol(1e-12)
+fcmp u_jk_ss2 1e-4 1e-4 0 : fixlogit `S', absorb(id year) jackknife ss2 tol(1e-12)
+fcmp u_jk_ss1 1e-4 1e-4 0 : fixlogit `S', absorb(id year) jackknife ss1 tol(1e-12)
+fcmp ud_an1 1e-6 1e-6 1 : fixlogit `D', absorb(id year) analytical lags(1) tol(1e-12)
 * a regressor that is zero in the second half of the periods is lost in a subpanel: an error
 * (logitfe enters it as 0)
 gen double x3 = x1 * (year <= 1994)
-rcof "noi felogit y x1 x3, absorb(id year) jackknife ss1" == 498
+rcof "noi fixlogit y x1 x3, absorb(id year) jackknife ss1" == 498
 di as result "D2 passed"
 
 // ===========================================================================
@@ -840,19 +840,19 @@ lfe t_an `S', an
 lfe t_dbl `S', jack double
 lfe t_dbl_ib `S', jack double ibias(no)
 lfe t_dbl_tb `S', jack double tbias(no)
-fcmp t_noc 1e-6 1e-6 1 : felogit `S', absorb(id jd) ape tol(1e-12)
-fcmp t_an 1e-6 1e-6 1 : felogit `S', absorb(id jd) analytical tol(1e-12)
-fcmp t_dbl 1e-4 1e-4 0 : felogit `S', absorb(id jd) jackknife double tol(1e-12)
+fcmp t_noc 1e-6 1e-6 1 : fixlogit `S', absorb(id jd) ape tol(1e-12)
+fcmp t_an 1e-6 1e-6 1 : fixlogit `S', absorb(id jd) analytical tol(1e-12)
+fcmp t_dbl 1e-4 1e-4 0 : fixlogit `S', absorb(id jd) jackknife double tol(1e-12)
 * B3: double's single-bias variants are swapped in logitfe
-fcmp t_dbl_ib 1e-4 1e-4 0 : felogit `S', absorb(id jd) jackknife double tbias(no) tol(1e-12)
-fcmp t_dbl_tb 1e-4 1e-4 0 : felogit `S', absorb(id jd) jackknife double ibias(no) tol(1e-12)
+fcmp t_dbl_ib 1e-4 1e-4 0 : fixlogit `S', absorb(id jd) jackknife double tbias(no) tol(1e-12)
+fcmp t_dbl_tb 1e-4 1e-4 0 : fixlogit `S', absorb(id jd) jackknife double ibias(no) tol(1e-12)
 di as result "D3 passed"
 * results are bit-identical for any number of threads
 foreach o in "analytical" "jackknife double" "jackknife jj" {
-	quietly felogit `S', absorb(id jd) `o' threads(1) tol(1e-12)
+	quietly fixlogit `S', absorb(id jd) `o' threads(1) tol(1e-12)
 	matrix T1 = e(b), e(b2)
 	matrix T1V = e(V2)
-	quietly felogit `S', absorb(id jd) `o' threads(4) tol(1e-12)
+	quietly fixlogit `S', absorb(id jd) `o' threads(4) tol(1e-12)
 	matrix T4 = e(b), e(b2)
 	assert mreldif(T1, T4) == 0 & mreldif(T1V, e(V2)) == 0
 }
@@ -912,24 +912,24 @@ local M = el(A_M, 1, 1)
 import delimited using "bc_network.csv", varnames(1) clear asdouble
 xtset pair year
 local W y ylag x rta
-felogit `W', absorb(exp_time imp_time pair) network ape population(`M') tol(1e-12)
+fixlogit `W', absorb(exp_time imp_time pair) network ape population(`M') tol(1e-12)
 assert e(N) == el(A_N, 1, 1) & e(N_full) == e(N) & reldif(e(fpc), (`M' - e(N)) / (`M' - 1)) < 1e-15
 mata: rf_cmp("e(b)", "A_noc_b", 1e-7, "network b (uncorrected)")
 mata: rf_cmp("e(b2)", "A_noc_b2", 1e-7, "network b2 (uncorrected APEs)")
 mata: rf_cmp("e(V2)", "A_noc_V2", 1e-7, "network V2 (population)")
-felogit `W', absorb(exp_time imp_time pair) network analytical population(`M') tol(1e-12) d(dd)
+fixlogit `W', absorb(exp_time imp_time pair) network analytical population(`M') tol(1e-12) d(dd)
 mata: rf_cmp("e(b)", "A_an0_b", 1e-7, "network analytical L = 0 (b)")
 mata: rf_cmp("e(b2)", "A_an0_b2", 1e-7, "network analytical L = 0 (b2)")
 mata: rf_cmp("e(V2)", "A_noc_V2", 1e-7, "network analytical L = 0 (V2 at the uncorrected fit)")
 assert "`e(structure)'" == "network" & "`e(bias)'" == "analytical"
 fecheck "exp_time imp_time pair"
 drop dd
-felogit `W', absorb(exp_time imp_time pair) network analytical lags(2) population(`M') tol(1e-12)
+fixlogit `W', absorb(exp_time imp_time pair) network analytical lags(2) population(`M') tol(1e-12)
 mata: rf_cmp("e(b)", "A_an2_b", 1e-7, "network analytical L = 2 (b)")
 mata: rf_cmp("e(b2)", "A_an2_b2", 1e-7, "network analytical L = 2 (b2)")
 mata: rf_cmp("e(V2)", "A_noc_V2w", 1e-7, "network L = 2: V2 with weak exogeneity")
 assert "`e(lags)'" == "2"
-rcof "noi felogit `W', absorb(exp_time imp_time pair) network jackknife" == 198
+rcof "noi fixlogit `W', absorb(exp_time imp_time pair) network jackknife" == 198
 di as result "D4 network passed"
 
 di as result "test_logitfe passed"

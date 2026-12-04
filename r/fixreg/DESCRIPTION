@@ -1,0 +1,32 @@
+Package: fixreg
+Title: Fast Fixed-Effects Estimation with the 'fixest' Interface
+Version: 0.5.1
+Authors@R: c(
+    person("Leo", "Liu", email = "auleo.liu@gmail.com", role = c("aut", "cre", "cph")),
+    person("Authors of the bundled Rust crates", role = c("ctb", "cph"),
+           comment = "see inst/AUTHORS for each crate's authors and license")
+  )
+Description: Ordinary least squares, two-stage least squares, Poisson and
+    logit regressions with any number of high-dimensional fixed effects,
+    interactions of fixed effects, varying slopes, weights and iid,
+    heteroskedasticity-robust (HC1, HC2, HC3), multiway-clustered, CRV3,
+    Newey-West, Driscoll-Kraay or Conley standard errors. The formula syntax,
+    arguments, results and methods follow the 'fixest' package and reproduce
+    its estimates. Fixed-effects logit estimates can be corrected for the
+    incidental parameter bias (analytical and jackknife corrections) and give
+    average partial effects, with the interface of the 'alpaca' package. The
+    computations run in a parallel 'Rust' library that eliminates the largest
+    fixed effect exactly and solves for the others by preconditioned conjugate
+    gradient.
+License: MIT + file LICENSE
+URL: https://github.com/leoliu0/fixreg
+BugReports: https://github.com/leoliu0/fixreg/issues
+Depends: R (>= 4.2)
+Imports: stats
+Suggests: fixest, alpaca, testthat (>= 3.0.0), data.table, generics, Matrix
+SystemRequirements: Cargo (Rust's package manager), rustc (>= 1.85)
+Config/testthat/edition: 3
+Encoding: UTF-8
+LazyData: true
+Roxygen: list(markdown = TRUE)
+Config/roxygen2/version: 8.1.1

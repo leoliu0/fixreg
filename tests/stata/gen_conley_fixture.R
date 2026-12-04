@@ -1,9 +1,9 @@
 # Conley reference numbers for tests/stata/test_conley.do (fixest 0.14.2).
-# Run from tests/stata on a machine with fixest (uts: R_LIBS=~/fereg-dev/rlib Rscript gen_conley_fixture.R).
+# Run from tests/stata on a machine with fixest (uts: R_LIBS=~/fixreg-dev/rlib Rscript gen_conley_fixture.R).
 # Writes conley_geo.csv (the data) and conley_ref.csv (spec, row, col, value): b, the Conley V of
 # fixest without small-sample factor and without the PSD fix (ssc(K.adj = FALSE, G.adj = FALSE),
-# vcov_fix = FALSE), and the cutoff in km actually used (row "cutoff"). fereg's Stata commands
-# multiply the same meat by N/(N - df_m - df_a) (fereg OLS, IV) or N/(N - 1) (feppml, felogit).
+# vcov_fix = FALSE), and the cutoff in km actually used (row "cutoff"). fixreg's Stata commands
+# multiply the same meat by N/(N - df_m - df_a) (fixreg OLS, IV) or N/(N - 1) (fixppml, fixlogit).
 suppressMessages(library(fixest))
 set.seed(20261013)
 n <- 400
@@ -56,7 +56,7 @@ iv <- feols(y ~ x1 | g | en ~ z1, d, fixef.tol = 1e-11)
 save_fix("iv_tri", iv, 500, 0, "triangular")
 # fixest builds GLM scores and the Hessian from the IRLS weights of its last step, i.e. of the
 # previous iterate; refitting from the converged linear predictor makes them the converged ones
-# (fereg's), as crates/fereg-core/tests/data/gen_conley_fixtures.R does.
+# (fixreg's), as crates/fixreg-core/tests/data/gen_conley_fixtures.R does.
 pois0 <- fepois(yp ~ x1 + x2 | g, d, fixef.tol = 1e-11, glm.tol = 1e-12)
 pois <- fepois(yp ~ x1 + x2 | g, d, fixef.tol = 1e-11, glm.tol = 1e-12, etastart = predict(pois0, type = "link"))
 save_fix("ppml_tri", pois, 500, 0, "triangular")

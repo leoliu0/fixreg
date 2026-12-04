@@ -1,0 +1,50 @@
+v 3
+d fixreg: fast HDFE OLS/IV, PPML and logit (Rust plugin)
+d
+d fixreg (OLS and IV/2SLS), fixppml (Poisson pseudo-maximum likelihood) and fixlogit (logit)
+d estimate models with any number of absorbed high-dimensional fixed effects, heterogeneous
+d slopes, weights and multiway clustering. Syntax, estimates and stored results follow reghdfe,
+d ivreghdfe and ppmlhdfe; fixlogit's incidental-parameter bias corrections and average partial
+d effects follow logitfe. The estimation core is a compiled Rust plugin (Linux, macOS, Windows).
+d
+d Author: Leo Liu, auleo.liu@gmail.com
+d License: MIT
+d Distribution-Date: 20261123
+f fixreg.ado
+f fixreg_p.ado
+f fixreg_estat.ado
+f fixreg.sthlp
+f fixppml.ado
+f fixppml_p.ado
+f fixppml.sthlp
+f fixlogit.ado
+f fixlogit_p.ado
+f fixlogit.sthlp
+f _rf_footnote.ado
+f _rf_glm.ado
+f _rf_glm_header.ado
+f _rf_glm_replay.ado
+f _rf_parse_bc.ado
+f _rf_bc_perm.ado
+f _rf_header.ado
+f _rf_load.ado
+f _rf_model.ado
+f _rf_parse_absorb.ado
+f _rf_parse_vce.ado
+f _rf_parse_hac.ado
+f _rf_parse_wildboot.ado
+f _rf_wb_post.ado
+f _rf_wb_table.ado
+f _rf_bs_post.ado
+f _rf_vce_args.ado
+f _rf_hac_gaps.ado
+f _rf_hac_post.ado
+f _rf_conley_post.ado
+g LINUX64 fixreg.linux64.plugin fixreg.plugin
+g LINUX64P fixreg.linux64.plugin fixreg.plugin
+g MACARM64 fixreg.macos-universal.plugin fixreg.plugin
+g OSX.ARM64 fixreg.macos-universal.plugin fixreg.plugin
+g MACINTEL64 fixreg.macos-universal.plugin fixreg.plugin
+g OSX.X8664 fixreg.macos-universal.plugin fixreg.plugin
+g WIN64 fixreg.win64.plugin fixreg.plugin
+h fixreg.plugin

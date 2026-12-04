@@ -4,15 +4,15 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import fereg
-from fereg import _binding, _core
-from fereg._vcov import VcovSpec, parse_vcov
-from fereg.summary import markdown_table
+import fixreg
+from fixreg import _binding, _core
+from fixreg._vcov import VcovSpec, parse_vcov
+from fixreg.summary import markdown_table
 
 
 def test_version():
-    assert fereg.__version__ == _core.__version__
-    assert fereg.__version__.count(".") == 2
+    assert fixreg.__version__ == _core.__version__
+    assert fixreg.__version__.count(".") == 2
 
 
 @pytest.mark.parametrize(
@@ -90,7 +90,7 @@ def test_parse_vcov_kwargs_columns():
 
 
 def test_ssc():
-    assert fereg.ssc() == {
+    assert fixreg.ssc() == {
         "k_adj": True,
         "k_fixef": "nonnested",
         "G_adj": True,
@@ -99,7 +99,7 @@ def test_ssc():
         "t_df": "min",
     }
     with pytest.raises(ValueError):
-        fereg.ssc(k_fixef="nested")
+        fixreg.ssc(k_fixef="nested")
     assert _binding.core_ssc({"k_adj": False, "other": 1}) == {"k_adj": False}
 
 

@@ -6,8 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 stata="${STATA:-stata-mp}"
-if [[ ! -f stata/fereg.plugin ]]; then
-  echo "install_local.sh: stata/fereg.plugin missing; run scripts/build_plugin.sh" >&2
+if [[ ! -f stata/fixreg.plugin ]]; then
+  echo "install_local.sh: stata/fixreg.plugin missing; run scripts/build_plugin.sh" >&2
   exit 1
 fi
 
@@ -24,6 +24,6 @@ fi
 mkdir -p "$dir"
 
 shopt -s nullglob
-files=(stata/*.ado stata/*.sthlp stata/fereg.plugin)
+files=(stata/*.ado stata/*.sthlp stata/fixreg.plugin)
 cp "${files[@]}" "$dir"
 echo "installed ${#files[@]} files into $dir"

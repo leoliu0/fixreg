@@ -1,22 +1,22 @@
-* test_crv3.do -- fereg/feppml/felogit vce(crv3 clustvars) vs a do-file jackknife loop
+* test_crv3.do -- fixreg/fixppml/fixlogit vce(crv3 clustvars) vs a do-file jackknife loop
 *
 * Reference: leave one cluster out and refit with the reference command (reghdfe, ivreghdfe,
 * ppmlhdfe, logit with dummies), V = factor * sum_S sign_S sum_g (b_(-g) - b)(b_(-g) - b)' over the
 * non-empty subsets S of the cluster dimensions (intersections by egen group), with the cluster
 * factor of the reference: reghdfe (N-1)/(N-nested_adj-df_m-df_a)*G/(G-1), ivreghdfe
 * (N-1)/(N-K-sdofminus)*G/(G-1), GLM G/(G-1); G = the smallest number of clusters.
-* The refits keep singletons (they never move b; fereg's jackknifed _cons averages over every
-* observation outside the cluster). feppml/felogit: slopes only (their _cons is linearized).
+* The refits keep singletons (they never move b; fixreg's jackknifed _cons averages over every
+* observation outside the cluster). fixppml/fixlogit: slopes only (their _cons is linearized).
 * Assertions: b and V within 1e-8 (V on the correlation scale), e(vce) crv3, e(N_clust), e(df_r).
 *
-* Run from tests/stata (needs fereg.plugin, reghdfe, ivreghdfe, ppmlhdfe): stata-mp -b do test_crv3.do
+* Run from tests/stata (needs fixreg.plugin, reghdfe, ivreghdfe, ppmlhdfe): stata-mp -b do test_crv3.do
 version 16
 clear all
 set more off
-capture confirm file "../../stata/fereg.ado"
+capture confirm file "../../stata/fixreg.ado"
 if (!_rc) adopath ++ "`c(pwd)'/../../stata"
-which fereg
-findfile fereg.plugin
+which fixreg
+findfile fixreg.plugin
 di as text "plugin: `r(fn)'"
 
 * jk <command and variables> , cl(varlist) names(coefficients) [wgt([..]) opts(string)]
@@ -84,7 +84,7 @@ void rf_jk_add(string scalar M, string scalar bg, string scalar b0, string scala
 	d = rf_sel(bg, names) - rf_sel(b0, names)
 	st_matrix(M, st_matrix(M) + sign :* (d' * d))
 }
-// fereg's V (coefficients names) vs factor * jk_M; also asserts the reference is PSD
+// fixreg's V (coefficients names) vs factor * jk_M; also asserts the reference is PSD
 void rf_cmp_V(string scalar names, real scalar factor, real scalar tol)
 {
 	real matrix VR, VT
@@ -112,7 +112,7 @@ void rf_cmp_V(string scalar names, real scalar factor, real scalar tol)
 end
 
 * ---------------------------------------------------------------------------
-* OLS vs reghdfe refits; factor from the full-sample reghdfe cluster dof (fereg's own e())
+* OLS vs reghdfe refits; factor from the full-sample reghdfe cluster dof (fixreg's own e())
 * ---------------------------------------------------------------------------
 webuse nlswork, clear
 keep if idcode <= 600
@@ -126,7 +126,7 @@ capture program drop checkols
 program checkols
 	* checkols "<varlist>" "<absorb(...) or noabsorb>" "<crv3 vars>" ["[aw=w]"]
 	args vars abs cl wgt
-	fereg `vars' `wgt', `abs' vce(crv3 `cl') tol(1e-12)
+	fixreg `vars' `wgt', `abs' vce(crv3 `cl') tol(1e-12)
 	assert "`e(vce)'" == "crv3" & "`e(vcetype)'" == "CRV3" & "`e(clustvar)'" == "`cl'"
 	local names : colnames e(b)
 	local N = e(N)
@@ -155,7 +155,7 @@ di as result "OLS passed"
 foreach cl in idcode ind_code {
 	quietly ivreghdfe ln_wage age (tenure = union south), absorb(idcode year) cluster(`cl') tol(1e-12)
 	local q = (e(N) - 1) / (e(N) - e(rankxx) - e(sdofminus))
-	fereg ln_wage age (tenure = union south), absorb(idcode year) vce(crv3 `cl') tol(1e-12)
+	fixreg ln_wage age (tenure = union south), absorb(idcode year) vce(crv3 `cl') tol(1e-12)
 	assert "`e(vce)'" == "crv3"
 	local names : colnames e(b)
 	estimates store F
@@ -166,28 +166,28 @@ foreach cl in idcode ind_code {
 di as result "IV passed"
 
 * ---------------------------------------------------------------------------
-* feppml vs ppmlhdfe refits, felogit vs logit-with-dummies refits (slopes; factor G/(G-1))
+* fixppml vs ppmlhdfe refits, fixlogit vs logit-with-dummies refits (slopes; factor G/(G-1))
 * ---------------------------------------------------------------------------
 keep if idcode <= 250
 gen int wks = round(hours / 4)
-feppml wks age tenure, absorb(idcode) vce(crv3 ind_code) tol(1e-12)
+fixppml wks age tenure, absorb(idcode) vce(crv3 ind_code) tol(1e-12)
 assert "`e(vce)'" == "crv3"
 estimates store F
 jk ppmlhdfe wks age tenure, cl(ind_code) names(age tenure) opts(absorb(idcode) tol(1e-12))
 qui estimates restore F
 mata: rf_cmp_V("age tenure", st_numscalar("jk_G") / (st_numscalar("jk_G") - 1), 1e-7)
 
-felogit union age tenure, absorb(year) vce(crv3 idcode) tol(1e-12)
+fixlogit union age tenure, absorb(year) vce(crv3 idcode) tol(1e-12)
 assert "`e(vce)'" == "crv3"
 estimates store F
 jk logit union age tenure i.year, cl(idcode) names(age tenure) opts(tolerance(1e-12) nolog)
 qui estimates restore F
 mata: rf_cmp_V("age tenure", st_numscalar("jk_G") / (st_numscalar("jk_G") - 1), 1e-7)
-di as result "feppml/felogit passed"
+di as result "fixppml/fixlogit passed"
 
 * errors
-capture fereg ln_wage age, absorb(idcode) vce(crv3)
+capture fixreg ln_wage age, absorb(idcode) vce(crv3)
 assert _rc == 198
-capture fereg ln_wage age (tenure = union), absorb(idcode) vce(crv3 idcode year ind_code)
+capture fixreg ln_wage age (tenure = union), absorb(idcode) vce(crv3 idcode year ind_code)
 assert _rc == 198
 di as result "test_crv3 passed"

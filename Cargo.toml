@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/fereg-core", "crates/fereg-stata", "crates/fereg-py"]
+members = ["crates/fixreg-core", "crates/fixreg-stata", "crates/fixreg-py"]
 # The R package's Rust crate is its own workspace (built by R CMD INSTALL).
 exclude = ["r"]
 resolver = "3"
@@ -11,7 +11,7 @@ version = "0.5.1"
 rust-version = "1.85"
 license = "MIT"
 authors = ["Leo Liu <auleo.liu@gmail.com>"]
-repository = "https://github.com/leoliu0/fereg"
+repository = "https://github.com/leoliu0/fixreg"
 
 [workspace.dependencies]
 rayon = "1.12"

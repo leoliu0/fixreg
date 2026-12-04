@@ -2,7 +2,7 @@
 
 Reference numbers: ``data/bias_alpaca.json`` (``data/gen_bias_fixtures.R``). With a finite
 population and groups dropped for perfect classification (data set ``drops``) the expected
-sampling-of-effects term sums over all N* observations (fereg design 6.3), not over the retained
+sampling-of-effects term sums over all N* observations (fixreg design 6.3), not over the retained
 ones as alpaca does; alpaca's own number is in the fixture for reference.
 """
 
@@ -18,14 +18,14 @@ import numpy as np
 import pytest
 from _bias import RTOL, RTOL_POINT, ape_id, apes_for, assert_close, data, fit, fit_case, model_case, models
 
-import fereg
+import fixreg
 
 UNCORRECTED = [(c, e) for c in models() for e in c["apes"]]
 CORRECTED = [(c, r, e) for c in models() for r in c["corrections"] for e in r["apes"]]
 
 
 @functools.cache
-def corrected(cid: str, L: int, bias: str) -> fereg.FelogitBiasCorr:
+def corrected(cid: str, L: int, bias: str) -> fixreg.FelogitBiasCorr:
     c = model_case(cid)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -35,7 +35,7 @@ def corrected(cid: str, L: int, bias: str) -> fereg.FelogitBiasCorr:
 @pytest.mark.parametrize(("c", "e"), UNCORRECTED, ids=[f"{c['id']}-{ape_id(e)}" for c, e in UNCORRECTED])
 def test_uncorrected_apes(c, e):
     a = apes_for(fit_case(c["id"]), e, panel_structure=c["structure"])
-    assert isinstance(a, fereg.APEs)
+    assert isinstance(a, fixreg.APEs)
     assert list(a.coef().index) == c["coef_names"]
     assert_close(a.coef(), e["delta"], RTOL, "delta")
     assert_close(a.vcov.to_numpy(), e["vcov"], RTOL, "vcov")
@@ -85,7 +85,7 @@ def test_sampling_term_over_all_rows():
 @pytest.mark.parametrize("corrected_point", [False, True])
 def test_weak_exo_covariance_over_all_rows(corrected_point):
     # drops: kept individuals lost their (all-one) period-8 row; those dropped rows enter C with
-    # D = -delta/N* before the later retained rows of the individual (fereg-core API 2.2), which
+    # D = -delta/N* before the later retained rows of the individual (fixreg-core API 2.2), which
     # alpaca's C (retained rows only) leaves out. "unrestricted" isolates the C term.
     c = model_case("drops")
     if corrected_point:
@@ -198,7 +198,7 @@ def test_rejected_structures():
     with pytest.raises(ValueError, match=re.escape('panel structure "classic" expects a one- or two-way')):
         fit_case("network3").get_apes()
     with pytest.raises(ValueError, match="^bias correction and APEs need fixed effects$"):
-        fereg.feglm("y ~ x1 + x2 + d", data("classic"), family="logit").get_apes()
+        fixreg.feglm("y ~ x1 + x2 + d", data("classic"), family="logit").get_apes()
     res = corrected("classic", 1, "both")
     with pytest.raises(ValueError, match="panel_structure is set by the bias correction"):
         res.get_apes(panel_structure="network")

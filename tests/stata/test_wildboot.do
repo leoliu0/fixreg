@@ -1,20 +1,20 @@
-* test_wildboot.do -- Wild bootstrap tests for fereg (OLS/IV), feppml, and felogit
+* test_wildboot.do -- Wild bootstrap tests for fixreg (OLS/IV), fixppml, and fixlogit
 *
 * Covers:
 *   - Independent Mata explicit-dummy WLS brute-force oracle (WCR11, WCU11, joint F, non-nested FE)
 *   - MNW (11, 13, 31, 33), Hetero (11, 21, 31, 13, 33), 2-way cluster, bootcluster() (string & #)
 *   - Joint q=2 via (eq1) (eq2), linear combinations, rmat()/rvec(), savet() (incl. full-enum trim)
 *   - noabsorb _cons test, weights (aw/pw/fw), pvaltype(equal/greater/less), noci, level(90), threads
-*   - IV WRE and Score, feppml (offset/exposure), felogit, replay, error handling
+*   - IV WRE and Score, fixppml (offset/exposure), fixlogit, replay, error handling
 *
 * Run from tests/stata: stata-mp -b do test_wildboot.do
 version 16
 clear all
 set more off
-capture confirm file "../../stata/fereg.ado"
+capture confirm file "../../stata/fixreg.ado"
 if (!_rc) adopath ++ "`c(pwd)'/../../stata"
-which fereg
-findfile fereg.plugin
+which fixreg
+findfile fixreg.plugin
 di as text "plugin: `r(fn)'"
 
 capture program drop assert_close
@@ -78,7 +78,7 @@ bysort fe_nn (obs_id): replace y_logit = 1 - y_logit if _n == 1
 sort obs_id
 
 * -----------------------------------------------------------------------------
-* 1. Independent Mata explicit-dummy WLS brute-force oracle vs fereg wildboot
+* 1. Independent Mata explicit-dummy WLS brute-force oracle vs fixreg wildboot
 * -----------------------------------------------------------------------------
 mata:
 void _test_wb_oracle(
@@ -95,7 +95,7 @@ void _test_wb_oracle(
 )
 {
 	real colvector y, fe, cl, wv, idx, eigvals, b_u, e_u, b_r, e_r, yhat_star, e_star
-	real colvector b_star, r_target, tb_vec, tb_fereg, yb, b_b, e_b, gap, se_b, lam
+	real colvector b_star, r_target, tb_vec, tb_fixreg, yb, b_b, e_b, gap, se_b, lam
 	real matrix X, D, Q, eigvecs, Z, A, Ainv, meat, V, R_full, M_r
 	real scalar n, k, g_fe, p, G, bigN, nested_adj, df_a, ssc, stat0, pt0, se0, bdraw, g, i, p_oracle, eps
 
@@ -219,16 +219,16 @@ void _test_wb_oracle(
 		assert(abs(st_numscalar("e(wb_point)") - pt0) < 1e-9)
 		assert(abs(st_numscalar("e(wb_se)") - se0) < 1e-9)
 	}
-	tb_fereg = st_matrix(savet_mat)
-	assert(rows(tb_fereg) == n_draws)
-	assert(max(abs(sort(tb_fereg, 1) - sort(tb_vec, 1))) < 1e-9)
+	tb_fixreg = st_matrix(savet_mat)
+	assert(rows(tb_fixreg) == n_draws)
+	assert(max(abs(sort(tb_fixreg, 1) - sort(tb_vec, 1))) < 1e-9)
 }
 end
 
 * Verify Mata oracle on WCR11 (nested FE, linear comb) + full-enum trimming (reps(100) > 16 = 2^4)
 matrix drop _all
 matrix t_lin = .
-fereg y x1 x2, absorb(fe8) vce(cluster c4) wildboot(2*x1 - x2 = 0.5, reps(100) savet(t_lin) seed(11))
+fixreg y x1 x2, absorb(fe8) vce(cluster c4) wildboot(2*x1 - x2 = 0.5, reps(100) savet(t_lin) seed(11))
 assert e(wb_reps) == 16
 assert e(wb_full_enum) == 1
 assert e(wb_impose_null) == 1
@@ -236,7 +236,7 @@ assert rowsof(t_lin) == 16
 mata: _test_wb_oracle("y", "x1 x2", "fe8", "c4", "", 1, (2, -1), (0.5), 1, "t_lin")
 
 * Verify Mata oracle on WCU11 (non-nested FE, aw, joint q=2)
-fereg y x1 x2 [aw=aw], absorb(fe_nn) vce(cluster c4) wildboot((x1 = 0.5) (x2 = -0.3), reps(50) noimposenull savet(t_wcu) seed(22))
+fixreg y x1 x2 [aw=aw], absorb(fe_nn) vce(cluster c4) wildboot((x1 = 0.5) (x2 = -0.3), reps(50) noimposenull savet(t_wcu) seed(22))
 assert e(wb_q) == 2
 assert e(wb_reps) == 16
 assert e(wb_impose_null) == 0
@@ -248,7 +248,7 @@ mata: _test_wb_oracle("y", "x1 x2", "fe_nn", "c4", "aw", 0, (1, 0 \ 0, 1), (0.5 
 * 2. OLS variants: MNW (13, 31, 33), Hetero (11, 21, 31, 13, 33), 2-way, bootcluster
 * -----------------------------------------------------------------------------
 foreach bt in 13 31 33 {
-	fereg y x1 x2, absorb(fe_nn) vce(cluster c4) wildboot(x1 = 0.1, boottype(`bt') reps(19) seed(33))
+	fixreg y x1 x2, absorb(fe_nn) vce(cluster c4) wildboot(x1 = 0.1, boottype(`bt') reps(19) seed(33))
 	assert "`e(wb_boottype)'" == "`bt'"
 	assert "`e(wb_method)'" == "wildcluster"
 	assert !missing(e(wb_stat)) & !missing(e(wb_p)) & !missing(e(wb_ci_lo)) & !missing(e(wb_ci_hi))
@@ -256,7 +256,7 @@ foreach bt in 13 31 33 {
 }
 
 foreach bt in 11 21 31 13 33 {
-	fereg y x1 x2, absorb(fe8) vce(robust) wildboot(x1 = 0, boottype(`bt') reps(29) weights(mammen) seed(44))
+	fixreg y x1 x2, absorb(fe8) vce(robust) wildboot(x1 = 0, boottype(`bt') reps(29) weights(mammen) seed(44))
 	assert "`e(wb_method)'" == "hetero"
 	assert "`e(wb_boottype)'" == "`bt'"
 	assert "`e(wb_weights)'" == "mammen"
@@ -264,124 +264,124 @@ foreach bt in 11 21 31 13 33 {
 }
 
 * Two-way cluster, string bootcluster, interaction bootcluster, noci, level(90), pvaltypes
-fereg y x1 x2, absorb(fe8 fe_nn) vce(cluster c4 c6) wildboot(x1, reps(25) weights(webb) level(90) seed(55))
+fixreg y x1 x2, absorb(fe8 fe_nn) vce(cluster c4 c6) wildboot(x1, reps(25) weights(webb) level(90) seed(55))
 assert e(wb_level) == 90
 assert "`e(wb_weights)'" == "webb"
 assert !missing(e(wb_stat)) & !missing(e(wb_p)) & !missing(e(wb_ci_lo))
 
-fereg y x1 x2, absorb(fe8) vce(cluster c10) wildboot(x1 = 0, bootcluster(c4_str) noci pvaltype(equal) reps(16) seed(66))
+fixreg y x1 x2, absorb(fe8) vce(cluster c10) wildboot(x1 = 0, bootcluster(c4_str) noci pvaltype(equal) reps(16) seed(66))
 assert "`e(wb_bootcluster)'" == "c4_str"
 assert "`e(wb_pvaltype)'" == "equal-tailed"
 assert e(wb_n_clust) == 4
 capture confirm matrix e(wb_ci)
 assert _rc != 0
 
-fereg y x1 x2, absorb(fe8) vce(robust) wildboot(x1 = 0, bootcluster(c4#c6) reps(25) seed(67))
+fixreg y x1 x2, absorb(fe8) vce(robust) wildboot(x1 = 0, bootcluster(c4#c6) reps(25) seed(67))
 assert "`e(wb_bootcluster)'" == "c4#c6"
 assert !missing(e(wb_n_clust))
 
-fereg y x1 x2, absorb(fe8) vce(cluster c10) wildboot(x1, pvaltype(greater) reps(25) weights(normal) seed(68))
+fixreg y x1 x2, absorb(fe8) vce(cluster c10) wildboot(x1, pvaltype(greater) reps(25) weights(normal) seed(68))
 assert "`e(wb_pvaltype)'" == ">"
 assert "`e(wb_weights)'" == "normal"
 
-fereg y x1 x2, absorb(fe8) vce(cluster c10) wildboot(x1, pvaltype(less) reps(25) weights(normal) seed(68))
+fixreg y x1 x2, absorb(fe8) vce(cluster c10) wildboot(x1, pvaltype(less) reps(25) weights(normal) seed(68))
 assert "`e(wb_pvaltype)'" == "<"
 
 * noabsorb + testing _cons, factor variables + omitted level in rmat(), rmat()/rvec(), pw/fw, thread invariance
-fereg y x1 x2, noabsorb vce(cluster c10) wildboot(_cons = 0.4, reps(31) seed(77))
+fixreg y x1 x2, noabsorb vce(cluster c10) wildboot(_cons = 0.4, reps(31) seed(77))
 assert !missing(e(wb_stat)) & !missing(e(wb_point)) & !missing(e(wb_se))
 
-fereg y x1 i.fac3, absorb(fe8) vce(cluster c10) wildboot(2.fac3 - 3.fac3 = 0, reps(29) seed(78))
+fixreg y x1 i.fac3, absorb(fe8) vce(cluster c10) wildboot(2.fac3 - 3.fac3 = 0, reps(29) seed(78))
 assert !missing(e(wb_stat))
 * Check omitted column zero in rmat() matching e(b) full width
 matrix R_full = (1, 0, 0, 0, 0 \ 0, 0, 1, 0, 0)
 matrix r_full = (0 \ 0)
-fereg y x1 i.fac3, absorb(fe8) vce(cluster c10) wildboot(, rmat(R_full) rvec(r_full) reps(29) seed(79))
+fixreg y x1 i.fac3, absorb(fe8) vce(cluster c10) wildboot(, rmat(R_full) rvec(r_full) reps(29) seed(79))
 assert e(wb_q) == 2
 
-fereg y x1 x2 [pw=aw], absorb(fe8) vce(cluster c10) wildboot(x1 = 0, reps(29) seed(80) savet(t_th1)) threads(1)
+fixreg y x1 x2 [pw=aw], absorb(fe8) vce(cluster c10) wildboot(x1 = 0, reps(29) seed(80) savet(t_th1)) threads(1)
 local st1 = e(wb_stat)
 local pv1 = e(wb_p)
 local lo1 = e(wb_ci_lo)
-fereg y x1 x2 [pw=aw], absorb(fe8) vce(cluster c10) wildboot(x1 = 0, reps(29) seed(80) savet(t_th4)) threads(4)
+fixreg y x1 x2 [pw=aw], absorb(fe8) vce(cluster c10) wildboot(x1 = 0, reps(29) seed(80) savet(t_th4)) threads(4)
 assert_close "threads stat" e(wb_stat) `st1' 1e-14
 assert_close "threads p" e(wb_p) `pv1' 1e-14
 assert_close "threads ci_lo" e(wb_ci_lo) `lo1' 1e-14
 assert mreldif(t_th1, t_th4) < 1e-14
 
-fereg y x1 x2 [fw=fw], absorb(fe8) vce(robust) wildboot(x1, boottype(31) reps(23) seed(81))
+fixreg y x1 x2 [fw=fw], absorb(fe8) vce(robust) wildboot(x1, boottype(31) reps(23) seed(81))
 assert "`e(wb_method)'" == "hetero" & !missing(e(wb_p))
 
 * -----------------------------------------------------------------------------
 * 3. IV/2SLS (WRE and Score), with and without FE, clustered and unclustered
 * -----------------------------------------------------------------------------
-fereg y_iv x1 x2 (e1 = z1 z2), absorb(fe8) vce(cluster c10) wildboot(e1 = 0.8, reps(29) seed(90))
+fixreg y_iv x1 x2 (e1 = z1 z2), absorb(fe8) vce(cluster c10) wildboot(e1 = 0.8, reps(29) seed(90))
 assert "`e(wb_method)'" == "wre"
 assert "`e(wb_stattype)'" == "t"
 assert !missing(e(wb_stat)) & !missing(e(wb_ci_lo))
 
-fereg y_iv x1 (e1 e2 = z1 z2 z3), noabsorb vce(cluster c10) wildboot((e1 = 0) (e2 = 0), method(score) reps(29) seed(91))
+fixreg y_iv x1 (e1 e2 = z1 z2 z3), noabsorb vce(cluster c10) wildboot((e1 = 0) (e2 = 0), method(score) reps(29) seed(91))
 assert "`e(wb_method)'" == "score"
 assert "`e(wb_stattype)'" == "score F"
 assert e(wb_q) == 2
 
-fereg y_iv x1 (e1 = z1 z2), absorb(fe_nn) vce(robust) wildboot(e1 = 0.5, reps(25) seed(92))
+fixreg y_iv x1 (e1 = z1 z2), absorb(fe_nn) vce(robust) wildboot(e1 = 0.5, reps(25) seed(92))
 assert "`e(wb_method)'" == "wre"
 assert !missing(e(wb_stat))
 
 * -----------------------------------------------------------------------------
-* 4. feppml and felogit (score & hetero, exposure/offset, replay)
+* 4. fixppml and fixlogit (score & hetero, exposure/offset, replay)
 * -----------------------------------------------------------------------------
-feppml y_pois x1 x2, absorb(fe8) vce(cluster c10) exposure(expv) wildboot(x1 = 0, reps(25) seed(101) savet(t_ppml))
+fixppml y_pois x1 x2, absorb(fe8) vce(cluster c10) exposure(expv) wildboot(x1 = 0, reps(25) seed(101) savet(t_ppml))
 assert "`e(wb_method)'" == "score"
 assert !missing(e(wb_stat)) & !missing(e(wb_ci_lo))
 local ppml_p = e(wb_p)
-feppml
+fixppml
 assert "`e(wb_method)'" == "score"
-assert_close "replay feppml" e(wb_p) `ppml_p' 1e-15
+assert_close "replay fixppml" e(wb_p) `ppml_p' 1e-15
 
-feppml y_pois x1 x2, noabsorb vce(robust) offset(offv) wildboot((x1 = 0) (x2 = 0), noimposenull reps(25) seed(102))
+fixppml y_pois x1 x2, noabsorb vce(robust) offset(offv) wildboot((x1 = 0) (x2 = 0), noimposenull reps(25) seed(102))
 assert "`e(wb_method)'" == "score"
 assert e(wb_q) == 2
 
-felogit y_logit x1 x2, absorb(fe8) vce(cluster c10) wildboot(x1 = 0, reps(25) seed(103))
+fixlogit y_logit x1 x2, absorb(fe8) vce(cluster c10) wildboot(x1 = 0, reps(25) seed(103))
 assert "`e(wb_method)'" == "score"
 assert !missing(e(wb_stat)) & !missing(e(wb_ci_lo))
 local logit_p = e(wb_p)
-felogit
-assert_close "replay felogit" e(wb_p) `logit_p' 1e-15
+fixlogit
+assert_close "replay fixlogit" e(wb_p) `logit_p' 1e-15
 
-* Replay fereg
-qui fereg y x1 x2, absorb(fe8) vce(cluster c10) wildboot(x1 = 0, reps(25) seed(104))
+* Replay fixreg
+qui fixreg y x1 x2, absorb(fe8) vce(cluster c10) wildboot(x1 = 0, reps(25) seed(104))
 local ols_p = e(wb_p)
-fereg
+fixreg
 assert "`e(wb_method)'" == "wildcluster"
-assert_close "replay fereg" e(wb_p) `ols_p' 1e-15
+assert_close "replay fixreg" e(wb_p) `ols_p' 1e-15
 assert !missing(r(level))
 
 * -----------------------------------------------------------------------------
 * 5. Error handling
 * -----------------------------------------------------------------------------
 xtset fe8 obs_id
-capture fereg y x1 x2, absorb(fe8) vce(dkraay 2) wildboot(x1 = 0)
+capture fixreg y x1 x2, absorb(fe8) vce(dkraay 2) wildboot(x1 = 0)
 assert _rc == 198
-capture fereg y x1 x2, absorb(fe8) vce(robust) bw(2) wildboot(x1 = 0)
+capture fixreg y x1 x2, absorb(fe8) vce(robust) bw(2) wildboot(x1 = 0)
 assert _rc == 198
-capture fereg y x1 x2, absorb(fe8) vce(cluster c10) wildboot(_cons = 0)
+capture fixreg y x1 x2, absorb(fe8) vce(cluster c10) wildboot(_cons = 0)
 assert _rc == 198
-capture fereg y x1 i.fac3, absorb(fe8) vce(cluster c10) wildboot(1b.fac3 = 0)
+capture fixreg y x1 i.fac3, absorb(fe8) vce(cluster c10) wildboot(1b.fac3 = 0)
 assert _rc == 198
-capture fereg y x1 x2, absorb(fe8) vce(cluster c10) wildboot(x1 = 0, imposenull noimposenull)
+capture fixreg y x1 x2, absorb(fe8) vce(cluster c10) wildboot(x1 = 0, imposenull noimposenull)
 assert _rc == 198
-capture felogit y_logit x1 x2, absorb(fe8 fe_nn) ape wildboot(x1 = 0)
+capture fixlogit y_logit x1 x2, absorb(fe8 fe_nn) ape wildboot(x1 = 0)
 assert _rc == 198
-capture feppml y_pois x1 x2, absorb(fe8) tagsep(tsep) wildboot(x1 = 0)
+capture fixppml y_pois x1 x2, absorb(fe8) tagsep(tsep) wildboot(x1 = 0)
 assert _rc == 198
 matrix R_bad = (0, 1, 0, 0, 0)
-capture fereg y x1 i.fac3, absorb(fe8) vce(cluster c10) wildboot(, rmat(R_bad) reps(19))
+capture fixreg y x1 i.fac3, absorb(fe8) vce(cluster c10) wildboot(, rmat(R_bad) reps(19))
 assert _rc == 198
 matrix R_dim = (1, 0)
-capture fereg y x1 i.fac3, absorb(fe8) vce(cluster c10) wildboot(, rmat(R_dim) reps(19))
+capture fixreg y x1 i.fac3, absorb(fe8) vce(cluster c10) wildboot(, rmat(R_dim) reps(19))
 assert _rc == 503
 
 di as result "test_wildboot.do: ALL PASSED"

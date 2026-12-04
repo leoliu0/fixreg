@@ -1,32 +1,32 @@
-* test_dkraay.do -- fereg vce(dkraay [#]) vs reghdfe 6.13.1 vce(dkraay [#]) (Driscoll-Kraay)
+* test_dkraay.do -- fixreg vce(dkraay [#]) vs reghdfe 6.13.1 vce(dkraay [#]) (Driscoll-Kraay)
 *
-* Every reghdfe run uses tol(1e-12) and fereg tol(1e-12). Assertions (rf_compare_e): b and V within
+* Every reghdfe run uses tol(1e-12) and fixreg tol(1e-12). Assertions (rf_compare_e): b and V within
 * 1e-8 (V on the correlation scale), integer e() exact, other e() scalars rtol 1e-6, all e() macros
 * equal (except command bookkeeping), e(dof_table) and e(sample) identical; the displays are
 * identical line by line (rf_display_diff: header with "DK Bandwidth", titles, table, footnote).
-* feppml/felogit (borrowed: reghdfe's formula with the asymptotic factor T/(T-1)): vce(dkraay 1)
+* fixppml/fixlogit (borrowed: reghdfe's formula with the asymptotic factor T/(T-1)): vce(dkraay 1)
 * equals vce(cluster <time>) (G/(G-1) with G = T).
 *
-* Run from tests/stata (needs fereg.plugin on the adopath and reghdfe installed):
+* Run from tests/stata (needs fixreg.plugin on the adopath and reghdfe installed):
 *   stata-mp -b do test_dkraay.do
 version 16
 clear all
 set more off
-capture confirm file "../../stata/fereg.ado"
+capture confirm file "../../stata/fixreg.ado"
 if (!_rc) adopath ++ "`c(pwd)'/../../stata"
-which fereg
+which fixreg
 which reghdfe
-findfile fereg.plugin
+findfile fixreg.plugin
 di as text "plugin: `r(fn)'"
 
-* check <arguments common to reghdfe and fereg> : estimate both, compare e() and the displays
+* check <arguments common to reghdfe and fixreg> : estimate both, compare e() and the displays
 capture program drop check
 program check
 	local spec `"`0'"'
 	if (!strpos(`"`spec'"', ",")) local spec `"`spec',"'
 	quietly reghdfe `spec' tol(1e-12)
 	estimates store R
-	fereg `spec' tol(1e-12)
+	fixreg `spec' tol(1e-12)
 	estimates store F
 	rf_compare_e R F, xscalars(ic) btol(1e-8) vtol(1e-8)
 	rf_display_diff R F
@@ -81,30 +81,30 @@ di as result "time series passed"
 foreach v in "dkraay 2.5" "dkraay 0" "dkraay -1" "dkraay abc" "dkraay 2 3" {
 	capture reghdfe ln_wage age, absorb(idcode) vce(`v')
 	local rc_r = _rc
-	capture fereg ln_wage age, absorb(idcode) vce(`v')
+	capture fixreg ln_wage age, absorb(idcode) vce(`v')
 	assert _rc == `rc_r' & _rc == 9
 	di as text "ok  vce(`v') fails with rc 9 as reghdfe"
 }
 xtset, clear
 capture reghdfe ln_wage age, absorb(idcode) vce(dkraay)
 local rc_r = _rc
-capture fereg ln_wage age, absorb(idcode) vce(dkraay)
+capture fixreg ln_wage age, absorb(idcode) vce(dkraay)
 assert _rc == `rc_r' & _rc == 9
-foreach cmd in feppml felogit {
+foreach cmd in fixppml fixlogit {
 	capture `cmd' union age, absorb(idcode) vce(dkraay)
 	assert _rc == 9
 }
 xtset idcode year
-capture fereg ln_wage age, absorb(idcode) vce(dkraay) bw(2)
+capture fixreg ln_wage age, absorb(idcode) vce(dkraay) bw(2)
 assert _rc == 198
 di as result "error paths passed"
 
 * ---------------------------------------------------------------------------
-* feppml / felogit (borrowed): vce(dkraay 1) = clustering on the time variable
+* fixppml / fixlogit (borrowed): vce(dkraay 1) = clustering on the time variable
 * ---------------------------------------------------------------------------
 gen int wks = wks_work
-foreach cmd in feppml felogit {
-	local y = cond("`cmd'" == "feppml", "wks", "union")
+foreach cmd in fixppml fixlogit {
+	local y = cond("`cmd'" == "fixppml", "wks", "union")
 	quietly `cmd' `y' age tenure, absorb(idcode) vce(cluster year)
 	estimates store C
 	`cmd' `y' age tenure, absorb(idcode) vce(dkraay 1)
@@ -117,6 +117,6 @@ foreach cmd in feppml felogit {
 	mata: assert(all(diagonal(st_matrix("e(V)")) :>= 0))
 	`cmd' `y' age tenure, absorb(idcode) vce(dkraay 3)
 }
-di as result "feppml/felogit passed"
+di as result "fixppml/fixlogit passed"
 
 di as result "test_dkraay passed"

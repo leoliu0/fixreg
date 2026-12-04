@@ -3,7 +3,7 @@ requires = ["maturin>=1.9.4,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "fereg"
+name = "fixreg"
 description = "Fast high-dimensional fixed-effects regressions (OLS, IV, Poisson, logit) with pyfixest-compatible results"
 dynamic = ["version"]
 readme = "README.md"
@@ -27,12 +27,12 @@ classifiers = [
 formulaic = ["formulaic>=1.1"]
 
 [project.urls]
-Repository = "https://github.com/leoliu0/fereg"
+Repository = "https://github.com/leoliu0/fixreg"
 
 [tool.maturin]
-manifest-path = "../crates/fereg-py/Cargo.toml"
+manifest-path = "../crates/fixreg-py/Cargo.toml"
 python-source = "."
-module-name = "fereg._core"
+module-name = "fixreg._core"
 strip = true
 profile = "release"
 

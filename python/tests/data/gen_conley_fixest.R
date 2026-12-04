@@ -1,7 +1,7 @@
 # Conley reference numbers for python/tests/test_parity_se.py, from fixest 0.14.2.
 # Run from this directory: R_LIBS=<lib with fixest 0.14.2, jsonlite> Rscript gen_conley_fixest.R
 # Writes conley.csv (the data) and conley_fixest.json (coefficients, standard errors and the
-# cutoff fixest used, km). fixest's Conley correction n/(n - K) equals fereg's pyfixest-flavor
+# cutoff fixest used, km). fixest's Conley correction n/(n - K) equals fixreg's pyfixest-flavor
 # N/(N - df_k) without weights.
 library(fixest)
 library(jsonlite)

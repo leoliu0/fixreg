@@ -1,4 +1,4 @@
-*! fereg test helper: does a text log contain a string?
+*! fixreg test helper: does a text log contain a string?
 * rf_log_has file text
 *   r(found) = 1 if some line of the log contains text, 0 otherwise (Stata wraps long output
 *   lines at the line size, so text should fit on one line)

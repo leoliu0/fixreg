@@ -1,4 +1,4 @@
-* test_ado_mock.do -- ado-level dry run of fereg against reghdfe, using the fake plugin in tests/stata/mock
+* test_ado_mock.do -- ado-level dry run of fixreg against reghdfe, using the fake plugin in tests/stata/mock
 *
 * The mock plugin echoes reghdfe's numbers (staged by rf_stage_mock), so these tests check everything the
 * ado does: option parsing, sample marking, factor-variable expansion, plugin keys, output variables,
@@ -6,18 +6,18 @@
 * Numbers are checked against the real plugin in test_ols.do.
 *
 * Run from tests/stata after building the mock:  mock/build.sh && stata-mp -b do test_ado_mock.do
-* (do not run it in the same session as test_ols.do: the mock shadows the real fereg.plugin)
+* (do not run it in the same session as test_ols.do: the mock shadows the real fixreg.plugin)
 version 16
 clear all
 set more off
-capture confirm file "mock/fereg.plugin"
+capture confirm file "mock/fixreg.plugin"
 if (_rc) {
 	di as err "build the mock first: tests/stata/mock/build.sh"
 	exit 601
 }
 adopath ++ "`c(pwd)'/../../stata"
 adopath ++ "`c(pwd)'/mock"
-findfile fereg.plugin
+findfile fixreg.plugin
 assert strpos("`r(fn)'", "/mock/")
 
 capture program drop expect_key
@@ -39,7 +39,7 @@ reghdfe ln_wage age i.race c.age#c.age, absorb(idcode year occ_code) vce(cluster
 estimates store R
 keep if e(sample)
 rf_stage_mock, indepvars(age i.race c.age#c.age) status(0 2 2 0)
-fereg ln_wage age i.race c.age#c.age, absorb(idcode year occ_code) vce(cluster idcode year)
+fixreg ln_wage age i.race c.age#c.age, absorb(idcode year occ_code) vce(cluster idcode year)
 estimates store F
 rf_compare_e R F
 rf_display_diff R F
@@ -65,7 +65,7 @@ reghdfe ln_wage age ttl_exp tenure, absorb(idcode year) vce(robust) tol(1e-12)
 estimates store R
 keep if e(sample)
 rf_stage_mock, indepvars(age ttl_exp tenure) status(0 0 0)
-fereg ln_wage age ttl_exp tenure, absorb(idcode year) vce(robust) tol(1e-12) iterate(500)
+fixreg ln_wage age ttl_exp tenure, absorb(idcode year) vce(robust) tol(1e-12) iterate(500)
 estimates store F
 rf_compare_e R F
 rf_display_diff R F
@@ -75,7 +75,7 @@ expect_key ols "maxiter=500"
 reghdfe ln_wage age ttl_exp tenure, absorb(idcode year) cluster(idcode) dof(pairwise) tol(1e-12)
 estimates store R
 rf_stage_mock, indepvars(age ttl_exp tenure) status(0 0 0)
-fereg ln_wage age ttl_exp tenure, absorb(idcode year) cluster(idcode) dof(pairwise)
+fixreg ln_wage age ttl_exp tenure, absorb(idcode year) cluster(idcode) dof(pairwise)
 estimates store F
 rf_compare_e R F
 rf_display_diff R F
@@ -87,7 +87,7 @@ reghdfe ln_wage age, absorb(idcode year) dof(none) vce(cluster ind_code) tol(1e-
 estimates store R
 keep if e(sample)
 rf_stage_mock, indepvars(age) status(0)
-fereg ln_wage age, absorb(idcode year) dof(none) vce(cluster ind_code)
+fixreg ln_wage age, absorb(idcode year) dof(none) vce(cluster ind_code)
 estimates store F
 rf_compare_e R F
 rf_display_diff R F
@@ -105,7 +105,7 @@ foreach w in "aw=mpg" "fw=fwv" "pw=mpg" {
 	reghdfe price weight length [`w'], absorb(rep78) vce(cluster rep78) tol(1e-12)
 	estimates store R
 	rf_stage_mock, indepvars(weight length) status(0 0)
-	fereg price weight length [`w'], absorb(rep78) vce(cluster rep78)
+	fixreg price weight length [`w'], absorb(rep78) vce(cluster rep78)
 	estimates store F
 	rf_compare_e R F
 	rf_display_diff R F
@@ -115,7 +115,7 @@ foreach w in "aw=mpg" "fw=fwv" "pw=mpg" {
 reghdfe price weight length [pw=mpg], absorb(rep78) tol(1e-12)
 estimates store R
 rf_stage_mock, indepvars(weight length) status(0 0)
-fereg price weight length [pw=mpg], absorb(rep78)
+fixreg price weight length [pw=mpg], absorb(rep78)
 estimates store F
 rf_compare_e R F
 rf_display_diff R F
@@ -129,13 +129,13 @@ sysuse auto, clear
 reghdfe price weight length, tol(1e-12)
 estimates store R
 rf_stage_mock, indepvars(weight length) status(0 0)
-fereg price weight length
+fixreg price weight length
 estimates store F
 rf_compare_e R F
 rf_display_diff R F
 expect_key prepare "absorb=none"
 expect_key prepare "nfac=0"
-fereg price weight length, noabsorb
+fixreg price weight length, noabsorb
 estimates store F
 rf_compare_e R F
 rf_display_diff R F
@@ -155,7 +155,7 @@ foreach v in res gg fe1 __hdfe2__ __hdfe2__Slope1 {
 }
 drop res gg fe1 __hdfe2__ __hdfe2__Slope1
 rf_stage_mock, indepvars(age tenure) status(2 0)
-fereg ln_wage age tenure, absorb(fe1=idcode year##c.age, savefe) resid(res) groupvar(gg)
+fixreg ln_wage age tenure, absorb(fe1=idcode year##c.age, savefe) resid(res) groupvar(gg)
 estimates store F
 rf_compare_e R F
 rf_display_diff R F
@@ -203,21 +203,21 @@ assert "`: variable label r1'" == "Residuals"
 drop fe1 __hdfe*
 quietly reghdfe ln_wage age tenure, absorb(idcode year) tol(1e-12)
 rf_stage_mock, indepvars(age tenure) status(0 0)
-fereg ln_wage age tenure, absorb(idcode year, savefe)
+fixreg ln_wage age tenure, absorb(idcode year, savefe)
 assert "`e(resid)'" == ""
 confirm variable __hdfe1__ __hdfe2__
 capture predict double d2, d
 assert _rc == 198
 * residuals (no name) -> _reghdfe_resid, replaced on rerun
-fereg ln_wage age tenure, absorb(idcode year) residuals
+fixreg ln_wage age tenure, absorb(idcode year) residuals
 confirm variable _reghdfe_resid
-fereg ln_wage age tenure, absorb(idcode year) residuals
+fixreg ln_wage age tenure, absorb(idcode year) residuals
 assert "`e(resid)'" == "_reghdfe_resid"
 * groupvar is dropped when there is no pair of intercept FEs (reghdfe does not create it)
 quietly reghdfe ln_wage age tenure, absorb(idcode) tol(1e-12)
 rf_stage_mock, indepvars(age tenure) status(0 0)
 global rfmock_nogroup 1
-fereg ln_wage age tenure, absorb(idcode) groupvar(gg2)
+fixreg ln_wage age tenure, absorb(idcode) groupvar(gg2)
 global rfmock_nogroup
 capture confirm variable gg2
 assert _rc
@@ -240,7 +240,7 @@ replace z = . if mod(_n, 67) == 0
 reghdfe ln_wage tenure [aw=w] if age > 20 in 1/20000, absorb(sid year##c.z) vce(cluster ind_code) keepsingletons tol(1e-12)
 estimates store R
 rf_stage_mock, indepvars(tenure) status(0)
-fereg ln_wage tenure [aw=w] if age > 20 in 1/20000, absorb(sid year##c.z) vce(cluster ind_code) keepsingletons
+fixreg ln_wage tenure [aw=w] if age > 20 in 1/20000, absorb(sid year##c.z) vce(cluster ind_code) keepsingletons
 estimates store F
 rf_compare_e R F
 rf_display_diff R F
@@ -258,7 +258,7 @@ reghdfe ln_wage tenure tenure2 age, absorb(idcode year) tol(1e-12)
 estimates store R
 keep if e(sample)
 rf_stage_mock, indepvars(tenure tenure2 age) status(0 3 0)
-fereg ln_wage tenure tenure2 age, absorb(idcode year)
+fixreg ln_wage tenure tenure2 age, absorb(idcode year)
 estimates store F
 rf_compare_e R F
 rf_display_diff R F
@@ -268,7 +268,7 @@ reghdfe ln_wage age tenure, absorb(idcode year) noconstant tol(1e-12)
 estimates store R
 keep if e(sample)
 rf_stage_mock, indepvars(age tenure) status(0 0)
-fereg ln_wage age tenure, absorb(idcode year) noconstant
+fixreg ln_wage age tenure, absorb(idcode year) noconstant
 estimates store F
 rf_compare_e R F
 rf_display_diff R F
@@ -279,7 +279,7 @@ reghdfe ln_wage tenure, absorb(ind_code#c.age) tol(1e-12)
 estimates store R
 keep if e(sample)
 rf_stage_mock, indepvars(tenure) status(0)
-fereg ln_wage tenure, absorb(ind_code#c.age)
+fixreg ln_wage tenure, absorb(ind_code#c.age)
 estimates store F
 rf_compare_e R F
 rf_display_diff R F
@@ -291,7 +291,7 @@ reghdfe ln_wage tenure i.race#c.age, absorb(sid ind_code#year) tol(1e-12)
 estimates store R
 keep if e(sample)
 rf_stage_mock, indepvars(tenure i.race#c.age) status(0 0 0 0)
-fereg ln_wage tenure i.race#c.age, absorb(sid ind_code#year)
+fixreg ln_wage tenure i.race#c.age, absorb(sid ind_code#year)
 estimates store F
 rf_compare_e R F
 rf_display_diff R F
@@ -307,8 +307,8 @@ rf_display_diff R F, options(noheader)
 rf_display_diff R F, options(nofootnote)
 rf_display_diff R F, options(notable cformat(%9.3f))
 estimates restore F
-fereg
-fereg, level(80) noomitted
+fixreg
+fixreg, level(80) noomitted
 
 webuse nlswork, clear
 foreach bad in "ln_wage (tenure = union), absorb(idcode)" "ln_wage tenure, absorb(idcode) noabsorb" ///
@@ -320,15 +320,15 @@ foreach bad in "ln_wage (tenure = union), absorb(idcode)" "ln_wage tenure, absor
 	"ln_wage tenure, absorb(idcode) bw(2) sw" "ln_wage tenure, absorb(idcode) bw(2) center" ///
 	"ln_wage tenure, absorb(idcode) bw(2) dofminus(1)" "ln_wage tenure, absorb(idcode) bw(2) sdofminus(1)" ///
 	"ln_wage (tenure = union), absorb(idcode) vce(hc3)" "ln_wage tenure, absorb(idcode) vce(crv3)" {
-	capture noisily fereg `bad'
+	capture noisily fixreg `bad'
 	if (_rc != 198) {
-		di as err `"FAIL: fereg `bad' gave rc `=_rc' (expected 198)"'
+		di as err `"FAIL: fixreg `bad' gave rc `=_rc' (expected 198)"'
 		exit 9
 	}
 }
 quietly reghdfe ln_wage tenure, absorb(idcode) tol(1e-12)
 rf_stage_mock, indepvars(tenure) status(0)
-fereg ln_wage tenure, absorb(idcode) technique(lsmr) transform(cim) acceleration(sd) poolsize(5) compact
+fixreg ln_wage tenure, absorb(idcode) technique(lsmr) transform(cim) acceleration(sd) poolsize(5) compact
 di as result "H passed"
 
 * ---------------------------------------------------------------------------
@@ -341,7 +341,7 @@ reghdfe ln_wage age tenure, absorb(idcode) vce(dkraay 2) tol(1e-12)
 estimates store R
 keep if e(sample)
 rf_stage_mock, indepvars(age tenure) status(0 0)
-fereg ln_wage age tenure, absorb(idcode) vce(dkraay 2)
+fixreg ln_wage age tenure, absorb(idcode) vce(dkraay 2)
 estimates store F
 rf_compare_e R F
 rf_display_diff R F
@@ -354,7 +354,7 @@ assert !strpos(" $rfmock_prepare ", " ivar=")
 quietly reghdfe ln_wage age tenure, absorb(year) vce(dkraay) tol(1e-12)
 estimates store R
 rf_stage_mock, indepvars(age tenure) status(0 0)
-fereg ln_wage age tenure, absorb(year) vce(dkraay)
+fixreg ln_wage age tenure, absorb(year) vce(dkraay)
 estimates store F
 rf_compare_e R F
 rf_display_diff R F
@@ -371,7 +371,7 @@ program stage_hac
 	scalar __mock_bw = `bw'
 end
 stage_hac 3
-fereg ln_wage age tenure, absorb(idcode) bw(3) kernel(par)
+fixreg ln_wage age tenure, absorb(idcode) bw(3) kernel(par)
 expect_key prepare "vce=unadjusted"
 expect_key prepare "kernel=parzen"
 expect_key prepare "bw=3"
@@ -382,7 +382,7 @@ assert "`e(vce)'" == "ac parzen bw=3" & "`e(vcetype)'" == "" & "`e(kernel)'" == 
 assert "`e(tvar)'" == "year" & "`e(ivar)'" == "idcode" & "`e(title3)'" == "Statistics robust to autocorrelation"
 assert "`e(hacsubtitleV)'" == "Statistics robust to autocorrelation"
 stage_hac 2.5
-fereg ln_wage age tenure, absorb(idcode) bw(2.5) kernel(quadratic spectral) vce(robust) psda
+fixreg ln_wage age tenure, absorb(idcode) bw(2.5) kernel(quadratic spectral) vce(robust) psda
 expect_key prepare "vce=robust"
 expect_key prepare "kernel=quadratic-spectral"
 expect_key prepare "bw=2.5"
@@ -390,7 +390,7 @@ expect_key prepare "psd=psda"
 assert "`e(vce)'" == "robust hac quadratic spectral bw=2.5 psda" & "`e(vcetype)'" == "Robust"
 assert "`e(hacsubtitleV)'" == "Statistics robust to heteroskedasticity and autocorrelation"
 stage_hac 2
-fereg ln_wage age tenure, absorb(idcode) dkraay(2)
+fixreg ln_wage age tenure, absorb(idcode) dkraay(2)
 expect_key prepare "vce=cluster"
 expect_key prepare "cluster=2"
 expect_key prepare "kernel=bartlett"
@@ -398,12 +398,12 @@ assert "`e(vce)'" == "cluster ac bartlett bw=2" & "`e(vcetype)'" == "Robust" & "
 assert "`e(hacsubtitleV)'" == "Statistics robust to heteroskedasticity and clustering on year"
 assert "`e(hacsubtitleV2)'" == "and kernel-robust to common correlated disturbances (Driscoll-Kraay)"
 stage_hac 2
-fereg ln_wage age tenure, absorb(idcode) vce(cluster year idcode) bw(2) kernel(tru)
+fixreg ln_wage age tenure, absorb(idcode) vce(cluster year idcode) bw(2) kernel(tru)
 expect_key prepare "cluster=1;2"
 assert "`e(vce)'" == "robust two-way cluster hac truncated bw=2" & "`e(clustvar1)'" == "idcode" & "`e(clustvar2)'" == "year"
 assert "`e(hacsubtitleV)'" == "Statistics robust to heteroskedasticity and clustering on idcode and year"
 stage_hac 15
-fereg ln_wage age tenure, absorb(idcode) kiefer
+fixreg ln_wage age tenure, absorb(idcode) kiefer
 expect_key prepare "kiefer=1"
 expect_key prepare "kernel=truncated"
 assert !strpos(" $rfmock_prepare ", " bw=")
@@ -413,12 +413,12 @@ di as result "I kernels passed"
 * hc2/hc3, crv3, conley: keys and e() labels
 quietly reghdfe ln_wage age tenure, absorb(idcode) tol(1e-12)
 rf_stage_mock, indepvars(age tenure) status(0 0)
-fereg ln_wage age tenure, absorb(idcode) vce(hc3)
+fixreg ln_wage age tenure, absorb(idcode) vce(hc3)
 expect_key prepare "vce=hc3"
 assert "`e(vce)'" == "hc3" & "`e(vcetype)'" == "Robust HC3"
 quietly reghdfe ln_wage age tenure, absorb(idcode) vce(cluster idcode ind_code) tol(1e-12)
 rf_stage_mock, indepvars(age tenure) status(0 0)
-fereg ln_wage age tenure, absorb(idcode) vce(crv3 idcode ind_code)
+fixreg ln_wage age tenure, absorb(idcode) vce(crv3 idcode ind_code)
 expect_key prepare "vce=crv3"
 expect_key prepare "cluster=1;2"
 assert "`e(vce)'" == "crv3" & "`e(vcetype)'" == "CRV3" & "`e(clustvar)'" == "idcode ind_code" & e(N_clustervars) == 2
@@ -427,7 +427,7 @@ gen double lon = -100 + mod(idcode, 23)
 quietly reghdfe ln_wage age tenure, absorb(idcode) tol(1e-12)
 rf_stage_mock, indepvars(age tenure) status(0 0)
 scalar __mock_cutoff = 250
-fereg ln_wage age tenure, absorb(idcode) vce(conley lat lon, cutoff(250) distance(spherical))
+fixreg ln_wage age tenure, absorb(idcode) vce(conley lat lon, cutoff(250) distance(spherical))
 expect_key prepare "vce=conley"
 expect_key prepare "ncoord=2"
 expect_key prepare "cutoff=250"
@@ -437,7 +437,7 @@ assert "`e(vce)'" == "conley" & "`e(vcetype)'" == "Conley" & e(conley_cutoff) ==
 di as result "I passed"
 
 * ---------------------------------------------------------------------------
-* J) felogit bias correction and APEs (logitfe options): keys and bias-correction variables sent
+* J) fixlogit bias correction and APEs (logitfe options): keys and bias-correction variables sent
 *    to cmd=glm, posting of e(b) e(b0) e(b2) e(V2) and the macros, logitfe's titles and APE table,
 *    replay, predict at the corrected point. Numbers are staged (checked against logitfe with the
 *    real plugin in test_logitfe.do).
@@ -501,7 +501,7 @@ xtset id year, delta(2)
 stage_bc 2 2
 tempfile lg
 log using "`lg'", text name(bc) replace
-felogit y x1 x2, absorb(id year) analytical lags(1) d(dd) population(1000)
+fixlogit y x1 x2, absorb(id year) analytical lags(1) d(dd) population(1000)
 log close bc
 expect_glm "bc=analytical" "structure=classic" "which=both" "lags=1" "nbc=2" "effects=it" "tdelta=2" "nx=2" "d=1"
 expect_glm "adj=`=strtrim(string((1000 - 399) / 999, "%21.17g"))'"
@@ -530,7 +530,7 @@ foreach t in "Analytical bias-correction" "Type of included effects: individual 
 }
 * replay, quietly (r(table) of the coefficients), noheader/notable
 log using "`lg'", text name(bc) replace
-felogit, level(90)
+fixlogit, level(90)
 tempname T TA
 matrix `T' = r(table)
 matrix `TA' = r(table_ape)
@@ -538,10 +538,10 @@ log close bc
 rf_log_has "`lg'" "Average Partial Effects"
 assert r(found) == 1
 assert colsof(`T') == 3 & colsof(`TA') == 2 & el(`TA', 1, 2) == 0.02 & reldif(el(`TA', 8, 1), invnormal(0.95)) < 1e-12
-quietly felogit
+quietly fixlogit
 assert colsof(r(table)) == 3
 log using "`lg'", text name(bc) replace
-felogit, notable noheader
+fixlogit, notable noheader
 log close bc
 rf_log_has "`lg'" "Average Partial Effects"
 assert r(found) == 0
@@ -558,7 +558,7 @@ drop p1 xb1 dd
 
 * no option: no bias keys, no extra variables, no e(b2)
 stage_bc 2 2
-felogit y x1 x2, absorb(id year)
+fixlogit y x1 x2, absorb(id year)
 assert !strpos(" $rfmock_glm ", " bc=") & "$rfmock_glm_nvars" == "4"
 expect_key prepare "sample=all"
 capture confirm matrix e(b2)
@@ -568,7 +568,7 @@ assert "`e(bias)'" == "" & "`e(bctitle)'" == ""
 * ape alone, one absorbed term (time), factor variables (base level posted as 0 in e(b2))
 gen byte c = mod(id, 3)
 stage_bc 3 1
-felogit y x1 i.c, absorb(year) ape
+fixlogit y x1 i.c, absorb(year) ape
 expect_glm "bc=ape" "structure=classic" "which=time" "effects=t" "nbc=2" "adj=1"
 assert "`: colfullnames e(b2)'" == "x1 0b.c 1.c 2.c" & e(b2)[1, 2] == 0 & e(V2)[2, 2] == 0
 assert e(b2)[1, 3] == 0.02 & e(b2)[1, 4] == 0.03 & e(fpc) == 1
@@ -577,27 +577,27 @@ assert "`e(bctitle)'" == "Uncorrected fixed-effects estimates" & "`e(bctitle2)'"
 
 * jackknife variants; multiple(): logitfe's permutation variables (one per partition and dimension)
 stage_bc 2 2
-felogit y x1 x2, absorb(year id) jackknife
+fixlogit y x1 x2, absorb(year id) jackknife
 expect_glm "bc=jackknife" "jk=ss2" "effects=ti" "nbc=2" "xnames=x1,x2"
 assert "`e(jackknife)'" == "ss2" & "`e(bctitle)'" == "Split-panel jackknife in both dimensions"
 stage_bc 2 2
 scalar __mock_bc_nfits = 12
 set seed 99
 local rs = c(rngstate)
-felogit y x1 x2, absorb(id year) jackknife ss1 multiple(3) ibias(no)
+fixlogit y x1 x2, absorb(id year) jackknife ss1 multiple(3) ibias(no)
 assert c(rngstate) == "`rs'"
 expect_glm "jk=ss1" "multiple=3" "perm=it" "which=time" "nbc=8"
 assert "$rfmock_glm_nvars" == "12"
 assert e(multiple) == 3 & "`e(split)'" == "both" & e(N_subpanels) == 12 & "`e(ibias)'" == "no"
 assert "`e(bctitle3)'" == "3 multiple partitions in both the cross-section and the time dimension"
 stage_bc 2 2
-felogit y x1 x2, absorb(id year) jackknife ss2 multiple(2) i
+fixlogit y x1 x2, absorb(id year) jackknife ss2 multiple(2) i
 expect_glm "multiple=2" "perm=i" "nbc=4"
 assert "`e(split)'" == "individuals"
 * partitions with no effect (logitfe: a note and the plain estimator): an error
 stage_bc 2 2
 log using "`lg'", text name(bc) replace
-capture noisily felogit y x1 x2, absorb(id year) jackknife ss2 multiple(2) individuals tbias(no)
+capture noisily fixlogit y x1 x2, absorb(id year) jackknife ss2 multiple(2) individuals tbias(no)
 assert _rc == 198
 log close bc
 rf_log_has "`lg'" "multiple partitions have no effect: the subpanels"
@@ -611,31 +611,31 @@ egen long it = group(imp year)
 egen long et = group(id year)
 egen long pair = group(id imp)
 stage_bc 2 3
-felogit y x1 x2, absorb(et it pair) analytical network lags(2)
+fixlogit y x1 x2, absorb(et it pair) analytical network lags(2)
 expect_glm "bc=analytical" "structure=network" "which=both" "lags=2" "nbc=4"
 assert !strpos(" $rfmock_glm ", " effects=") & "`e(structure)'" == "network" & "`e(id)'" == ""
 assert "`e(bctitle1)'" == "Type of included effects: exporter-time, importer-time and pair effects"
 stage_bc 2 2
-felogit y x1 x2, absorb(id#year imp#year) ape network
+fixlogit y x1 x2, absorb(id#year imp#year) ape network
 expect_glm "bc=ape" "structure=network" "nbc=2"
 assert e(N_group) == .
 
 * sample-dependent errors: population() below N*, lags() beyond the shortest panel (logitfe)
 stage_bc 2 2
-rcof "noi felogit y x1 x2, absorb(id year) analytical population(398)" == 198
-rcof "noi felogit y x1 x2, absorb(id year) ape population(0)" == 198
-rcof "noi felogit y x1 x2, absorb(id year) analytical ape" == 198
-rcof "noi felogit y x1 x2, absorb(id year) analytical lags(7)" == 198
+rcof "noi fixlogit y x1 x2, absorb(id year) analytical population(398)" == 198
+rcof "noi fixlogit y x1 x2, absorb(id year) ape population(0)" == 198
+rcof "noi fixlogit y x1 x2, absorb(id year) analytical ape" == 198
+rcof "noi fixlogit y x1 x2, absorb(id year) analytical lags(7)" == 198
 stage_bc 2 2
-felogit y x1 x2, absorb(id year) analytical lags(6)
+fixlogit y x1 x2, absorb(id year) analytical lags(6)
 expect_glm "lags=6"
-* errors from the parser reach felogit (complete list in test_parse.do)
-rcof "noi felogit y x1 x2 [fw=c], absorb(id year) analytical" == 101
-rcof "noi felogit y x1 x2, absorb(id year) analytical jackknife" == 198
-rcof "noi felogit y x1 x2, absorb(id year) separation(mu) ape" == 198
-rcof "noi feppml y x1 x2, absorb(id year) analytical" == 198
+* errors from the parser reach fixlogit (complete list in test_parse.do)
+rcof "noi fixlogit y x1 x2 [fw=c], absorb(id year) analytical" == 101
+rcof "noi fixlogit y x1 x2, absorb(id year) analytical jackknife" == 198
+rcof "noi fixlogit y x1 x2, absorb(id year) separation(mu) ape" == 198
+rcof "noi fixppml y x1 x2, absorb(id year) analytical" == 198
 xtset, clear
-rcof "noi felogit y x1 x2, absorb(id year) analytical" == 5
+rcof "noi fixlogit y x1 x2, absorb(id year) analytical" == 5
 di as result "J passed"
 
 di as result "TEST_ADO_MOCK PASSED"

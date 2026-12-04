@@ -1,4 +1,4 @@
-*! version 0.5.1  fereg: parse vce() (mirrors ms_parse_vce of ftools 2.50 / reghdfe 6.13.1)
+*! version 0.5.1  fixreg: parse vce() (mirrors ms_parse_vce of ftools 2.50 / reghdfe 6.13.1)
 * Returns:
 *   s(vcetype)          unadjusted | robust | cluster | dkraay | hc2 | hc3 | crv3 | conley | bootstrap
 *   s(num_clusters)     number of cluster dimensions (cluster, crv3, bootstrap)
@@ -14,7 +14,7 @@
 *   s(conley_lat) s(conley_lon) s(cutoff) s(pixel) s(distance)   vce(conley ...)
 * Sources of the messages: ms_parse_vce (unadjusted, robust, cluster, dkraay; its _assert exits
 * with r(9), kept for the dkraay texts it introduced), Stata regress (hc2, hc3: pweights not
-* allowed with hc3). crv3, conley and bootstrap are fereg extensions.
+* allowed with hc3). crv3, conley and bootstrap are fixreg extensions.
 program _rf_parse_vce, sclass
 	version 16
 	sreturn clear
@@ -59,7 +59,7 @@ program _rf_parse_vce, sclass
 	* vce(hc2|hc3): Stata regress; the clustered forms vce(hc2|hc3 clustvar) are not supported
 	if inlist("`vcetype'", "hc2", "hc3") {
 		if (`"`vce_arg'"' != "") {
-			di as err "fereg: vce(`vcetype' clustvar) not supported"
+			di as err "fixreg: vce(`vcetype' clustvar) not supported"
 			exit 198
 		}
 		if ("`vcetype'" == "hc3" & "`weighttype'" == "pweight") {

@@ -1,0 +1,21 @@
+[package]
+name = "fixreg-py"
+description = "Python bindings of fixreg-core (the `fixreg._core` extension module)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+# Must equal the last component of `module-name` in python/pyproject.toml and the #[pymodule] name.
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+fixreg-core = { path = "../fixreg-core" }
+# Only for `faer::set_global_parallelism` (as the R package and the Stata plugin).
+faer.workspace = true
+pyo3 = "0.29.3"
+numpy = "0.29.0"

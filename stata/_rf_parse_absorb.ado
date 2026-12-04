@@ -1,4 +1,4 @@
-*! version 0.5.1  fereg: parse absorb() (reghdfe 6.13.1 grammar, see ms_parse_absvars of ftools 2.50)
+*! version 0.5.1  fixreg: parse absorb() (reghdfe 6.13.1 grammar, see ms_parse_absvars of ftools 2.50)
 *
 * Syntax:  _rf_parse_absorb [absvars] [, SAVEfe Generate REPLACE]
 *
@@ -11,7 +11,7 @@
 * Hence a full factorial of factors only (x##y, i.x##i.y, x##y##z) is the interaction of all its
 * factors (x#y): the main effects are nested in it, as in reghdfe's dof table.
 * Factors (x, y, ...) may be numeric or string variables (strings are not allowed by reghdfe inside
-* interactions; fereg allows them). Slope variables (c.z) must be numeric. Time-series operators
+* interactions; fixreg allows them). Slope variables (c.z) must be numeric. Time-series operators
 * (L.x, c.L.z) are accepted and returned unexpanded; the caller resolves them with -tsrevar-.
 *
 * Returns (s() names follow ms_parse_absvars where they exist):

@@ -12,9 +12,9 @@
 #      * quantities at the corrected point after an exact fixed-effect re-solve ("exact"; alpaca's
 #        feglmOffset() stops early, so its own numbers, kept as "alpaca", differ at ~1e-7);
 #      * the APE sampling-of-effects term over all N* observations, with zero partial effects for
-#        the observations dropped for perfect classification (fereg design 6.3; alpaca sums over the
+#        the observations dropped for perfect classification (fixreg design 6.3; alpaca sums over the
 #        retained observations only, which differs when groups are dropped);
-#  - jackknife corrections (fereg design 7, logitfe's definitions with the dimension fixes), by
+#  - jackknife corrections (fixreg design 7, logitfe's definitions with the dimension fixes), by
 #    refitting fixest::feglm (0.14.2) on every subpanel.
 #
 # The data are generated here and written as CSV files next to the JSON; every fit reads them back.
@@ -143,7 +143,7 @@ dyad[, exps := sprintf("c%02d", exp)]
 dyad[, imps := sprintf("c%02d", imp)]
 dyad <- finish(dyad, c("exp", "imp", "exps", "imps", "y", "x1", "x2"), "dyad")
 
-# prior weights w (alpaca weights; fereg aweights) and a user offset off for the classic data
+# prior weights w (alpaca weights; fixreg aweights) and a user offset off for the classic data
 # (drawn last, so the other data sets do not depend on them)
 classic[, w := runif(.N, 0.5, 2)]
 classic[, off := 0.5 * rnorm(.N)]
@@ -234,7 +234,7 @@ setup <- function(dat, fml_alpaca, xnames, fevars, structure, weights = NULL, of
   # FE codes over the pre-drop rows (sorted levels) and the retained rows' positions in P
   fes_full <- lapply(fevars, function(v) match(P[[v]], sort(unique(P[[v]]))))
   pos <- match(d$rid, P$rid)
-  # time order over P (fereg design 3.1 / 6.3): classic two-way FE2 within FE1, one-way input
+  # time order over P (fixreg design 3.1 / 6.3): classic two-way FE2 within FE1, one-way input
   # order, network (FE1, FE2) within FE3; ties in input order
   k <- length(fevars)
   ord <- if (structure == "network") order(fes_full[[k]], fes_full[[1]], fes_full[[2]], P$rid)
@@ -281,7 +281,7 @@ correct <- function(S, q, which, L) {
 }
 
 # APEs at q: delta (corrected when `corr` = list(which, L)), the delta-method part and the
-# pieces of the sampling term, for both row sets ("all" = fereg, "retained" = alpaca). The partial
+# pieces of the sampling term, for both row sets ("all" = fixreg, "retained" = alpaca). The partial
 # effects are unweighted (alpaca), the scores weighted.
 apes <- function(S, q, corr = NULL) {
   X <- S$X; beta <- q$beta; eta <- q$eta; w <- q$w; v <- q$v; z <- q$z; MX <- q$MX
@@ -450,7 +450,7 @@ MODELS <- list(
 )
 
 # ------------------------------------------------------------------------------------------------
-# Jackknife cases (fereg design 7)
+# Jackknife cases (fixreg design 7)
 # ------------------------------------------------------------------------------------------------
 jk_case <- function(id, data, xnames, fevars, variant, which, time_id = NULL) {
   dat <- DATA[[data]]

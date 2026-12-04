@@ -199,7 +199,7 @@ wheels = [
 ]
 
 [[package]]
-name = "fereg"
+name = "fixreg"
 source = { directory = "../python" }
 dependencies = [
     { name = "numpy" },
@@ -215,11 +215,11 @@ requires-dist = [
 provides-extras = ["formulaic"]
 
 [[package]]
-name = "fereg-bench"
+name = "fixreg-bench"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
-    { name = "fereg" },
+    { name = "fixreg" },
     { name = "numpy" },
     { name = "pandas" },
     { name = "pyarrow" },
@@ -228,7 +228,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "fereg", directory = "../python" },
+    { name = "fixreg", directory = "../python" },
     { name = "numpy", specifier = ">=2.5.4" },
     { name = "pandas", specifier = ">=3.0.6" },
     { name = "pyarrow", specifier = ">=26.0.0" },

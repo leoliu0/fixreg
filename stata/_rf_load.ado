@@ -1,4 +1,4 @@
-*! version 0.5.1  fereg: the only program that calls the compiled plugin
+*! version 0.5.1  fixreg: the only program that calls the compiled plugin
 *
 * Usage:
 *   _rf_load                                     load the plugin and check that its version matches
@@ -17,15 +17,15 @@ program _rf_load
 		local _rf_version
 		capture plugin call _rf_plugin, version
 		if (_rc == 199) {
-			di as err "fereg: could not load fereg.plugin; reinstall with"
-			di as err `"  net install fereg, from("https://leoliu0.github.io/fereg/stata") replace"'
+			di as err "fixreg: could not load fixreg.plugin; reinstall with"
+			di as err `"  net install fixreg, from("https://leoliu0.github.io/fixreg/stata") replace"'
 			exit 601
 		}
 		else if (_rc) {
 			exit _rc
 		}
 		if ("`_rf_version'" != "`rf_version'") {
-			di as err "fereg: plugin version `_rf_version' does not match ado version `rf_version'; reinstall"
+			di as err "fixreg: plugin version `_rf_version' does not match ado version `rf_version'; reinstall"
 			exit 198
 		}
 		exit
@@ -47,11 +47,11 @@ program _rf_load
 	}
 end
 
-capture program _rf_plugin, plugin using("fereg.plugin")
+capture program _rf_plugin, plugin using("fixreg.plugin")
 * ssc install copies the plugin of every platform under its own name
 if (_rc) {
 	if (c(os) == "Windows") local _rf_os win64
 	else if (c(os) == "MacOSX") local _rf_os macos-universal
 	else local _rf_os linux64
-	capture program _rf_plugin, plugin using("fereg.`_rf_os'.plugin")
+	capture program _rf_plugin, plugin using("fixreg.`_rf_os'.plugin")
 }

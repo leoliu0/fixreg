@@ -1,4 +1,4 @@
-*! version 0.5.1  fereg: parse felogit's bias-correction and APE options (logitfe 3.0.3 names)
+*! version 0.5.1  fixreg: parse fixlogit's bias-correction and APE options (logitfe 3.0.3 names)
 *
 * Usage (from _rf_glm.ado, after _rf_parse_absorb):
 *   _rf_parse_bc, family(logit|poisson) [analytical jackknife ape ss1 ss2 js sj jj double
@@ -7,9 +7,9 @@
 *       intercepts(<list>) numslopes(<list>) isnoabsorb(0|1) nx(#)
 *
 * Options, messages and defaults follow logitfe 3.0.3 (Cruz-Gonzalez, Fernandez-Val and Weidner),
-* with these fereg rules: no option means no correction (logitfe's default is analytical); ape alone
+* with these fixreg rules: no option means no correction (logitfe's default is analytical); ape alone
 * is logitfe's nocorrection; every combination logitfe ignores or resets silently is an error; where
-* logitfe has no message, the texts are those of fereg-core's bias correction (shared with R and
+* logitfe has no message, the texts are those of fixreg-core's bias correction (shared with R and
 * Python).
 * Validation that needs the sample (lags() against the shortest panel, population() against N*)
 * is done by _rf_glm after prepare.
@@ -48,12 +48,12 @@ program _rf_parse_bc, sclass
 	if ("`population'" != "") local given `given' population()
 	if ("`given'" == "") exit
 	if ("`family'" != "logit") {
-		di as err "option `: word 1 of `given'' not allowed with feppml"
+		di as err "option `: word 1 of `given'' not allowed with fixppml"
 		exit 198
 	}
 
 // ---------------------------------------------------------------------------
-// Option combinations (logitfe ado lines 37-441 and fereg's stricter rules)
+// Option combinations (logitfe ado lines 37-441 and fixreg's stricter rules)
 // ---------------------------------------------------------------------------
 	foreach o in ibias tbias {
 		if ("``o''" != "" & !inlist("``o''", "yes", "no")) {

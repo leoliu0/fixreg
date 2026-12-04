@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from _parity import TIGHT, compare, pf
 
-import fereg
+import fixreg
 
 formulaic_errors = pytest.importorskip("formulaic.errors")
 
@@ -48,8 +48,8 @@ def _quiet():
 
 
 def _both(fml, fit="feols", **kw):
-    """fereg and pyfixest fits of the same call (same frame: context=int sees this one)."""
-    ours = getattr(fereg, fit)(fml, DATA, **kw)
+    """fixreg and pyfixest fits of the same call (same frame: context=int sees this one)."""
+    ours = getattr(fixreg, fit)(fml, DATA, **kw)
     theirs = getattr(pf, fit)(fml, DATA, demeaner=TIGHT, **kw)
     return ours, theirs
 
@@ -81,7 +81,7 @@ def test_mapping_context(fml, fit, extra):
 def test_int_context_is_the_callers_frame():
     shift = 0.5  # noqa: F841 (a local of the calling frame)
     fml = "y ~ sq(x) + I(x2 * SCALE + shift) | f"
-    ours = fereg.feols(fml, DATA, context=0)
+    ours = fixreg.feols(fml, DATA, context=0)
     theirs = pf.feols(fml, DATA, context=0, demeaner=TIGHT)
     compare(ours, theirs, rtol=1e-8)
     assert list(ours.coef().index) == ["sq(x)", "I(x2 * SCALE + shift)"]
@@ -101,14 +101,14 @@ def _outer(module, depth):
 
 def test_int_context_depth():
     # depth 1: the caller of the function that calls feols
-    ours, theirs = _outer(fereg, 1), _outer(pf, 1)
+    ours, theirs = _outer(fixreg, 1), _outer(pf, 1)
     compare(ours, theirs, rtol=1e-8)
     assert list(ours.coef().index) == ["cube(x)"]
     # depth 0: inner()'s own frame, where `cube` is not defined
     with pytest.raises(formulaic_errors.FactorEvaluationError) as theirs_err:
         _outer(pf, 0)
     with pytest.raises(formulaic_errors.FactorEvaluationError, match=re.escape(str(theirs_err.value))):
-        _outer(fereg, 0)
+        _outer(fixreg, 0)
 
 
 def test_default_context_has_no_caller_names():
@@ -117,19 +117,19 @@ def test_default_context_has_no_caller_names():
         with pytest.raises(formulaic_errors.FactorEvaluationError) as theirs:
             pf.feols(fml, DATA)
         with pytest.raises(formulaic_errors.FactorEvaluationError, match=re.escape(str(theirs.value))):
-            fereg.feols(fml, DATA)
+            fixreg.feols(fml, DATA)
     # a mapping without the name: the same error
     with pytest.raises(formulaic_errors.FactorEvaluationError) as theirs:
         pf.feols("y ~ sq(x) | f", DATA, context={"other": 1})
     with pytest.raises(formulaic_errors.FactorEvaluationError, match=re.escape(str(theirs.value))):
-        fereg.feols("y ~ sq(x) | f", DATA, context={"other": 1})
+        fixreg.feols("y ~ sq(x) | f", DATA, context={"other": 1})
 
 
 def test_native_terms_unchanged_by_context():
     """np and numbers from the caller's frame keep the native evaluation (same results)."""
-    plain = fereg.feols("y ~ np.log(x2) + I(x * 2.0) | f", DATA)
+    plain = fixreg.feols("y ~ np.log(x2) + I(x * 2.0) | f", DATA)
     k = 2.0  # noqa: F841
-    with_ctx = fereg.feols("y ~ np.log(x2) + I(x * k) | f", DATA, context=0)
+    with_ctx = fixreg.feols("y ~ np.log(x2) + I(x * k) | f", DATA, context=0)
     np.testing.assert_array_equal(plain._beta_hat, with_ctx._beta_hat)
 
 

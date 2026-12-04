@@ -1,4 +1,4 @@
-"""fereg.formula vs pyfixest 0.60.0 / formulaic (parsing and model expansion)."""
+"""fixreg.formula vs pyfixest 0.60.0 / formulaic (parsing and model expansion)."""
 
 import warnings
 
@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from fereg.formula import FeTerm, FormulaSyntaxError, parse, rhs_terms
+from fixreg.formula import FeTerm, FormulaSyntaxError, parse, rhs_terms
 
 pf = pytest.importorskip("pyfixest")
 formulaic = pytest.importorskip("formulaic")

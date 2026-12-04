@@ -1,21 +1,21 @@
-* test_hc.do -- fereg vce(hc2|hc3) vs Stata regress with explicit dummies (regress y x i.fe, vce(hc2|hc3))
+* test_hc.do -- fixreg vce(hc2|hc3) vs Stata regress with explicit dummies (regress y x i.fe, vce(hc2|hc3))
 *
 * regress's eq. (10)/(12): leverage of the full design incl. the dummies, no N/(N-k) factor, fweights
 * tau_i = w_i. The data have no singleton groups (leverage 1, where regress returns arbitrary numbers).
 * Assertions: b and V of the regressors within 1e-8 (V on the correlation scale), e(N), e(df_r),
-* e(vce) and e(vcetype) equal to regress's. feppml/felogit (borrowed, IRLS leverage) run.
+* e(vce) and e(vcetype) equal to regress's. fixppml/fixlogit (borrowed, IRLS leverage) run.
 *
-* Run from tests/stata (needs fereg.plugin on the adopath): stata-mp -b do test_hc.do
+* Run from tests/stata (needs fixreg.plugin on the adopath): stata-mp -b do test_hc.do
 version 16
 clear all
 set more off
-capture confirm file "../../stata/fereg.ado"
+capture confirm file "../../stata/fixreg.ado"
 if (!_rc) adopath ++ "`c(pwd)'/../../stata"
-which fereg
-findfile fereg.plugin
+which fixreg
+findfile fixreg.plugin
 di as text "plugin: `r(fn)'"
 
-* check "<regress arguments>" "<fereg arguments>" "<regressor names>" [nodf]
+* check "<regress arguments>" "<fixreg arguments>" "<regressor names>" [nodf]
 *   (nodf: three absorbed FEs, where reghdfe's df_a may count fewer redundant levels than regress's rank)
 capture program drop check
 program check
@@ -26,7 +26,7 @@ program check
 	local R_df_r = e(df_r)
 	local R_vce `e(vce)'
 	local R_vcetype `e(vcetype)'
-	fereg `fspec' tol(1e-12)
+	fixreg `fspec' tol(1e-12)
 	estimates store F
 	rf_assert_close e(N) `=e(N)' `R_N' 0
 	if ("`nodf'" == "") rf_assert_close e(df_r) `=e(df_r)' `R_df_r' 0
@@ -110,21 +110,21 @@ foreach hc in hc2 hc3 {
 check "ln_wage age tenure i.idcode [pw=w], vce(hc2)" "ln_wage age tenure [pw=w], absorb(idcode) vce(hc2)" "age tenure"
 capture regress ln_wage age tenure [pw=w], vce(hc3)
 local rc_r = _rc
-capture fereg ln_wage age tenure [pw=w], absorb(idcode) vce(hc3)
+capture fixreg ln_wage age tenure [pw=w], absorb(idcode) vce(hc3)
 assert _rc == `rc_r' & _rc == 198
 * clustered forms (Bell-McCaffrey) are not supported; IV is rejected (ivreghdfe's message)
-capture fereg ln_wage age tenure, absorb(idcode) vce(hc2 idcode)
+capture fixreg ln_wage age tenure, absorb(idcode) vce(hc2 idcode)
 assert _rc == 198
-capture fereg ln_wage age (tenure = union), absorb(idcode) vce(hc2)
+capture fixreg ln_wage age (tenure = union), absorb(idcode) vce(hc2)
 assert _rc == 198
 di as result "regress parity passed"
 
 * ---------------------------------------------------------------------------
-* feppml / felogit (borrowed: IRLS leverage, no factor)
+* fixppml / fixlogit (borrowed: IRLS leverage, no factor)
 * ---------------------------------------------------------------------------
 gen int wks = round(hours / 4)
-foreach cmd in feppml felogit {
-	local y = cond("`cmd'" == "feppml", "wks", "union")
+foreach cmd in fixppml fixlogit {
+	local y = cond("`cmd'" == "fixppml", "wks", "union")
 	foreach hc in hc2 hc3 {
 		quietly `cmd' `y' age tenure, absorb(idcode) vce(robust)
 		tempname Vr
@@ -136,6 +136,6 @@ foreach cmd in feppml felogit {
 		mata: assert(all(diagonal(st_matrix("e(V)")) :>= diagonal(st_matrix("`Vr'")) :* (st_numscalar("e(N)") - 1) / st_numscalar("e(N)") :* (1 - 1e-12)))
 	}
 }
-di as result "feppml/felogit passed"
+di as result "fixppml/fixlogit passed"
 
 di as result "test_hc passed"

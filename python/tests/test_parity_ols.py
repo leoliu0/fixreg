@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 from _parity import TIGHT, assert_same_summary, compare, compare_multi, make_data, pf
 
-import fereg
+import fixreg
 
 DATA = make_data()
 
@@ -56,14 +56,14 @@ def _pf_kwargs(kw: dict) -> dict:
 def _ours_kwargs(kw: dict) -> dict:
     kw = dict(kw)
     if "ssc" in kw:
-        kw["ssc"] = fereg.ssc(**kw["ssc"])
+        kw["ssc"] = fixreg.ssc(**kw["ssc"])
     return kw
 
 
 @pytest.mark.parametrize("fml,vcov,kw", OLS_CASES, ids=[f"{c[0]}|{c[1]}|{c[2]}" for c in OLS_CASES])
 def test_ols_parity(fml, vcov, kw):
     theirs = pf.feols(fml, DATA, vcov=vcov, demeaner=TIGHT, **_pf_kwargs(kw))
-    ours = fereg.feols(fml, DATA, vcov=vcov, **_ours_kwargs(kw))
+    ours = fixreg.feols(fml, DATA, vcov=vcov, **_ours_kwargs(kw))
     compare(ours, theirs)
     np.testing.assert_allclose(ours.tidy().to_numpy(), theirs.tidy().to_numpy(), rtol=1e-7, atol=1e-12)
     assert list(ours.tidy().columns) == list(theirs.tidy().columns)
@@ -74,7 +74,7 @@ def test_ols_parity(fml, vcov, kw):
     assert ours._vcov_type_detail == theirs._vcov_type_detail
     assert ours._is_clustered == theirs._is_clustered
     assert ours._clustervar == theirs._clustervar
-    # With G_df="conventional" pyfixest also lists the two-way intersection count; fereg lists
+    # With G_df="conventional" pyfixest also lists the two-way intersection count; fixreg lists
     # the per-dimension counts only.
     assert list(theirs._G)[: len(ours._G)] == list(ours._G)
     assert sorted(ours._na_index) == sorted(theirs._na_index)
@@ -84,7 +84,7 @@ def test_ols_parity(fml, vcov, kw):
 def test_ols_resid_predict_confint():
     fml = "y ~ x1 + x2 | f1 + f2"
     theirs = pf.feols(fml, DATA, demeaner=TIGHT)
-    ours = fereg.feols(fml, DATA)
+    ours = fixreg.feols(fml, DATA)
     np.testing.assert_allclose(ours.resid(), theirs.resid(), rtol=1e-7, atol=1e-9)
     np.testing.assert_allclose(ours.predict(), theirs.predict(), rtol=1e-8, atol=1e-9)
     np.testing.assert_allclose(ours.confint(alpha=0.1), theirs.confint(alpha=0.1), rtol=1e-8)
@@ -100,7 +100,7 @@ def test_ols_resid_predict_confint():
 def test_ols_weighted_resid():
     fml = "y ~ x1 + x2 | f1"
     theirs = pf.feols(fml, DATA, weights="w", demeaner=TIGHT)
-    ours = fereg.feols(fml, DATA, weights="w")
+    ours = fixreg.feols(fml, DATA, weights="w")
     np.testing.assert_allclose(ours.resid(), theirs.resid(), rtol=1e-7, atol=1e-9)
     np.testing.assert_allclose(ours._u_hat, theirs._u_hat, rtol=1e-7, atol=1e-9)
 
@@ -130,7 +130,7 @@ def _two_components(n: int = 600, seed: int = 3):
 )
 def test_fixef_matches_pyfixest(fml, data, kw):
     theirs = pf.feols(fml, data, demeaner=TIGHT, **kw)
-    ours = fereg.feols(fml, data, **kw)
+    ours = fixreg.feols(fml, data, **kw)
     ft = theirs.fixef(atol=1e-14, btol=1e-14)
     fo = ours.fixef()
     assert list(fo.keys()) == list(ft.keys())
@@ -144,14 +144,14 @@ def test_fixef_matches_pyfixest(fml, data, kw):
     ["y ~ x1 | f1^f3 + f2", "y ~ x1 | s3 + f1", "y ~ x1 | f1 + f2[x2]", "y ~ x1 | f1[[x2]] + f2", "y ~ x1 + C(h) | f1"],
 )
 def test_predict_newdata_reproduces_fitted(fml):
-    ours = fereg.feols(fml, DATA)
+    ours = fixreg.feols(fml, DATA)
     np.testing.assert_allclose(ours.predict(newdata=DATA)[ours._obs], ours.predict(), rtol=1e-10, atol=1e-10)
 
 
 def test_predict_newdata_unseen_levels():
     fml = "y ~ x1 + x2 | f1 + f2"
     theirs = pf.feols(fml, DATA, demeaner=TIGHT)
-    ours = fereg.feols(fml, DATA)
+    ours = fixreg.feols(fml, DATA)
     theirs.fixef(atol=1e-14, btol=1e-14)
     new = DATA.head(40).copy()
     new.loc[new.index[:3], "f1"] = 99_999  # unseen level
@@ -163,7 +163,7 @@ def test_predict_newdata_unseen_levels():
 
 def test_posthoc_vcov():
     fml = "y ~ x1 + x2 | f1 + f2"
-    ours = fereg.feols(fml, DATA)
+    ours = fixreg.feols(fml, DATA)
     for vcov in ("hetero", {"CRV1": "f1"}, {"CRV1": "cl+cl2"}, {"CRV1": "f1^f3"}, "iid"):
         if vcov == {"CRV1": "f1^f3"}:
             # pyfixest has no "a^b" clusters; compare with the explicit interaction column.
@@ -178,7 +178,7 @@ def test_posthoc_vcov():
 
 
 def test_lean_drops_state():
-    ours = fereg.feols("y ~ x1 | f1", DATA, lean=True)
+    ours = fixreg.feols("y ~ x1 | f1", DATA, lean=True)
     assert ours._out.state is None
     for call in (lambda: ours.vcov("hetero"), ours.fixef, lambda: ours.predict(newdata=DATA)):
         with pytest.raises(ValueError, match="lean"):
@@ -186,7 +186,7 @@ def test_lean_drops_state():
 
 
 def test_fixef_values_are_lazy_and_cached():
-    ours = fereg.feols("y ~ x1 + x2 | f1 + f2", DATA)
+    ours = fixreg.feols("y ~ x1 + x2 | f1 + f2", DATA)
     assert ours._out.fixef == [] and "_fixef_values" not in ours.__dict__
     first = ours.fixef()
     values = ours.__dict__["_fixef_values"]
@@ -194,8 +194,8 @@ def test_fixef_values_are_lazy_and_cached():
     ours.predict(newdata=DATA)
     assert ours.__dict__["_fixef_values"] is values
     # Same values as an eager fit (keep_fixef=True).
-    from fereg._binding import fit_design
-    from fereg._vcov import parse_vcov
+    from fixreg._binding import fit_design
+    from fixreg._vcov import parse_vcov
 
     eager = fit_design(
         ours._design, model="ols", vcov=parse_vcov("iid"), ssc=None, weights_type="aweights", fixef_rm="singleton",
@@ -210,14 +210,14 @@ def test_nan_cluster_is_error():
     data = DATA.assign(clna=DATA["cl"].astype(float))
     data.loc[100, "clna"] = np.nan
     with pytest.raises(ValueError):
-        fereg.feols("y ~ x1 | f1", data, vcov={"CRV1": "clna"})
+        fixreg.feols("y ~ x1 | f1", data, vcov={"CRV1": "clna"})
 
 
 def test_multiple_estimation():
     for fml in ("y + y2 ~ x1 | f1", "y ~ sw(x1, x2) | f1", "y ~ csw(x1, x2, x3) | f1 + f2", "y ~ x1 | csw0(f1, f2)"):
         theirs = pf.feols(fml, DATA, demeaner=TIGHT)
-        ours = fereg.feols(fml, DATA)
-        assert isinstance(ours, fereg.FixestMulti)
+        ours = fixreg.feols(fml, DATA)
+        assert isinstance(ours, fixreg.FixestMulti)
         compare_multi(ours, theirs)
         o, t = ours.tidy(), theirs.tidy()
         assert o.index.equals(t.index)
@@ -228,7 +228,7 @@ def test_multiple_estimation():
 def test_split(kind):
     fml = "y ~ x1 + x2 | f1"
     theirs = pf.feols(fml, DATA, demeaner=TIGHT, **{kind: "g"})
-    ours = fereg.feols(fml, DATA, **{kind: "g"})
+    ours = fixreg.feols(fml, DATA, **{kind: "g"})
     compare_multi(ours, theirs)
     assert ours.tidy()["Sample"].astype(str).tolist() == theirs.tidy()["Sample"].astype(str).tolist()
 
@@ -237,7 +237,7 @@ def test_polars_input():
     pl = pytest.importorskip("polars")
     fml = "y ~ x1 + x2 | f1 + f2"
     theirs = pf.feols(fml, DATA, demeaner=TIGHT)
-    ours = fereg.feols(fml, pl.from_pandas(DATA))
+    ours = fixreg.feols(fml, pl.from_pandas(DATA))
     compare(ours, theirs)
 
 
@@ -251,16 +251,16 @@ def test_polars_input():
     ],
 )
 def test_summary_matches_pyfixest(fml, kw, capsys):
-    assert_same_summary(fereg.feols(fml, DATA, **kw), pf.feols(fml, DATA, demeaner=TIGHT, **kw), capsys)
+    assert_same_summary(fixreg.feols(fml, DATA, **kw), pf.feols(fml, DATA, demeaner=TIGHT, **kw), capsys)
 
 
 def test_etable_layout():
-    m1 = fereg.feols("y ~ x1 | f1", DATA)
-    m2 = fereg.feols("y ~ x1 + x2 | f1 + f2", DATA, vcov={"CRV1": "f1"})
-    t = fereg.etable([m1, m2])
+    m1 = fixreg.feols("y ~ x1 | f1", DATA)
+    m2 = fixreg.feols("y ~ x1 + x2 | f1 + f2", DATA, vcov={"CRV1": "f1"})
+    t = fixreg.etable([m1, m2])
     assert isinstance(t, pd.DataFrame)
     assert ("coef", "x1") in t.index and ("fe", "f2") in t.index and ("stats", "Observations") in t.index
     assert t.loc[("fe", "f2")].tolist() == ["-", "x"]
     assert t.loc[("stats", "Observations")].tolist() == [str(m1._N), str(m2._N)]
-    assert "\\begin{tabular}" in fereg.etable([m1, m2], type="tex")
-    assert "<table>" in fereg.etable([m1, m2], type="html")
+    assert "\\begin{tabular}" in fixreg.etable([m1, m2], type="tex")
+    assert "<table>" in fixreg.etable([m1, m2], type="html")

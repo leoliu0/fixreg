@@ -1,6 +1,6 @@
 """HC2/HC3, CRV3, Newey-West, Driscoll-Kraay and Conley variance matrices.
 
-Parity with pyfixest 0.60.0 where it has the estimator (computed live), and for fereg's
+Parity with pyfixest 0.60.0 where it has the estimator (computed live), and for fixreg's
 extensions with references built here: pyfixest with the fixed effects as explicit dummies
 (HC2/HC3 with fixed effects), leave-one-cluster-out refits with pyfixest (CRV3 for IV and
 logit, which pyfixest rejects or refits as Poisson), pyfixest's own post-hoc IV Newey-West (its
@@ -17,12 +17,12 @@ import pandas as pd
 import pytest
 from _parity import TIGHT, assert_same_summary, compare, make_data, pf
 
-import fereg
+import fixreg
 
 DATA = make_data()
 GLM_KW = {"iwls_tol": 1e-12, "iwls_maxiter": 200}
 # pyfixest computes its GLM variance from the IRLS weights at the start of its last iteration,
-# ~1e-7 from the optimum fereg uses (the existing GLM parity tolerance).
+# ~1e-7 from the optimum fixreg uses (the existing GLM parity tolerance).
 GLM_RTOL = 1e-6
 DATA_DIR = pathlib.Path(__file__).parent / "data"
 
@@ -81,11 +81,11 @@ HC_CASES = [
 def test_hc_no_fe(vcov, kw):
     fml = "y ~ x1 + x2 + x3"
     theirs = pf.feols(fml, DATA, vcov=vcov, **kw)
-    ours = fereg.feols(fml, DATA, vcov=vcov, **kw)
+    ours = fixreg.feols(fml, DATA, vcov=vcov, **kw)
     compare(ours, theirs, rtol=1e-8)
     assert (ours._vcov_type, ours._vcov_type_detail) == (theirs._vcov_type, theirs._vcov_type_detail) == ("hetero", vcov)
     # post hoc, from an iid fit
-    ours = fereg.feols(fml, DATA, **kw).vcov(vcov)
+    ours = fixreg.feols(fml, DATA, **kw).vcov(vcov)
     compare(ours, theirs, rtol=1e-8)
 
 
@@ -93,7 +93,7 @@ def test_hc_no_fe(vcov, kw):
 def test_hc_poisson_no_fe(vcov):
     fml = "y_pois ~ x1 + x2"
     theirs = pf.fepois(fml, DATA, vcov=vcov, **GLM_KW)
-    ours = fereg.fepois(fml, DATA, vcov=vcov, **GLM_KW)
+    ours = fixreg.fepois(fml, DATA, vcov=vcov, **GLM_KW)
     compare(ours, theirs, rtol=1e-8, se_rtol=GLM_RTOL)
 
 
@@ -107,29 +107,29 @@ HC_FE_CASES = [
 
 @pytest.mark.parametrize("vcov,fe,dummies,kw", HC_FE_CASES, ids=[f"{c[0]}{c[1]}|{c[3]}" for c in HC_FE_CASES])
 def test_hc_fe_extension_matches_dummies(vcov, fe, dummies, kw):
-    """fereg extension: HC2/HC3 with fixed effects = pyfixest with explicit dummies."""
+    """fixreg extension: HC2/HC3 with fixed effects = pyfixest with explicit dummies."""
     theirs = pf.feols(f"y ~ x1 + x2 {dummies}", DATA, vcov=vcov, **kw)
-    ours = fereg.feols(f"y ~ x1 + x2 {fe}", DATA, vcov=vcov, **kw)
+    ours = fixreg.feols(f"y ~ x1 + x2 {fe}", DATA, vcov=vcov, **kw)
     assert ours._N == theirs._N and ours._df_k == theirs._df_k and ours._df_t == theirs._df_t
     np.testing.assert_allclose(ours.coef().to_numpy(), theirs.coef()[["x1", "x2"]].to_numpy(), rtol=1e-8)
     np.testing.assert_allclose(ours._se, theirs.se()[["x1", "x2"]].to_numpy(), rtol=1e-8)
     assert ours._vcov_type_detail == vcov
     # post hoc
-    np.testing.assert_allclose(fereg.feols(f"y ~ x1 + x2 {fe}", DATA, **kw).vcov(vcov)._se, ours._se, rtol=1e-12)
+    np.testing.assert_allclose(fixreg.feols(f"y ~ x1 + x2 {fe}", DATA, **kw).vcov(vcov)._se, ours._se, rtol=1e-12)
 
 
 def test_hc_fe_extension_poisson():
     theirs = pf.fepois("y_pois ~ x1 + x2 + C(f3) + C(h)", DATA, vcov="HC3", **GLM_KW)
-    ours = fereg.fepois("y_pois ~ x1 + x2 | f3 + h", DATA, vcov="HC3", **GLM_KW)
+    ours = fixreg.fepois("y_pois ~ x1 + x2 | f3 + h", DATA, vcov="HC3", **GLM_KW)
     np.testing.assert_allclose(ours._se, theirs.se()[["x1", "x2"]].to_numpy(), rtol=GLM_RTOL)
 
 
 def test_hc_iv_is_an_error():
     msg = "HC2 and HC3 inference types are not supported for IV regressions."
-    with pytest.raises(fereg.VcovTypeNotSupportedError, match=msg):
-        fereg.feols("y_iv ~ x1 | f1 | e1 ~ z1", DATA, vcov="HC2")
-    m = fereg.feols("y_iv ~ x1 | f1 | e1 ~ z1", DATA)
-    with pytest.raises(fereg.VcovTypeNotSupportedError, match=msg):
+    with pytest.raises(fixreg.VcovTypeNotSupportedError, match=msg):
+        fixreg.feols("y_iv ~ x1 | f1 | e1 ~ z1", DATA, vcov="HC2")
+    m = fixreg.feols("y_iv ~ x1 | f1 | e1 ~ z1", DATA)
+    with pytest.raises(fixreg.VcovTypeNotSupportedError, match=msg):
         m.vcov("HC3")
 
 
@@ -158,17 +158,17 @@ CRV3_FAST = [
 @pytest.mark.parametrize("fml,vcov,kw", CRV3_FAST, ids=[f"{c[0]}|{c[1]}|{c[2]}" for c in CRV3_FAST])
 def test_crv3_ols_no_fe(fml, vcov, kw):
     theirs = pf.feols(fml, DATA, vcov=vcov, **kw)
-    ours = fereg.feols(fml, DATA, vcov=vcov, **kw)
+    ours = fixreg.feols(fml, DATA, vcov=vcov, **kw)
     compare(ours, theirs, rtol=1e-8)
     assert_vcov(ours, theirs, 1e-8)
     assert (ours._vcov_type, ours._vcov_type_detail, ours._clustervar) == ("CRV", "CRV3", theirs._clustervar)
     # post hoc: re-estimation
-    assert_vcov(fereg.feols(fml, DATA, **kw).vcov(vcov), theirs, 1e-8)
+    assert_vcov(fixreg.feols(fml, DATA, **kw).vcov(vcov), theirs, 1e-8)
 
 
 def test_crv3_ols_fe():
     fml = "y ~ x1 + x2 | f1 + f3"
-    ours = fereg.feols(fml, DATA, vcov={"CRV3": "cl"})
+    ours = fixreg.feols(fml, DATA, vcov={"CRV3": "cl"})
     # pyfixest's own (its refits use pyfixest's default tolerances)
     theirs = pf.feols(fml, DATA, vcov={"CRV3": "cl"}, demeaner=TIGHT)
     compare(ours, theirs, rtol=1e-8)
@@ -176,12 +176,12 @@ def test_crv3_ols_fe():
     crv1 = pf.feols(fml, DATA, vcov={"CRV1": "cl"}, demeaner=TIGHT)
     ref = crv3_reference(pf.feols, fml, crv1._data, "cl", crv1._beta_hat, crv1._ssc[0], demeaner=TIGHT)
     np.testing.assert_allclose(ours._vcov, ref, rtol=1e-8)
-    np.testing.assert_allclose(fereg.feols(fml, DATA).vcov({"CRV3": "cl"})._vcov, ours._vcov, rtol=1e-12)
+    np.testing.assert_allclose(fixreg.feols(fml, DATA).vcov({"CRV3": "cl"})._vcov, ours._vcov, rtol=1e-12)
 
 
 def test_crv3_poisson():
     fml = "y_pois ~ x1 + x2 | f3"
-    ours = fereg.fepois(fml, DATA, vcov={"CRV3": "cl"}, **GLM_KW)
+    ours = fixreg.fepois(fml, DATA, vcov={"CRV3": "cl"}, **GLM_KW)
     theirs = pf.fepois(fml, DATA, vcov={"CRV3": "cl"}, demeaner=TIGHT, **GLM_KW)
     compare(ours, theirs, rtol=1e-8, se_rtol=1e-7)
     crv1 = pf.fepois(fml, DATA, vcov={"CRV1": "cl"}, demeaner=TIGHT, **GLM_KW)
@@ -192,7 +192,7 @@ def test_crv3_poisson():
 def test_crv3_logit_extension():
     """Logit refits are logit fits (pyfixest refits a Poisson model)."""
     fml = "y_bin ~ x1 + x2 | f3"
-    ours = fereg.feglm(fml, DATA, family="logit", vcov={"CRV3": "cl"}, **GLM_KW)
+    ours = fixreg.feglm(fml, DATA, family="logit", vcov={"CRV3": "cl"}, **GLM_KW)
     crv1 = pf.feglm(fml, DATA, family="logit", vcov={"CRV1": "cl"}, demeaner=TIGHT, **GLM_KW)
     np.testing.assert_allclose(ours._beta_hat, crv1._beta_hat, rtol=1e-8)
 
@@ -206,12 +206,12 @@ def test_crv3_logit_extension():
 
 def test_crv3_iv_extension():
     fml = "y_iv ~ x1 | f3 | e1 ~ z1 + z2"
-    ours = fereg.feols(fml, DATA, vcov={"CRV3": "cl"})
+    ours = fixreg.feols(fml, DATA, vcov={"CRV3": "cl"})
     crv1 = pf.feols(fml, DATA, vcov={"CRV1": "cl"}, demeaner=TIGHT)
     np.testing.assert_allclose(ours._beta_hat, crv1._beta_hat, rtol=1e-8)
     ref = crv3_reference(pf.feols, fml, crv1._data, "cl", crv1._beta_hat, crv1._ssc[0], demeaner=TIGHT)
     np.testing.assert_allclose(ours._vcov, ref, rtol=1e-8)
-    np.testing.assert_allclose(fereg.feols(fml, DATA).vcov({"CRV3": "cl"})._vcov, ours._vcov, rtol=1e-12)
+    np.testing.assert_allclose(fixreg.feols(fml, DATA).vcov({"CRV3": "cl"})._vcov, ours._vcov, rtol=1e-12)
 
 
 # --------------------------------------------------------------------------- Newey-West / Driscoll-Kraay
@@ -232,37 +232,37 @@ HAC_CASES = [
 @pytest.mark.parametrize("fml,vcov,vkw,kw", HAC_CASES, ids=[f"{c[0]}|{c[1]}|{c[2]}|{c[3]}" for c in HAC_CASES])
 def test_hac_ols(fml, vcov, vkw, kw):
     theirs = pf.feols(fml, PANEL, vcov=vcov, vcov_kwargs=vkw, demeaner=TIGHT, **kw)
-    ours = fereg.feols(fml, PANEL, vcov=vcov, vcov_kwargs=vkw, **kw)
+    ours = fixreg.feols(fml, PANEL, vcov=vcov, vcov_kwargs=vkw, **kw)
     compare(ours, theirs, rtol=1e-8)
     assert (ours._vcov_type, ours._vcov_type_detail) == (theirs._vcov_type, theirs._vcov_type_detail) == ("HAC", vcov)
     assert (ours._lag, ours._time_id, ours._panel_id) == (theirs._lag, theirs._time_id, theirs._panel_id)
     assert ours._vcov_lag == vkw.get("lag", int(np.floor(PANEL.year.nunique() ** 0.25)))
     # post hoc
-    compare(fereg.feols(fml, PANEL, **kw).vcov(vcov, vcov_kwargs=vkw), theirs, rtol=1e-8)
+    compare(fixreg.feols(fml, PANEL, **kw).vcov(vcov, vcov_kwargs=vkw), theirs, rtol=1e-8)
 
 
 def test_nw_time_series():
     theirs = pf.feols("y ~ x1 + x2", TS, vcov="NW", vcov_kwargs={"time_id": "year", "lag": 2})
-    ours = fereg.feols("y ~ x1 + x2", TS, vcov="NW", vcov_kwargs={"time_id": "year", "lag": 2})
+    ours = fixreg.feols("y ~ x1 + x2", TS, vcov="NW", vcov_kwargs={"time_id": "year", "lag": 2})
     compare(ours, theirs, rtol=1e-8)
     msg = "We have not yet implemented the default Newey-West HAC lag"
     with pytest.raises(ValueError, match=msg):
-        fereg.feols("y ~ x1 + x2", TS, vcov="NW", vcov_kwargs={"time_id": "year"})
+        fixreg.feols("y ~ x1 + x2", TS, vcov="NW", vcov_kwargs={"time_id": "year"})
     with pytest.raises(ValueError, match=msg):
-        fereg.feols("y ~ x1 + x2", TS).vcov("NW", vcov_kwargs={"time_id": "year"})
+        fixreg.feols("y ~ x1 + x2", TS).vcov("NW", vcov_kwargs={"time_id": "year"})
     with pytest.raises(ValueError, match="There are duplicate time periods in the data"):
-        fereg.feols("y ~ x1", PANEL, vcov="NW", vcov_kwargs={"time_id": "year", "lag": 1})
+        fixreg.feols("y ~ x1", PANEL, vcov="NW", vcov_kwargs={"time_id": "year", "lag": 1})
 
 
 @pytest.mark.parametrize("vcov", ["NW", "DK"])
 def test_hac_glm(vcov):
     fml = "y_pois ~ x1 + x2 | unit"
     theirs = pf.fepois(fml, PANEL, vcov=vcov, vcov_kwargs=HAC, demeaner=TIGHT, **GLM_KW)
-    ours = fereg.fepois(fml, PANEL, vcov=vcov, vcov_kwargs=HAC, **GLM_KW)
+    ours = fixreg.fepois(fml, PANEL, vcov=vcov, vcov_kwargs=HAC, **GLM_KW)
     compare(ours, theirs, rtol=1e-8, se_rtol=GLM_RTOL)
     fml = "y_bin ~ x1 + x2"
     theirs = pf.feglm(fml, PANEL, family="logit", vcov=vcov, vcov_kwargs=HAC, **GLM_KW)
-    ours = fereg.feglm(fml, PANEL, family="logit", vcov=vcov, vcov_kwargs=HAC, **GLM_KW)
+    ours = fixreg.feglm(fml, PANEL, family="logit", vcov=vcov, vcov_kwargs=HAC, **GLM_KW)
     compare(ours, theirs, rtol=1e-8, se_rtol=GLM_RTOL)
 
 
@@ -271,9 +271,9 @@ def test_hac_iv(vcov, vkw):
     """pyfixest's IV Newey-West works post hoc only (at estimation its first stage fails)."""
     fml = "y_iv ~ x1 | unit | e1 ~ z1 + z2"
     theirs = pf.feols(fml, PANEL, demeaner=TIGHT).vcov(vcov, vcov_kwargs=vkw)
-    ours = fereg.feols(fml, PANEL, vcov=vcov, vcov_kwargs=vkw)
+    ours = fixreg.feols(fml, PANEL, vcov=vcov, vcov_kwargs=vkw)
     compare(ours, theirs, rtol=1e-8)
-    compare(fereg.feols(fml, PANEL).vcov(vcov, vcov_kwargs=vkw), theirs, rtol=1e-8)
+    compare(fixreg.feols(fml, PANEL).vcov(vcov, vcov_kwargs=vkw), theirs, rtol=1e-8)
     # the first stage is fitted with the same estimator
     fs = ours._model_1st_stage
     assert fs._vcov_type_detail == vcov
@@ -284,7 +284,7 @@ def test_hac_iv(vcov, vkw):
 def test_hac_multi():
     fml = "y ~ csw(x1, x2) | unit"
     theirs = pf.feols(fml, PANEL, vcov="NW", vcov_kwargs=HAC, demeaner=TIGHT)
-    ours = fereg.feols(fml, PANEL, vcov="NW", vcov_kwargs=HAC)
+    ours = fixreg.feols(fml, PANEL, vcov="NW", vcov_kwargs=HAC)
     for a, b in zip(ours.to_list(), theirs.to_list()):
         compare(a, b, rtol=1e-8)
     theirs.vcov("DK", vcov_kwargs={**HAC, "lag": 1})
@@ -299,33 +299,33 @@ def test_hac_multi():
 
 
 def test_dk_without_panel_extension():
-    """pyfixest needs panel_id for DK (only for its duplicate check); fereg does not."""
+    """pyfixest needs panel_id for DK (only for its duplicate check); fixreg does not."""
     fml = "y ~ x1 + x2"
-    with_panel = fereg.feols(fml, PANEL, vcov="DK", vcov_kwargs=HAC)
-    without = fereg.feols(fml, PANEL, vcov="DK", vcov_kwargs={"time_id": "year"})
+    with_panel = fixreg.feols(fml, PANEL, vcov="DK", vcov_kwargs=HAC)
+    without = fixreg.feols(fml, PANEL, vcov="DK", vcov_kwargs={"time_id": "year"})
     np.testing.assert_allclose(without._vcov, with_panel._vcov, rtol=1e-13)
 
 
 def test_hac_input_errors():
     with pytest.raises(ValueError, match="Missing required 'time_id' for NW/DK vcov"):
-        fereg.feols("y ~ x1", PANEL, vcov="NW", vcov_kwargs={"panel_id": "unit"})
+        fixreg.feols("y ~ x1", PANEL, vcov="NW", vcov_kwargs={"panel_id": "unit"})
     with pytest.raises(ValueError, match="Missing required 'time_id' for NW/DK vcov"):
-        fereg.feols("y ~ x1", PANEL, vcov="DK")
+        fixreg.feols("y ~ x1", PANEL, vcov="DK")
     with pytest.raises(ValueError, match="The time variable must be numeric or date"):
-        fereg.feols("y ~ x1", PANEL.assign(year=PANEL.year.astype(str)), vcov="NW", vcov_kwargs=HAC)
+        fixreg.feols("y ~ x1", PANEL.assign(year=PANEL.year.astype(str)), vcov="NW", vcov_kwargs=HAC)
     with pytest.raises(ValueError, match="The variable 'period' is not in the data."):
-        fereg.feols("y ~ x1", PANEL, vcov="NW", vcov_kwargs={"time_id": "period"})
+        fixreg.feols("y ~ x1", PANEL, vcov="NW", vcov_kwargs={"time_id": "period"})
     with pytest.raises(ValueError, match="integer values for 'lag'"):
-        fereg.feols("y ~ x1", PANEL, vcov="NW", vcov_kwargs={**HAC, "lag": 1.5})
+        fixreg.feols("y ~ x1", PANEL, vcov="NW", vcov_kwargs={**HAC, "lag": 1.5})
     with pytest.raises(ValueError, match="must be a dictionary with keys 'lag', 'time_id', or 'panel_id'"):
-        fereg.feols("y ~ x1", PANEL, vcov="NW", vcov_kwargs={**HAC, "is_sorted": True})
+        fixreg.feols("y ~ x1", PANEL, vcov="NW", vcov_kwargs={**HAC, "is_sorted": True})
     with pytest.raises(ValueError, match="duplicate time periods for the same panel id"):
-        fereg.feols("y ~ x1", PANEL, vcov="NW", vcov_kwargs={"time_id": "year", "panel_id": "cl"})
+        fixreg.feols("y ~ x1", PANEL, vcov="NW", vcov_kwargs={"time_id": "year", "panel_id": "cl"})
     na = PANEL.copy()
     na.loc[5, "year"] = np.nan
     with pytest.raises(ValueError, match="missing values in the time variable year"):
-        fereg.feols("y ~ x1", na, vcov="NW", vcov_kwargs=HAC)
-    m = fereg.feols("y ~ x1", na)
+        fixreg.feols("y ~ x1", na, vcov="NW", vcov_kwargs=HAC)
+    m = fixreg.feols("y ~ x1", na)
     with pytest.raises(ValueError, match="year"):
         m.vcov("DK", vcov_kwargs=HAC)
 
@@ -348,10 +348,10 @@ CONLEY_CASES = {
 
 def _conley_fit(model, fml, **kw):
     if model == "ols":
-        return fereg.feols(fml, CONLEY, **kw)
+        return fixreg.feols(fml, CONLEY, **kw)
     if model == "poisson":
-        return fereg.fepois(fml, CONLEY, **GLM_KW, **kw)
-    return fereg.feglm(fml, CONLEY, family="logit", **GLM_KW, **kw)
+        return fixreg.fepois(fml, CONLEY, **GLM_KW, **kw)
+    return fixreg.feglm(fml, CONLEY, family="logit", **GLM_KW, **kw)
 
 
 @pytest.mark.parametrize("case", list(CONLEY_CASES))
@@ -373,15 +373,15 @@ def test_conley_matches_fixest(case):
 
 def test_conley_input_errors():
     with pytest.raises(ValueError, match="'lat' and 'lon'|latitude and longitude"):
-        fereg.feols("y ~ x1", CONLEY, vcov="conley", vcov_kwargs={"lat": "lat"})
+        fixreg.feols("y ~ x1", CONLEY, vcov="conley", vcov_kwargs={"lat": "lat"})
     with pytest.raises(ValueError, match="'cutoff'"):
-        fereg.feols("y ~ x1", CONLEY, vcov="conley", vcov_kwargs={"lat": "lat", "lon": "lon", "cutoff": "10.5km"})
+        fixreg.feols("y ~ x1", CONLEY, vcov="conley", vcov_kwargs={"lat": "lat", "lon": "lon", "cutoff": "10.5km"})
     with pytest.raises(ValueError, match="distance"):
-        fereg.feols("y ~ x1", CONLEY, vcov="conley", vcov_kwargs={"lat": "lat", "lon": "lon", "distance": "euclid"})
+        fixreg.feols("y ~ x1", CONLEY, vcov="conley", vcov_kwargs={"lat": "lat", "lon": "lon", "distance": "euclid"})
     na = CONLEY.copy()
     na.loc[3, "lat"] = np.nan
     with pytest.raises(ValueError, match="latitude"):
-        fereg.feols("y ~ x1", na, vcov="conley", vcov_kwargs={"lat": "lat", "lon": "lon", "cutoff": 100})
+        fixreg.feols("y ~ x1", na, vcov="conley", vcov_kwargs={"lat": "lat", "lon": "lon", "cutoff": 100})
 
 
 # --------------------------------------------------------------------------- display
@@ -395,13 +395,13 @@ def test_conley_input_errors():
 def test_summary_inference_line(vcov, vkw, data, capsys):
     fml = "y ~ x1 + x2"
     theirs = pf.feols(fml, data, vcov=vcov, vcov_kwargs=vkw)
-    ours = fereg.feols(fml, data, vcov=vcov, vcov_kwargs=vkw)
+    ours = fixreg.feols(fml, data, vcov=vcov, vcov_kwargs=vkw)
     assert_same_summary(ours, theirs, capsys)
 
 
 def test_etable_se_type():
-    m1 = fereg.feols("y ~ x1", PANEL, vcov="NW", vcov_kwargs=HAC)
-    m2 = fereg.feols("y ~ x1", PANEL, vcov={"CRV3": "unit"})
-    m3 = fereg.feols("y ~ x1", CONLEY, vcov="conley", vcov_kwargs={"lat": "lat", "lon": "lon", "cutoff": 100})
-    t = fereg.etable([m1, m2, m3])
+    m1 = fixreg.feols("y ~ x1", PANEL, vcov="NW", vcov_kwargs=HAC)
+    m2 = fixreg.feols("y ~ x1", PANEL, vcov={"CRV3": "unit"})
+    m3 = fixreg.feols("y ~ x1", CONLEY, vcov="conley", vcov_kwargs={"lat": "lat", "lon": "lon", "cutoff": 100})
+    t = fixreg.etable([m1, m2, m3])
     assert t.loc[("stats", "S.E. type")].tolist() == ["NW", "by: unit", "conley"]

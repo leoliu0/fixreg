@@ -8,14 +8,14 @@ import numpy as np
 import pytest
 from _parity import TIGHT, assert_same_summary, compare, make_data, pf
 
-import fereg
+import fixreg
 
 DATA = make_data()
 
 
 def test_iv_summary_matches_pyfixest(capsys):
     fml = "y_iv ~ x1 | f1 + f2 | e1 ~ z1 + z2"
-    assert_same_summary(fereg.feols(fml, DATA), pf.feols(fml, DATA, demeaner=TIGHT), capsys)
+    assert_same_summary(fixreg.feols(fml, DATA), pf.feols(fml, DATA, demeaner=TIGHT), capsys)
 
 
 IV_CASES = [
@@ -32,8 +32,8 @@ IV_CASES = [
 @pytest.mark.parametrize("fml,vcov", IV_CASES, ids=[f"{c[0]}|{c[1]}" for c in IV_CASES])
 def test_iv_parity(fml, vcov):
     theirs = pf.feols(fml, DATA, vcov=vcov, demeaner=TIGHT)
-    ours = fereg.feols(fml, DATA, vcov=vcov)
-    assert isinstance(ours, fereg.Feiv)
+    ours = fixreg.feols(fml, DATA, vcov=vcov)
+    assert isinstance(ours, fixreg.Feiv)
     compare(ours, theirs)
     np.testing.assert_allclose(ours.resid(), theirs.resid(), rtol=1e-7, atol=1e-9)
 
@@ -41,14 +41,14 @@ def test_iv_parity(fml, vcov):
 def test_iv_weighted():
     fml = "y_iv ~ x1 | f1 + f2 | e1 ~ z1 + z2"
     theirs = pf.feols(fml, DATA, weights="w", vcov="hetero", demeaner=TIGHT)
-    ours = fereg.feols(fml, DATA, weights="w", vcov="hetero")
+    ours = fixreg.feols(fml, DATA, weights="w", vcov="hetero")
     compare(ours, theirs)
 
 
 def test_iv_first_stage():
     fml = "y_iv ~ x1 | f1 + f2 | e1 ~ z1 + z2"
     theirs = pf.feols(fml, DATA, vcov={"CRV1": "cl"}, demeaner=TIGHT)
-    ours = fereg.feols(fml, DATA, vcov={"CRV1": "cl"})
+    ours = fixreg.feols(fml, DATA, vcov={"CRV1": "cl"})
     compare(ours._model_1st_stage, theirs._model_1st_stage)
     np.testing.assert_allclose(ours._f_stat_1st_stage, theirs._f_stat_1st_stage, rtol=1e-7)
     np.testing.assert_allclose(ours._p_value_1st_stage, theirs._p_value_1st_stage, rtol=1e-6, atol=1e-300)
@@ -78,7 +78,7 @@ def test_two_endogenous_vs_fixest(tmp_path):
     if run.returncode != 0:
         pytest.skip(f"fixest unavailable: {run.stderr[-300:]}")
     ref = json.loads(run.stdout)
-    ours = fereg.feols("y_iv ~ x1 | f1 + f2 | e1 + e2 ~ z1 + z2 + x3", DATA)
+    ours = fixreg.feols("y_iv ~ x1 | f1 + f2 | e1 + e2 ~ z1 + z2 + x3", DATA)
     names = [n.removeprefix("fit_") for n in ref["names"]]
     assert sorted(names) == sorted(ours._coefnames)
     assert ours._N == ref["nobs"]
