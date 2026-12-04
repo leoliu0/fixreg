@@ -102,6 +102,8 @@ def _build(
 
 
 def _se_type(m) -> str:
+    if m._vcov_spec.kind == "bootstrap":
+        return "bootstrap: " + "+".join(m._clustervar) if m._clustervar else "bootstrap"
     if m._is_clustered:
         return "by: " + "+".join(m._clustervar)
     return m._vcov_type_detail

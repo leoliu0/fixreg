@@ -125,6 +125,7 @@ program Estimate, eclass
 	}
 	if ("`compact'" != "") di as text "(fereg: option compact ignored)"
 
+	local raw_diopts `"`options'"'
 	_get_diopts diopts options, `options'
 	if (`"`options'"' != "") {
 		di as err `"option `options' not allowed"'
@@ -228,10 +229,17 @@ program Estimate, eclass
 		}
 		local vce cluster `cluster'
 	}
-	_rf_parse_vce, vce(`vce') weighttype(`weight')
+	_rf_parse_vce, vce(`vce') weighttype(`weight') diopts(`raw_diopts')
 	local vcetype `s(vcetype)'
 	local clustervars `s(clustervars)'
 	local num_clusters `s(num_clusters)'
+	local stratavars `s(stratavars)'
+	local base_stratavars `s(base_stratavars)'
+	local bs_reps `s(bs_reps)'
+	local bs_seed `s(bs_seed)'
+	local bs_level `s(bs_level)'
+	local cmd_level `s(cmd_level)'
+	if ("`vcetype'" == "bootstrap" & `"`cmd_level'"' == "") local diopts `diopts' level(`bs_level')
 	local dkraay_bw `s(dkraay_bw)'
 	local conley_lat `s(conley_lat)'
 	local conley_lon `s(conley_lon)'
@@ -274,6 +282,10 @@ program Estimate, eclass
 	local base_clustervars : list uniq base_clustervars
 
 	if (`"`wildboot'"' != "") {
+		if ("`vcetype'" == "bootstrap") {
+			di as err "wildboot() cannot be combined with vce(bootstrap)"
+			exit 198
+		}
 		if ("`vcetype'" == "conley" | "`vcetype'" == "dkraay" | `hac') {
 			di as err "wildboot() is not supported with dkraay, conley, or kernel/HAC variances"
 			exit 198
@@ -357,10 +369,10 @@ program Estimate, eclass
 	if ("`rf_markvars'" != "") markout `touse' `rf_markvars'
 	local nmodel : word count `modelvars'
 
-	* Factor variables sent to the plugin: absorbed factors first, then cluster-only variables,
+	* Factor variables sent to the plugin: absorbed factors first, then cluster/strata variables,
 	* then the tsset time and panel variables of the time-series variances
 	local factors `absfactors'
-	foreach v in `base_clustervars' `tvar' `ivar' `wb_bc_vars' {
+	foreach v in `base_clustervars' `base_stratavars' `tvar' `ivar' `wb_bc_vars' {
 		if (!`: list v in factors') local factors `factors' `v'
 	}
 	local nfac : word count `factors'
@@ -413,11 +425,12 @@ program Estimate, eclass
 		}
 	}
 
-	* variance-estimator keys (cluster dimensions, time variables, kernel, Conley)
+	* variance-estimator keys (cluster dimensions, time variables, kernel, Conley, bootstrap)
 	_rf_vce_args, factors(`factors') vcetype(`vcetype') clustervars(`clustervars') tvar(`tvar') ivar(`ivar') ///
 		tdelta(`tdelta') dkraay_bw(`dkraay_bw') hac(`hac') kernelkey(`hac_kernelkey') bw(`hac_bw') ///
 		kiefer(`hac_kiefer') psd(`hac_psd') lat(`conley_lat') lon(`conley_lon') cutoff(`conley_cutoff') ///
-		pixel(`conley_pixel') distance(`conley_distance')
+		pixel(`conley_pixel') distance(`conley_distance') stratavars(`stratavars') bsreps(`bs_reps') ///
+		bsseed(`bs_seed') bslevel(`bs_level')
 
 	* Keys common to prepare and ols (every key=value is quoted: see protocol)
 	local common `""threads=`threads'" "verbose=`plugin_verbose'""'
@@ -553,6 +566,12 @@ program Estimate, eclass
 		matrix `cdev' = J(1, `nendog', .)
 		matrix `doft' = J(`num_slots', 5, 0)
 		local matargs `""b=`b'" "V=`V'" "doft=`doft'" "S=`S'" "W=`W'" "ccev=`ccev'" "cdev=`cdev'""'
+		if ("`vcetype'" == "bootstrap") {
+			tempname bs_b bs_bias bs_se bs_z0 bs_reps_m bs_cin bs_cip bs_cib
+			local bs_mats `bs_b' `bs_bias' `bs_se' `bs_z0' `bs_reps_m' `bs_cin' `bs_cip' `bs_cib'
+			BootMatArgs "`bs_mats'" `K_all'
+			local matargs `"`matargs' `s(args)'"'
+		}
 		if ("`first'`ffirst'" != "") {
 			matrix `firstm' = J(21, `nendog', .)
 			local matargs `"`matargs' "firstm=`firstm'""'
@@ -672,6 +691,11 @@ program Estimate, eclass
 			local vcestr conley
 			local vcetype_e Conley
 		}
+		if ("`vcetype'" == "bootstrap") {
+			local hacV
+			local vcestr bootstrap
+			local vcetype_e Bootstrap
+		}
 
 		* First-stage regressions: posted and stored as _fereg_<endog> before the main results
 		local firsteqs
@@ -734,14 +758,23 @@ program Estimate, eclass
 		ereturn clear
 		* no buildfvinfo: ivreghdfe builds it only without partialling out, and absorb always
 		* partials out (ivreghdfe l.1929-1932)
-		ereturn post `b' `V', esample(`touse') depname(`depvar') obs(`N') dof(`df_r')
-
-		* Scalars computed by the plugin (names = ivreghdfe e() names)
-		foreach s in N df_r df_m sdofminus dofminus center partial_ct partialcons cons nocollin ///
-			inexog_ct exexog_ct endog_ct r2 r2u r2c r2_a rmse rss mss yy yyc ll F Fp Fdf1 Fdf2 ///
-			condxx condzz rankxx rankzz rankS rankV j jdf jp sargan sargandf sarganp ///
-			N_clust N_clust1 N_clust2 idstat iddf idp cd cdf widstat rkf ///
-			arf arfp archi2 archi2p ardf ardf_r sstat sstatp sstatdf df_a df_a_initial df_a_redundant df_a_nested {
+		if ("`vcetype'" == "bootstrap") {
+			ereturn post `b' `V', esample(`touse') depname(`depvar') obs(`N')
+			local iv_scalars N df_m sdofminus dofminus center partial_ct partialcons cons nocollin ///
+				inexog_ct exexog_ct endog_ct r2 r2u r2c r2_a rmse rss mss yy yyc ll chi2 p chi2df ///
+				condxx condzz rankxx rankzz rankS rankV j jdf jp sargan sargandf sarganp ///
+				N_clust N_clust1 N_clust2 idstat iddf idp cd cdf widstat rkf ///
+				arf arfp archi2 archi2p ardf ardf_r sstat sstatp sstatdf df_a df_a_initial df_a_redundant df_a_nested
+		}
+		else {
+			ereturn post `b' `V', esample(`touse') depname(`depvar') obs(`N') dof(`df_r')
+			local iv_scalars N df_r df_m sdofminus dofminus center partial_ct partialcons cons nocollin ///
+				inexog_ct exexog_ct endog_ct r2 r2u r2c r2_a rmse rss mss yy yyc ll F Fp Fdf1 Fdf2 ///
+				condxx condzz rankxx rankzz rankS rankV j jdf jp sargan sargandf sarganp ///
+				N_clust N_clust1 N_clust2 idstat iddf idp cd cdf widstat rkf ///
+				arf arfp archi2 archi2p ardf ardf_r sstat sstatp sstatdf df_a df_a_initial df_a_redundant df_a_nested
+		}
+		foreach s of local iv_scalars {
 			PostScalar `s'
 		}
 		ereturn scalar N_hdfe = `G'
@@ -789,6 +822,10 @@ program Estimate, eclass
 		if (`"`hacV2'"' != "") ereturn local hacsubtitleV2 "`hacV2'"
 		if ("`vcestr'" != "") ereturn local vce `vcestr'
 		if ("`vcetype_e'" != "") ereturn local vcetype `vcetype_e'
+		if ("`vcetype'" == "bootstrap") {
+			ereturn local chi2type "Wald"
+			ereturn local estat_cmd fereg_estat
+		}
 		if (`iv_ncl' > 0) {
 			ereturn local clustvar `iv_clustvar'
 			if (`iv_ncl' == 2) {
@@ -860,6 +897,11 @@ program Estimate, eclass
 
 		PostTail, doft(`doft') nslots(`num_slots') dofrows(`dof_rownames') fevars(`fevars') ///
 			felabels(`fevar_labels') groupvar(`groupvar') intercepts(`intercepts') ivars(`all_ivars')
+		if ("`vcetype'" == "bootstrap") {
+			_rf_bs_post, b_bs(`bs_b') bias(`bs_bias') se(`bs_se') z0(`bs_z0') reps(`bs_reps_m') ///
+				cin(`bs_cin') cip(`bs_cip') cib(`bs_cib') mask("`endog_mask' `mask'") ///
+				kfull(`: word count `colnames'') kall(`K_all') repcons(0) strata(`stratavars') seed(`bs_seed')
+		}
 		if (`"`wildboot'"' != "") {
 			_rf_wb_post, level(`wb_level') bootcluster(`wb_bootcluster') cimat(`wb_cimat') savet(`wb_savet') ///
 				method(`_rf_wb_method') boottype(`_rf_wb_boottype') weights(`_rf_wb_weights') ///
@@ -878,6 +920,14 @@ program Estimate, eclass
 		matrix `b' = J(1, `K_all', 0)
 		matrix `V' = J(`K_all', `K_all', 0)
 		local matargs `"`matargs' "b=`b'" "V=`V'""'
+	}
+	if ("`vcetype'" == "bootstrap") {
+		tempname bs_b bs_bias bs_se bs_z0 bs_reps_m bs_cin bs_cip bs_cib
+		local bs_mats `bs_b' `bs_bias' `bs_se' `bs_z0' `bs_reps_m' `bs_cin' `bs_cip' `bs_cib'
+		if (`K_all' > 0) {
+			BootMatArgs "`bs_mats'" `K_all'
+			local matargs `"`matargs' `s(args)'"'
+		}
 	}
 	matrix `doft' = J(`num_slots', 5, 0)
 	local tolstr = strtrim(string(`tolerance', "%21.17g"))
@@ -980,14 +1030,22 @@ program Estimate, eclass
 		matrix colnames `V' = `colnames'
 		matrix rownames `V' = `colnames'
 		_ms_findomitted `b' `V'
-		ereturn post `b' `V', esample(`touse') buildfvinfo depname(`depvar') obs(`N') dof(`df_r')
+		if ("`vcetype'" == "bootstrap") ereturn post `b' `V', esample(`touse') buildfvinfo depname(`depvar') obs(`N')
+		else ereturn post `b' `V', esample(`touse') buildfvinfo depname(`depvar') obs(`N') dof(`df_r')
 	}
 	else {
-		ereturn post, esample(`touse') buildfvinfo depname(`depvar') obs(`N') dof(`df_r')
+		if ("`vcetype'" == "bootstrap") ereturn post, esample(`touse') buildfvinfo depname(`depvar') obs(`N')
+		else ereturn post, esample(`touse') buildfvinfo depname(`depvar') obs(`N') dof(`df_r')
 	}
 
 	* Scalars computed by the plugin (names = reghdfe e() names)
-	foreach s in N rank df_r df_m tss tss_within rss mss rmse F ll ll_0 r2 r2_within r2_a r2_a_within ic converged {
+	if ("`vcetype'" == "bootstrap") {
+		local ols_scalars N rank df_m tss tss_within rss mss rmse chi2 p ll ll_0 r2 r2_within r2_a r2_a_within ic converged
+	}
+	else {
+		local ols_scalars N rank df_r df_m tss tss_within rss mss rmse F ll ll_0 r2 r2_within r2_a r2_a_within ic converged
+	}
+	foreach s of local ols_scalars {
 		PostScalar `s'
 	}
 	capture confirm scalar __rf_sumweights
@@ -1009,8 +1067,10 @@ program Estimate, eclass
 			ereturn local clustvar`i' `cv'
 		}
 		ereturn local clustvar `post_clusters'
-		ereturn local title3 "Statistics robust to heteroskedasticity"
-		if ("`vcetype'" == "dkraay") ereturn local title4 "and autocorrelation (Driscoll-Kraay)"
+		if ("`vcetype'" != "bootstrap") {
+			ereturn local title3 "Statistics robust to heteroskedasticity"
+			if ("`vcetype'" == "dkraay") ereturn local title4 "and autocorrelation (Driscoll-Kraay)"
+		}
 	}
 	ereturn scalar N_hdfe = `G'
 	ereturn scalar N_hdfe_extended = `num_slots'
@@ -1054,7 +1114,11 @@ program Estimate, eclass
 		if inlist("`vcetype'", "hc2", "hc3") ereturn local vcetype = "Robust " + upper("`vcetype'")
 		if ("`vcetype'" == "crv3") ereturn local vcetype CRV3
 		if ("`vcetype'" == "conley") ereturn local vcetype Conley
-		ereturn local vce = cond("`vcetype'" == "unadjusted", "ols", "`vcetype'")
+		if ("`vcetype'" == "bootstrap") {
+			ereturn local vcetype Bootstrap
+			ereturn local chi2type "Wald"
+		}
+		else ereturn local vce = cond("`vcetype'" == "unadjusted", "ols", "`vcetype'")
 	}
 	if ("`vcetype'" == "dkraay") PostScalar dkraay_bw
 	if ("`vcetype'" == "conley") _rf_conley_post, lat(`conley_lat') lon(`conley_lon') pixel(`conley_pixel') distance(`conley_distance')
@@ -1072,6 +1136,15 @@ program Estimate, eclass
 
 	PostTail, doft(`doft') nslots(`num_slots') dofrows(`dof_rownames') fevars(`fevars') ///
 		felabels(`fevar_labels') groupvar(`groupvar') intercepts(`intercepts') ivars(`all_ivars')
+	if ("`vcetype'" == "bootstrap") {
+		local bs_opts strata(`stratavars') seed(`bs_seed')
+		if (`K_full' > 0) {
+			local bs_opts b_bs(`bs_b') bias(`bs_bias') se(`bs_se') z0(`bs_z0') reps(`bs_reps_m') ///
+				cin(`bs_cin') cip(`bs_cip') cib(`bs_cib') mask(`mask') ///
+				kfull(`K_full') kall(`K_all') repcons(`report_constant') strata(`stratavars') seed(`bs_seed')
+		}
+		_rf_bs_post, `bs_opts'
+	}
 	if (`"`wildboot'"' != "") {
 		_rf_wb_post, level(`wb_level') bootcluster(`wb_bootcluster') cimat(`wb_cimat') savet(`wb_savet') ///
 			method(`_rf_wb_method') boottype(`_rf_wb_boottype') weights(`_rf_wb_weights') ///
@@ -1086,6 +1159,22 @@ program PostScalar, eclass
 	args name
 	capture confirm scalar __rf_`name'
 	if (!_rc) ereturn scalar `name' = scalar(__rf_`name')
+end
+
+
+program BootMatArgs, sclass
+	args mats kall
+	local keys b_bs bs_bias bs_se bs_z0 bs_reps_mat ci_normal ci_percentile ci_bc
+	local out
+	forval i = 1/8 {
+		local m : word `i' of `mats'
+		local k : word `i' of `keys'
+		local r = cond(`i' >= 6, 2, 1)
+		local fill = cond(inlist(`i', 4, 6, 7, 8), ., 0)
+		matrix `m' = J(`r', `kall', `fill')
+		local out `"`out' "`k'=`m'""'
+	}
+	sreturn local args `"`out'"'
 end
 
 
@@ -1367,11 +1456,24 @@ program DispHeaderIV
 		di as text "Number of clusters (`clustvar') = " _col(33) as res %6.0f `N_clust' _c
 	}
 	di as text _col(55) "Number of obs = " as res %8.0f e(N)
-	if ("`e(clustvar2)'" != "") di as text "Number of clusters (`e(clustvar2)') = " _col(33) as res %6.0f e(N_clust2) _c
-	di as text _c _col(55) "F(" %3.0f e(Fdf1) "," %6.0f e(Fdf2) ") = "
-	if (e(F) < 99999) di as res %8.2f e(F)
-	else di as res %8.2e e(F)
-	di as text _col(55) "Prob > F      = " as res %8.4f e(Fp)
+	if ("`e(vce)'" == "bootstrap") {
+		if (!missing(e(N_strata))) {
+			di as text "Number of strata (`e(strata)') = " _col(33) as res %6.0f e(N_strata) _c
+		}
+		di as text _col(55) "Replications  = " as res %8.0f e(N_reps)
+		local chi2df = cond(!missing(e(chi2df)), e(chi2df), e(df_m))
+		di as text _c _col(55) "Wald chi2(" as res %2.0f `chi2df' as text ") = "
+		if (e(chi2) < 99999) di as res %8.2f e(chi2)
+		else di as res %8.2e e(chi2)
+		di as text _col(55) "Prob > chi2   = " as res %8.4f e(p)
+	}
+	else {
+		if ("`e(clustvar2)'" != "") di as text "Number of clusters (`e(clustvar2)') = " _col(33) as res %6.0f e(N_clust2) _c
+		di as text _c _col(55) "F(" %3.0f e(Fdf1) "," %6.0f e(Fdf2) ") = "
+		if (e(F) < 99999) di as res %8.2f e(F)
+		else di as res %8.2e e(F)
+		di as text _col(55) "Prob > F      = " as res %8.4f e(Fp)
+	}
 	di as text "Total (centered) SS     = " as res %12.0g e(yyc) _c
 	di as text _col(55) "Centered R2   = " as res %8.4f e(r2c)
 	di as text "Total (uncentered) SS   = " as res %12.0g e(yy) _c

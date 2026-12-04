@@ -1,6 +1,6 @@
 //! `cmd=ols`. Varlist: depvar, regressors (`nx`), touse, output variables (`nout`).
 
-use fereg_core::{Layout, RfError};
+use fereg_core::{Layout, RfError, Vce};
 
 use crate::args::Args;
 use crate::{Phases, check_nvars, est, io, wb, with_ctx};
@@ -13,6 +13,9 @@ pub fn ols(a: &Args) -> Result<(), RfError> {
     a.finish()?;
     check_nvars(nx + 2 + k.nout)?;
     let mut stored = est::take_session(&k)?;
+    if wb_req.is_some() && matches!(stored.session.vce(), Vce::Bootstrap(_)) {
+        return Err(RfError::Code(198, "wildboot() cannot be combined with vce(bootstrap)".into()));
+    }
     let lay = Layout::ols(nx);
     let vars: Vec<i32> = (1..=lay.ncols() as i32).collect();
 

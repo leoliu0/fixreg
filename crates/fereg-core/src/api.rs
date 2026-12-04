@@ -83,6 +83,8 @@ pub enum Vce {
     Hc3,
     /// Leave-one-cluster-out jackknife over the dimensions (inclusion–exclusion when several).
     Crv3(Vec<Vec<usize>>),
+    /// Nonparametric pairs/cluster bootstrap.
+    Bootstrap(BootstrapVce),
     /// reghdfe `vce(dkraay [bw])`; `bw` = lags + 1 (None = reghdfe's default).
     Dkraay { time: TimeVars, bw: Option<usize> },
     /// ivreg2 kernel family (ivreghdfe `bw() kernel() kiefer dkraay() psd0 psda`).
@@ -97,9 +99,26 @@ impl Vce {
     pub fn cluster_dims(&self) -> Vec<Vec<usize>> {
         match self {
             Vce::Cluster(d) | Vce::Crv3(d) => d.clone(),
+            Vce::Bootstrap(b) => {
+                if b.cluster.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![b.cluster.clone()]
+                }
+            }
             Vce::Dkraay { time, .. } => vec![vec![time.time]],
             Vce::Kernel(k) => k.cluster.clone(),
             _ => Vec::new(),
+        }
+    }
+
+    /// Independent replications the variance matrix runs in parallel: bootstrap draws, or one
+    /// jackknife refit per cluster (not known here: unbounded).
+    pub(crate) fn replications(&self) -> usize {
+        match self {
+            Vce::Bootstrap(b) => b.reps,
+            Vce::Crv3(_) => usize::MAX,
+            _ => 0,
         }
     }
 
@@ -163,6 +182,18 @@ pub struct ConleyVce {
     pub cutoff: Option<f64>,
     pub pixel: f64,
     pub spherical: bool,
+}
+
+/// Nonparametric pairs/cluster bootstrap options (`vce(bootstrap ...)`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BootstrapVce {
+    /// Optional single cluster dimension (factor indices into [`Prep::factors`]; > 1 = interaction).
+    pub cluster: Vec<usize>,
+    /// Optional single strata dimension (factor indices into [`Prep::factors`]; > 1 = interaction).
+    pub strata: Vec<usize>,
+    pub reps: usize,
+    pub seed: u64,
+    pub level: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

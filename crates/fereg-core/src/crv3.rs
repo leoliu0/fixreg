@@ -113,25 +113,33 @@ enum Path {
 }
 
 /// Working-memory budget of the concurrent refits.
-const REFIT_MEMORY: usize = 16 << 30;
+pub(crate) const REFIT_MEMORY: usize = 16 << 30;
 
 /// Number of coefficients: intercept?, x, endog.
-fn n_coef(p: &JkProblem) -> usize {
-    usize::from(p.intercept) + p.x.len() + p.endog.len()
+pub(crate) fn n_coef_of(intercept: bool, nx: usize, ne: usize) -> usize {
+    usize::from(intercept) + nx + ne
 }
 
-/// Coefficient sources in [`JkProblem::beta`] order.
-fn sources(p: &JkProblem) -> Vec<CoefSource> {
-    let mut s = Vec::with_capacity(n_coef(p));
-    if p.intercept {
+fn n_coef(p: &JkProblem) -> usize {
+    n_coef_of(p.intercept, p.x.len(), p.endog.len())
+}
+
+/// Coefficient sources in `[intercept?, x..., endog...]` order.
+pub(crate) fn sources_of(intercept: bool, nx: usize, ne: usize) -> Vec<CoefSource> {
+    let mut s = Vec::with_capacity(n_coef_of(intercept, nx, ne));
+    if intercept {
         s.push(CoefSource::Intercept);
     }
-    s.extend((0..p.x.len()).map(CoefSource::X));
-    s.extend((0..p.endog.len()).map(CoefSource::Endog));
+    s.extend((0..nx).map(CoefSource::X));
+    s.extend((0..ne).map(CoefSource::Endog));
     s
 }
 
-/// Position of a coefficient in [`JkProblem::beta`] order.
+fn sources(p: &JkProblem) -> Vec<CoefSource> {
+    sources_of(p.intercept, p.x.len(), p.endog.len())
+}
+
+/// Position of a coefficient in the internal solver layout.
 fn position(p: &JkProblem, s: CoefSource) -> usize {
     let icpt = usize::from(p.intercept);
     match s {
@@ -142,7 +150,7 @@ fn position(p: &JkProblem, s: CoefSource) -> usize {
     }
 }
 
-fn label(s: CoefSource) -> String {
+pub(crate) fn label(s: CoefSource) -> String {
     match s {
         CoefSource::Intercept => "(Intercept)".into(),
         CoefSource::X(j) => format!("x[{j}]"),
@@ -215,44 +223,94 @@ fn leave_cluster_out_with(
     if n_coef(p) == 0 {
         return Ok(Vec::new());
     }
-    if path == Path::Auto && closed_form_applies(p, cluster) {
-        closed_form(p, cluster, g_count, ctx, pool)
-    } else {
-        refits(p, cluster, g_count, ctx, pool, workers)
+    match partial_nest(p.model, &p.fe, cluster).filter(|_| path == Path::Auto) {
+        Some(pn) => closed_form(p, &pn, cluster, g_count, ctx, pool),
+        None => refits(p, cluster, g_count, ctx, pool, workers),
     }
 }
 
-/// Linear model, every FE term nested in the cluster (ftools `nested_within`).
-fn closed_form_applies(p: &JkProblem, cluster: &[u32]) -> bool {
-    p.model == JkModel::Linear && p.fe.iter().all(|f| crate::dof::nested_within(f.codes, f.g, cluster))
+/// Most dummy columns [`partial_nest`] creates for the FE terms not nested in the cluster.
+pub(crate) const MAX_DUMMIES: usize = 64;
+
+/// The FE terms of a linear model split for the closed forms (CRV3 jackknife, cluster
+/// bootstrap). Terms nested in the cluster (ftools `nested_within`) are absorbed once: leaving
+/// out or reweighting whole clusters does not change their projection. Every other term must be
+/// a plain intercept term, and together they enter as dummy columns, one per level present,
+/// without the first level of a term once the constant is spanned (by an absorbed intercept term
+/// or an earlier dummy term), at most [`MAX_DUMMIES`] in all. By Frisch-Waugh-Lovell the
+/// coefficients on the remaining columns equal those of the model with every term absorbed.
+pub(crate) struct PartialNest<'a> {
+    pub absorbed: Vec<FeCols<'a>>,
+    /// (codes, level) of each dummy column.
+    pub dummies: Vec<(&'a [u32], u32)>,
+}
+
+/// [`PartialNest`] of `fe` for `cluster` (one code per row), or `None` without a closed form
+/// (a model other than linear, a non-nested term with slopes or no intercept, too many levels).
+pub(crate) fn partial_nest<'a>(model: JkModel, fe: &[FeCols<'a>], cluster: &[u32]) -> Option<PartialNest<'a>> {
+    if model != JkModel::Linear {
+        return None;
+    }
+    let mut absorbed = Vec::new();
+    let mut others = Vec::new();
+    for f in fe {
+        if crate::dof::nested_within(f.codes, f.g, cluster) {
+            absorbed.push(f.clone());
+        } else if f.intercept && f.slopes.is_empty() {
+            others.push(f);
+        } else {
+            return None;
+        }
+    }
+    let mut constant = absorbed.iter().any(|f| f.intercept);
+    let mut dummies = Vec::new();
+    for f in others {
+        let mut present = vec![false; f.g];
+        f.codes.iter().for_each(|&c| present[c as usize] = true);
+        let levels = (0..f.g as u32).filter(|&l| present[l as usize]).skip(usize::from(constant));
+        for l in levels {
+            if dummies.len() == MAX_DUMMIES {
+                return None;
+            }
+            dummies.push((f.codes, l));
+        }
+        constant = true;
+    }
+    Some(PartialNest { absorbed, dummies })
 }
 
 // ---------------------------------------------------------------------------------------------
 // Closed form
 
-/// Columns of the residualized row block: y, (1), x..., endog..., inst...
-struct Lay {
-    r: usize,
-    icpt: bool,
-    nx: usize,
-    ne: usize,
-    nl: usize,
+/// Columns of the residualized row block: y, (1), dummies..., x..., endog..., inst... The `nd`
+/// dummies stand for FE terms that are not absorbed ([`PartialNest`]): exogenous regressors whose
+/// coefficients are not reported and which drop out silently when collinear.
+pub(crate) struct Lay {
+    pub r: usize,
+    pub icpt: bool,
+    pub nd: usize,
+    pub nx: usize,
+    pub ne: usize,
+    pub nl: usize,
 }
 
 impl Lay {
-    fn one(&self) -> usize {
+    pub(crate) fn one(&self) -> usize {
         1
     }
-    fn x(&self, j: usize) -> usize {
+    pub(crate) fn dummy(&self, j: usize) -> usize {
         1 + usize::from(self.icpt) + j
     }
-    fn endog(&self, j: usize) -> usize {
-        1 + usize::from(self.icpt) + self.nx + j
+    pub(crate) fn x(&self, j: usize) -> usize {
+        1 + usize::from(self.icpt) + self.nd + j
     }
-    fn inst(&self, j: usize) -> usize {
-        1 + usize::from(self.icpt) + self.nx + self.ne + j
+    pub(crate) fn endog(&self, j: usize) -> usize {
+        1 + usize::from(self.icpt) + self.nd + self.nx + j
     }
-    fn unit(&self, c: usize) -> Vec<f64> {
+    pub(crate) fn inst(&self, j: usize) -> usize {
+        1 + usize::from(self.icpt) + self.nd + self.nx + self.ne + j
+    }
+    pub(crate) fn unit(&self, c: usize) -> Vec<f64> {
         let mut u = vec![0.0; self.r];
         u[c] = 1.0;
         u
@@ -260,9 +318,10 @@ impl Lay {
 
     /// Coefficients (fixest order: intercept, endog, x; the caller maps them) of the linear
     /// model on the Gram `c` (r x r) of its columns, as `fit::ols` computes them: 2SLS first
-    /// stages on Z = [(1), inst, x] and the second stage on [(1), fitted endog, x], each with
-    /// fixest's collinearity rule. Err = a second-stage regressor removed for collinearity.
-    fn solve(&self, c: &[f64], tol: f64) -> Result<Vec<(CoefSource, f64)>, CoefSource> {
+    /// stages on Z = [dummies, (1), inst, x] and the second stage on [dummies, (1), fitted endog,
+    /// x], each with fixest's collinearity rule. The dummies come first, as absorbed FEs would,
+    /// and are not reported. Err = a reported second-stage regressor removed for collinearity.
+    pub(crate) fn solve(&self, c: &[f64], tol: f64) -> Result<Vec<(CoefSource, f64)>, CoefSource> {
         let r = self.r;
         let cross = |a: &[f64], b: &[f64]| -> f64 {
             let mut s = 0.0;
@@ -273,12 +332,12 @@ impl Lay {
             s
         };
         let gram = |d: &[Vec<f64>]| -> Vec<f64> { d.iter().flat_map(|a| d.iter().map(|b| cross(a, b))).collect() };
-        let mut design: Vec<(CoefSource, Vec<f64>)> = Vec::new();
+        let mut design: Vec<(Option<CoefSource>, Vec<f64>)> = (0..self.nd).map(|j| (None, self.unit(self.dummy(j)))).collect();
         if self.icpt {
-            design.push((CoefSource::Intercept, self.unit(self.one())));
+            design.push((Some(CoefSource::Intercept), self.unit(self.one())));
         }
         if self.ne > 0 {
-            let mut z: Vec<Vec<f64>> = Vec::new();
+            let mut z: Vec<Vec<f64>> = (0..self.nd).map(|j| self.unit(self.dummy(j))).collect();
             if self.icpt {
                 z.push(self.unit(self.one()));
             }
@@ -295,19 +354,21 @@ impl Lay {
                     let pa: f64 = (0..m).map(|b| inv[ai * m + b] * zt[b]).sum();
                     fitted.iter_mut().zip(&z[a]).for_each(|(f, v)| *f += pa * v);
                 }
-                design.push((CoefSource::Endog(j), fitted));
+                design.push((Some(CoefSource::Endog(j)), fitted));
             }
         }
-        design.extend((0..self.nx).map(|j| (CoefSource::X(j), self.unit(self.x(j)))));
+        design.extend((0..self.nx).map(|j| (Some(CoefSource::X(j)), self.unit(self.x(j)))));
         let d: Vec<Vec<f64>> = design.iter().map(|(_, v)| v.clone()).collect();
         let k = d.len();
         let (excl, inv) = chol_collin(&gram(&d), k, tol);
-        if let Some(j) = excl.iter().position(|&e| e) {
-            return Err(design[j].0);
+        if let Some(s) = (0..k).filter(|&j| excl[j]).find_map(|j| design[j].0) {
+            return Err(s);
         }
+        let kept: Vec<usize> = (0..k).filter(|&j| !excl[j]).collect();
+        let m = kept.len();
         let y = self.unit(0);
-        let xty: Vec<f64> = d.iter().map(|a| cross(a, &y)).collect();
-        Ok((0..k).map(|a| (design[a].0, (0..k).map(|b| inv[a * k + b] * xty[b]).sum())).collect())
+        let xty: Vec<f64> = kept.iter().map(|&a| cross(&d[a], &y)).collect();
+        Ok(kept.iter().enumerate().filter_map(|(ai, &a)| design[a].0.map(|s| (s, (0..m).map(|b| inv[ai * m + b] * xty[b]).sum()))).collect())
     }
 }
 
@@ -323,9 +384,9 @@ fn dense_codes(codes: &[u32], g: usize) -> (Vec<u32>, usize) {
     if next as usize == g { (codes.to_vec(), g) } else { (codes.iter().map(|&c| map[c as usize]).collect(), next as usize) }
 }
 
-fn fe_terms(p: &JkProblem) -> Vec<Term> {
+pub(crate) fn fe_terms_of(fe: &[FeCols]) -> Vec<Term> {
     let mut s0 = 0;
-    p.fe.iter()
+    fe.iter()
         .enumerate()
         .map(|(q, f)| {
             let (codes, g) = dense_codes(f.codes, f.g);
@@ -344,19 +405,28 @@ fn fe_terms(p: &JkProblem) -> Vec<Term> {
         .collect()
 }
 
-fn closed_form(p: &JkProblem, cluster: &[u32], g_count: usize, ctx: &Ctx, pool: &Pool) -> Result<Vec<f64>, RfError> {
+fn closed_form(p: &JkProblem, pn: &PartialNest, cluster: &[u32], g_count: usize, ctx: &Ctx, pool: &Pool) -> Result<Vec<f64>, RfError> {
     let n = p.n;
-    let lay = Lay { r: 1 + usize::from(p.intercept) + p.x.len() + p.endog.len() + p.inst.len(), icpt: p.intercept, nx: p.x.len(), ne: p.endog.len(), nl: p.inst.len() };
+    let nd = pn.dummies.len();
+    let lay = Lay {
+        r: 1 + usize::from(p.intercept) + nd + p.x.len() + p.endog.len() + p.inst.len(),
+        icpt: p.intercept,
+        nd,
+        nx: p.x.len(),
+        ne: p.endog.len(),
+        nl: p.inst.len(),
+    };
     let r = lay.r;
     let k = n_coef(p);
     let mut cols = vec![Col::Values(p.y)];
     if p.intercept {
         cols.push(Col::One);
     }
+    cols.extend(pn.dummies.iter().map(|&(codes, level)| Col::Indicator { codes, level }));
     cols.extend(p.x.iter().chain(&p.endog).chain(&p.inst).map(|v| Col::Values(v)));
 
-    // Row block in the absorber's row order, residualized once on the FEs.
-    let mut absorber = if p.fe.is_empty() { None } else { Some(crate::solve::build(&fe_terms(p), p.weights, n, pool, ctx)?) };
+    // Row block in the absorber's row order, residualized once on the absorbed FEs.
+    let mut absorber = if pn.absorbed.is_empty() { None } else { Some(crate::solve::build(&fe_terms_of(&pn.absorbed), p.weights, n, pool, ctx)?) };
     let order: Vec<u32> = match &absorber {
         Some(a) => a.row_order().to_vec(),
         None => (0..n as u32).collect(),
@@ -425,18 +495,22 @@ fn closed_form(p: &JkProblem, cluster: &[u32], g_count: usize, ctx: &Ctx, pool: 
 /// Working memory of one refit (estimate): the gathered and residualized row blocks, the factor
 /// and solver arrays, the drop mask. Calibrated on 1e6 rows, two FEs, two regressors: 16
 /// concurrent OLS / Poisson refits peak at ~190 bytes per row each; this gives 224.
-fn refit_bytes(p: &JkProblem) -> usize {
-    let r = 2 + p.x.len() + p.endog.len() + p.inst.len() + usize::from(p.weights.is_some()) + usize::from(p.offset.is_some());
-    let fe: usize = p.fe.iter().map(|f| 1 + f.slopes.len()).sum();
-    p.n * (16 * r + 32 * fe + 96)
+pub(crate) fn refit_bytes_of(n: usize, nx: usize, ne: usize, nl: usize, has_weights: bool, has_offset: bool, fe: &[FeCols]) -> usize {
+    let r = 2 + nx + ne + nl + usize::from(has_weights) + usize::from(has_offset);
+    let fe_cols: usize = fe.iter().map(|f| 1 + f.slopes.len()).sum();
+    n * (16 * r + 32 * fe_cols + 96)
 }
 
-/// Concurrent refits: one per thread, at most one per cluster, within [`REFIT_MEMORY`].
-fn refit_workers(threads: usize, g_count: usize, bytes_per_fit: usize) -> usize {
+fn refit_bytes(p: &JkProblem) -> usize {
+    refit_bytes_of(p.n, p.x.len(), p.endog.len(), p.inst.len(), p.weights.is_some(), p.offset.is_some(), &p.fe)
+}
+
+/// Concurrent refits: one per thread, at most one per unit/rep, within [`REFIT_MEMORY`].
+pub(crate) fn refit_workers(threads: usize, g_count: usize, bytes_per_fit: usize) -> usize {
     threads.min(g_count).min(REFIT_MEMORY / bytes_per_fit.max(1)).max(1)
 }
 
-fn discard(_: &str) {}
+pub(crate) fn discard(_: &str) {}
 
 /// Adds the cluster to the message of a refit error.
 fn refit_error(e: RfError, g: usize) -> RfError {
@@ -511,10 +585,10 @@ fn refits(p: &JkProblem, cluster: &[u32], g_count: usize, ctx: &Ctx, pool: &Pool
     };
     let want = sources(p);
     // One leave-out fit; `mask` is all false before and after.
-    let one = |g: usize, mask: &mut [bool], fctx: &Ctx| -> Result<Vec<f64>, RfError> {
+    let one = |g: usize, mask: &mut [bool], fctx: &Ctx, fpool: &Pool| -> Result<Vec<f64>, RfError> {
         let rows = &ids[off[g] as usize..off[g + 1] as usize];
         rows.iter().for_each(|&i| mask[i as usize] = true);
-        let out = fit::fit(&FitInput { drop: Some(&*mask), ..base.clone() }, &spec, fctx);
+        let out = fit::fit_coefs_in(&FitInput { drop: Some(&*mask), ..base.clone() }, &spec, fctx, fpool);
         rows.iter().for_each(|&i| mask[i as usize] = false);
         refit_coefs(out, &want, g, p)
     };
@@ -527,7 +601,7 @@ fn refits(p: &JkProblem, cluster: &[u32], g_count: usize, ctx: &Ctx, pool: &Pool
         let mut mask = par::alloc_vec(n, false)?;
         for g in 0..g_count {
             ctx.check()?;
-            out[g * k..(g + 1) * k].copy_from_slice(&one(g, &mut mask, &fctx)?);
+            out[g * k..(g + 1) * k].copy_from_slice(&one(g, &mut mask, &fctx, pool)?);
         }
         return Ok(out);
     }
@@ -545,19 +619,21 @@ fn refits(p: &JkProblem, cluster: &[u32], g_count: usize, ctx: &Ctx, pool: &Pool
         let cur = Cell::new(0usize);
         let interrupt = || stop.load(Ordering::Relaxed) || cur.get() > failed.load(Ordering::Relaxed) || poll();
         let fctx = Ctx { threads: t, verbose: 0, interrupt: &interrupt, log: &discard };
-        let mut done = Vec::new();
-        loop {
-            let g = next.fetch_add(1, Ordering::Relaxed);
-            if g >= g_count || g > failed.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
-                return Ok(done);
+        par::with_pool(par::threads_for(t, n), |wpool| {
+            let mut done = Vec::new();
+            loop {
+                let g = next.fetch_add(1, Ordering::Relaxed);
+                if g >= g_count || g > failed.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                    return done;
+                }
+                cur.set(g);
+                let res = one(g, &mut mask, &fctx, wpool);
+                if res.is_err() {
+                    failed.fetch_min(g, Ordering::Relaxed);
+                }
+                done.push((g, res));
             }
-            cur.set(g);
-            let res = one(g, &mut mask, &fctx);
-            if res.is_err() {
-                failed.fetch_min(g, Ordering::Relaxed);
-            }
-            done.push((g, res));
-        }
+        })
     };
     let interrupted = AtomicBool::new(false);
     // The calling thread is worker 0 and the only one that polls the caller's interrupt.

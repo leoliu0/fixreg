@@ -42,6 +42,7 @@ program _rf_glm, eclass
 	foreach opt in technique transform acceleration poolsize {
 		if (`"``opt''"' != "") di as text "(`cmd': option `opt'() ignored)"
 	}
+	local raw_diopts `"`options'"'
 	_get_diopts diopts options, `options'
 	if (`"`options'"' != "") {
 		di as err `"option `options' not allowed"'
@@ -190,12 +191,19 @@ program _rf_glm, eclass
 		local vce cluster `cluster'
 	}
 	if ("`family'" == "logit" & inlist(`"`vce'"', "oim", "ols")) local vce
-	_rf_parse_vce, vce(`vce') weighttype(`weight')
+	_rf_parse_vce, vce(`vce') weighttype(`weight') diopts(`raw_diopts')
 	local vcetype `s(vcetype)'
 	* PPML uses robust standard errors
 	if ("`family'" == "poisson" & "`vcetype'" == "unadjusted") local vcetype robust
 	local clustervars `s(clustervars)'
 	local num_clusters `s(num_clusters)'
+	local stratavars `s(stratavars)'
+	local base_stratavars `s(base_stratavars)'
+	local bs_reps `s(bs_reps)'
+	local bs_seed `s(bs_seed)'
+	local bs_level `s(bs_level)'
+	local cmd_level `s(cmd_level)'
+	if ("`vcetype'" == "bootstrap" & `"`cmd_level'"' == "") local diopts `diopts' level(`bs_level')
 	local dkraay_bw `s(dkraay_bw)'
 	local conley_lat `s(conley_lat)'
 	local conley_lon `s(conley_lon)'
@@ -247,6 +255,15 @@ program _rf_glm, eclass
 	local slopevars `s(slopevars)'
 	local num_slots `s(num_slots)'
 	local is_noabsorb = (`"`absvars'"' == "_cons")
+
+	if ("`vcetype'" == "bootstrap" & ("`analytical'`jackknife'`ape'" != "" | `is_tagsep')) {
+		di as err "vce(bootstrap) cannot be combined with bias correction, ape, or tagsep()"
+		exit 198
+	}
+	if ("`vcetype'" == "bootstrap" & `"`wildboot'"' != "") {
+		di as err "wildboot() cannot be combined with vce(bootstrap)"
+		exit 198
+	}
 
 	* Bias correction and average partial effects (felogit; logitfe's options): _rf_parse_bc
 	_rf_parse_bc, family(`family') `analytical' `jackknife' `ape' `ss1' `ss2' `js' `sj' `jj' `double' ///
@@ -302,7 +319,7 @@ program _rf_glm, eclass
 	* offset() the model and cluster variables are marked out here first, since the exposure
 	* check runs over that sample.
 	if ("`exposure'`offset'" != "") {
-		local varlist `depvar' `indepvars' `base_clustervars' `tvar' `ivar' `conley_lat' `conley_lon' `wb_bc_vars'
+		local varlist `depvar' `indepvars' `base_clustervars' `base_stratavars' `tvar' `ivar' `conley_lat' `conley_lon' `wb_bc_vars'
 		marksample touse, strok
 	}
 	else marksample touse, novarlist
@@ -374,7 +391,7 @@ program _rf_glm, eclass
 	local nbc : word count `bcvars'
 
 	local factors `absfactors'
-	foreach v in `base_clustervars' `tvar' `ivar' `wb_bc_vars' {
+	foreach v in `base_clustervars' `base_stratavars' `tvar' `ivar' `wb_bc_vars' {
 		if (!`: list v in factors') local factors `factors' `v'
 	}
 	local nfac : word count `factors'
@@ -427,7 +444,8 @@ program _rf_glm, eclass
 	_rf_vce_args, factors(`factors') vcetype(`vcetype') clustervars(`clustervars') tvar(`tvar') ivar(`ivar') ///
 		tdelta(`tdelta') dkraay_bw(`dkraay_bw') hac(`hac') kernelkey(`hac_kernelkey') bw(`hac_bw') ///
 		kiefer(`hac_kiefer') psd(`hac_psd') lat(`conley_lat') lon(`conley_lon') cutoff(`conley_cutoff') ///
-		pixel(`conley_pixel') distance(`conley_distance')
+		pixel(`conley_pixel') distance(`conley_distance') stratavars(`stratavars') bsreps(`bs_reps') ///
+		bsseed(`bs_seed') bslevel(`bs_level')
 
 	local common `""threads=`threads'" "verbose=`plugin_verbose'""'
 	if ("`serialio'" != "") local common `"`common' "serialio=1""'
@@ -668,6 +686,20 @@ program _rf_glm, eclass
 		if (`bc_multiple' > 0) local args `"`args' "multiple=`bc_multiple'" "perm=`bc_perm'""'
 	}
 	tempname wb_cimat
+	if ("`vcetype'" == "bootstrap") {
+		tempname bs_b bs_bias bs_se bs_z0 bs_reps_m bs_cin bs_cip bs_cib
+		local bs_mats `bs_b' `bs_bias' `bs_se' `bs_z0' `bs_reps_m' `bs_cin' `bs_cip' `bs_cib'
+		local bs_keys b_bs bs_bias bs_se bs_z0 bs_reps_mat ci_normal ci_percentile ci_bc
+		forval i = 1/8 {
+			local m : word `i' of `bs_mats'
+			local k : word `i' of `bs_keys'
+			local r = cond(`i' >= 6, 2, 1)
+			local fill = cond(inlist(`i', 4, 6, 7, 8), ., 0)
+			matrix `m' = J(`r', `K_all', `fill')
+			local args `"`args' "`k'=`m'""'
+		}
+	}
+
 	if (`"`wildboot'"' != "") {
 		_rf_parse_wildboot, step(hyp) spec(`"`wb_spec'"') rmat(`"`wb_rmat'"') rvec(`"`wb_rvec'"') ///
 			fullnames(`"`fullvarlist' _cons"') sentmask(`"`mask' 1"') ///
@@ -812,7 +844,10 @@ program _rf_glm, eclass
 		if inlist("`vcetype'", "hc2", "hc3") ereturn local vcetype = "Robust " + upper("`vcetype'")
 		if ("`vcetype'" == "crv3") ereturn local vcetype CRV3
 		if ("`vcetype'" == "conley") ereturn local vcetype Conley
-		if (`post_ncl' > 0 | "`vcetype'" == "conley") ereturn local title3 "Statistics robust to heteroskedasticity"
+		if ("`vcetype'" == "bootstrap") ereturn local vcetype Bootstrap
+		if ((`post_ncl' > 0 & "`vcetype'" != "bootstrap") | "`vcetype'" == "conley") {
+			ereturn local title3 "Statistics robust to heteroskedasticity"
+		}
 		if ("`vcetype'" == "dkraay") ereturn local title4 "and autocorrelation (Driscoll-Kraay)"
 		if ("`vcetype'" == "conley") ereturn local title4 "and spatial correlation (Conley)"
 	}
@@ -878,6 +913,12 @@ program _rf_glm, eclass
 			ereturn local bc`t' `"`bc_`t''"'
 		}
 	}
+	if ("`vcetype'" == "bootstrap") {
+		_rf_bs_post, b_bs(`bs_b') bias(`bs_bias') se(`bs_se') z0(`bs_z0') reps(`bs_reps_m') ///
+			cin(`bs_cin') cip(`bs_cip') cib(`bs_cib') mask(`mask') ///
+			kfull(`K_full') kall(`K_all') repcons(1) strata(`stratavars') seed(`bs_seed')
+	}
+
 	if (`"`wildboot'"' != "") {
 		_rf_wb_post, level(`wb_level') bootcluster(`wb_bootcluster') cimat(`wb_cimat') savet(`wb_savet') ///
 			method(`_rf_wb_method') boottype(`_rf_wb_boottype') weights(`_rf_wb_weights') ///

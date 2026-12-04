@@ -2,6 +2,7 @@
 //! non-nested HDFE), wild score bootstrap (GLM Poisson/logit, IV, OLS), Davidson-MacKinnon WRE for
 //! IV/2SLS, and heteroskedastic wild bootstrap (HC1/HC2/HC3).
 
+mod blocked;
 pub mod ols;
 pub mod score;
 pub mod weights;
@@ -854,17 +855,44 @@ impl Cells {
         Ok(Cells { n_cells, cell_of_row, cell_boot, subsets })
     }
 
-    /// Computes subset-summed quadratic variance `V = sum_S sign_S * mult_S * sum_m q_{S,m} q_{S,m}'`
-    /// from cell-level score vectors `cell_q` (`n_cells * q`, row-major).
-    pub(crate) fn variance_from_cell_q(&self, cell_q: &[f64], q: usize, ssc_factor: f64, per_subset_g_adj: bool, out: &mut [f64]) {
-        out.fill(0.0);
-        if self.subsets.len() == 1 && self.subsets[0].1 == self.n_cells {
-            let mult = ssc_factor * if per_subset_g_adj {
+    /// The multiplier of [`Self::variance_from_cell_q`] when one subset holds every cell (one-way
+    /// clustering): `V = mult * sum_c q_c q_c'`.
+    pub(crate) fn single_mult(&self, ssc_factor: f64, per_subset_g_adj: bool) -> Option<f64> {
+        (self.subsets.len() == 1 && self.subsets[0].1 == self.n_cells).then(|| {
+            ssc_factor * if per_subset_g_adj {
                 let g = self.n_cells as f64;
                 if g > 1.0 { g / (g - 1.0) } else { 0.0 }
             } else {
                 1.0
-            };
+            }
+        })
+    }
+
+    /// Computes subset-summed quadratic variance `V = sum_S sign_S * mult_S * sum_m q_{S,m} q_{S,m}'`
+    /// from cell-level score vectors `cell_q` (`n_cells * q`, row-major).
+    pub(crate) fn variance_from_cell_q(&self, cell_q: &[f64], q: usize, ssc_factor: f64, per_subset_g_adj: bool, out: &mut [f64]) {
+        out.fill(0.0);
+        if let Some(mult) = self.single_mult(ssc_factor, per_subset_g_adj) {
+            // Fixed widths for the common q (same operations in the same order).
+            if q == 1 {
+                let mut v = 0.0;
+                for &r in cell_q {
+                    v += (r * mult) * r;
+                }
+                out[0] = v;
+                return;
+            }
+            if q == 2 {
+                let (mut v00, mut v01, mut v11) = (0.0, 0.0, 0.0);
+                for r in cell_q.chunks_exact(2) {
+                    let (r0, r1) = (r[0] * mult, r[1] * mult);
+                    v00 += r0 * r[0];
+                    v01 += r0 * r[1];
+                    v11 += r1 * r[1];
+                }
+                out.copy_from_slice(&[v00, v01, v01, v11]);
+                return;
+            }
             for r in cell_q.chunks_exact(q) {
                 for i in 0..q {
                     let ri = r[i] * mult;

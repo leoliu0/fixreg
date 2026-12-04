@@ -78,8 +78,12 @@ tvar/ivar is sent once and referenced by the same position.
 
 | key | values | meaning |
 |---|---|---|
-| `vce` | `unadjusted robust cluster hc2 hc3 crv3 dkraay conley` | base estimator |
-| `cluster` | `;`-separated dims `f1*f2` | with `vce=cluster` and `vce=crv3` (also the kernel clusters) |
+| `vce` | `unadjusted robust cluster hc2 hc3 crv3 dkraay conley bootstrap` | base estimator |
+| `cluster` | `;`-separated dims `f1*f2` | with `vce=cluster`, `vce=crv3`, and `vce=bootstrap` (1-way) (also the kernel clusters) |
+| `strata` | `;`-separated dim `f1*f2` | optional stratification factor with `vce=bootstrap` (1-way) |
+| `bs_reps` | integer ≥ 2 (default 50) | requested bootstrap replications (`vce=bootstrap`) |
+| `bs_seed` | non-negative 64-bit integer | SplitMix64 seed (`vce=bootstrap`; default `1` in the plugin, random seed from Stata's RNG when omitted in the ado) |
+| `bs_level` | real ∈ (0, 100) (default 95) | bootstrap confidence level in percent (`vce=bootstrap`) |
 | `tvar` | factor position | `_dta[_TStvar]`; required by `dkraay`, `kernel`, `kiefer` |
 | `ivar` | factor position | `_dta[_TSpanel]` when xtset (kernel lags stay within panel) |
 | `tdelta` | real (default 1) | `_dta[_TSdelta]` |
@@ -145,11 +149,20 @@ coefficient position.
 factor N/(N−df_m−df_a), df_r = N−df_m−df_a (`cmd=ols`, `cmd=iv` with K for df_m); `cmd=glm`
 N/(N−1).
 
+`vce=bootstrap`: nonparametric pairs (observation) or 1-way cluster bootstrap, optionally
+stratified (`strata=`). Rejected with `fweight` when unclustered (r(101)), with `bc=` (r(198)),
+and with HAC (`kernel`/`kiefer`/`dkraay`) or multi-way clusters/strata (r(198)). Replications use
+thread-independent `SplitMix64(bs_seed, rep)` sampling with `(B_ok − 1)` covariance divisor and no
+`posdef_fix` or CRV1/HC1 small-sample correction; failed draws are skipped and `< 2` completed
+draws error (`r(498)`). Emits normal z inference (no `df_r`, Wald `chi2`/`p`).
+
 Results added by the estimation commands:
 - scalars `__rf_bw` (kernel bandwidth used: bw, the auto result or kiefer's T),
   `__rf_dkraay_bw` (`vce=dkraay` on ols/glm: lags + 1 after the reduction; on iv equal to
   `__rf_bw`), `__rf_N_clust` (DK: T), `__rf_N_clust1`/`2`, `__rf_N_clustervars`,
-  `__rf_cutoff` (Conley km used), `__rf_hac_T` (time span T used by the kernel).
+  `__rf_cutoff` (Conley km used), `__rf_hac_T` (time span T used by the kernel), and for
+  `vce=bootstrap`: `__rf_N_reps`, `__rf_N_misreps`, `__rf_bs_seed`, `__rf_level`, `__rf_N_strata`
+  (when stratified), `__rf_chi2`, `__rf_p`, `__rf_chi2df` (IV/GLM).
 - locals `_rf_kernel` (ivreg2 proper name: `Bartlett`, `Quadratic Spectral`, `Danielle`, …),
   `_rf_bwchoice` (`Automatic bw selection according to Newey-West (1994)` or the abw
   incompatibility text; empty otherwise).
@@ -162,7 +175,9 @@ Results added by the estimation commands:
 - Shared keys: `nx`, `nout`, `tol`, `maxiter`, `dof=<pairwise,clusters,continuous,firstpair>|none`;
   output positions (1-based among the output variables, 0 = none) `resid=`, `d=`, `groupvar=`,
   `fe=<k1,k2,…>|0` (one per saved slot: per saved term, intercept then slopes); matrices
-  `b=`, `V=`, `doft=` (n_slots × 5), each optional.
+  `b=`, `V=`, `doft=` (n_slots × 5), and optional bootstrap matrices (`b_bs=` 1×K, `bs_bias=` 1×K,
+  `bs_se=` 1×K, `bs_z0=` 1×K, `bs_reps_mat=` 1×K, `ci_normal=` 2×K, `ci_percentile=` 2×K,
+  `ci_bc=` 2×K), each optional.
 - `cached=<k1,k2,…>`: one entry per estimation variable (glm: y and x, not the offset), the
   1-based position of the same variable among prepare's model variables, whose stored values
   are used instead of a Stata read; 0 = read. Absent: every variable is read.

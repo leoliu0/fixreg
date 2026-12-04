@@ -158,6 +158,13 @@ fn vcov_kind(l: &List) -> Result<VcovKind> {
         "nw" => Ok(VcovKind::NeweyWest { lag: lag()? }),
         "dk" => Ok(VcovKind::DriscollKraay { lag: lag()? }),
         "conley" => Ok(VcovKind::Conley { cutoff: opt("cutoff")?, pixel: get_f64(l, "pixel")?, spherical: get_bool(l, "spherical")? }),
+        "bootstrap" => {
+            let seed_f = get_f64(l, "seed")?;
+            if !seed_f.is_finite() || seed_f < 0.0 || seed_f.fract() != 0.0 || seed_f > 9_007_199_254_740_992.0 {
+                return Err(invalid("fereg: `seed` must be a non-negative integer"));
+            }
+            Ok(VcovKind::Bootstrap { reps: get_usize(l, "reps")?, seed: seed_f as u64, level: get_f64(l, "level")? })
+        }
         s => Err(invalid(format!("fereg: unknown vcov type `{s}`"))),
     }
 }
@@ -266,17 +273,35 @@ fn rows_1based(v: &[u32]) -> Robj {
     Integers::from_values(v.iter().map(|&i| i as i32 + 1)).into()
 }
 
-/// Square row-major `k x k` matrix as an R matrix (column-major).
-fn matrix(v: &[f64]) -> Robj {
-    let k = (v.len() as f64).sqrt() as usize;
-    let mut cm = vec![0.0; v.len()];
-    for i in 0..k {
-        for j in 0..k {
-            cm[j * k + i] = v[i * k + j];
+/// Row-major `nrow x ncol` matrix as an R matrix (column-major).
+fn rect_matrix(v: &[f64], nrow: usize, ncol: usize) -> Robj {
+    let mut cm = vec![0.0; nrow * ncol];
+    for i in 0..nrow {
+        for j in 0..ncol {
+            cm[j * nrow + i] = v[i * ncol + j];
         }
     }
     let mut r: Robj = cm.into();
-    r.set_attrib("dim", [k as i32, k as i32]).expect("dim attribute");
+    r.set_attrib("dim", [nrow as i32, ncol as i32]).expect("dim attribute");
+    r
+}
+
+/// Square row-major `k x k` matrix as an R matrix (column-major).
+fn matrix(v: &[f64]) -> Robj {
+    let k = (v.len() as f64).sqrt() as usize;
+    rect_matrix(v, k, k)
+}
+
+/// Bootstrap confidence intervals (`k` rows of `[lo, hi]`) as a `k x 2` R matrix.
+fn ci_matrix(cis: &[[f64; 2]]) -> Robj {
+    let k = cis.len();
+    let mut cm = vec![0.0; k * 2];
+    for (i, &[lo, hi]) in cis.iter().enumerate() {
+        cm[i] = lo;
+        cm[k + i] = hi;
+    }
+    let mut r: Robj = cm.into();
+    r.set_attrib("dim", [k as i32, 2]).expect("dim attribute");
     r
 }
 
@@ -311,6 +336,27 @@ fn vcov_out(v: &VcovOutput) -> Robj {
         VcovKind::NeweyWest { lag } => ("nw", lag, None),
         VcovKind::DriscollKraay { lag } => ("dk", lag, None),
         VcovKind::Conley { cutoff, .. } => ("conley", None, cutoff),
+        VcovKind::Bootstrap { .. } => ("bootstrap", None, None),
+    };
+    let bootstrap: Robj = match &v.bootstrap {
+        Some(bs) => named(vec![
+            ("b_mean", reals(&bs.b_mean)),
+            ("bias", reals(&bs.bias)),
+            ("se", reals(&bs.se)),
+            ("z0", reals(&bs.z0)),
+            ("ci_normal", ci_matrix(&bs.ci_normal)),
+            ("ci_percentile", ci_matrix(&bs.ci_percentile)),
+            ("ci_bc", ci_matrix(&bs.ci_bc)),
+            ("draws", rect_matrix(&bs.draws, bs.reps_completed, bs.b_mean.len())),
+            ("reps_requested", int(bs.reps_requested)),
+            ("reps_completed", int(bs.reps_completed)),
+            ("reps_failed", int(bs.reps_failed)),
+            ("seed", (bs.seed as f64).into()),
+            ("level", real(bs.level)),
+            ("n_strata", bs.n_strata.map_or_else(|| ().into(), int)),
+            ("n_clusters", bs.n_clusters.map_or_else(|| ().into(), int)),
+        ]),
+        None => ().into(),
     };
     named(vec![
         ("kind", kind.into()),
@@ -325,6 +371,7 @@ fn vcov_out(v: &VcovOutput) -> Robj {
         ("cutoff", real(cutoff.unwrap_or(f64::NAN))),
         ("ssc_factor", real(v.ssc_factor)),
         ("psd_fixed", v.psd_fixed.into()),
+        ("bootstrap", bootstrap),
     ])
 }
 
@@ -513,6 +560,7 @@ struct InputR {
     weights: Robj,
     offset: Robj,
     cluster: Vec<Robj>,
+    strata: Robj,
     time: Robj,
     panel: Robj,
     lat: Robj,
@@ -558,6 +606,7 @@ impl InputR {
             weights: field(input, "weights"),
             offset: field(input, "offset"),
             cluster: list_items(input, "cluster")?,
+            strata: field(input, "strata"),
             time: field(input, "time"),
             panel: field(input, "panel"),
             lat: field(input, "lat"),
@@ -582,6 +631,7 @@ impl InputR {
             weights: opt_real(&self.weights, "weights")?,
             offset: opt_real(&self.offset, "offset")?,
             cluster: clusters(&self.cluster)?,
+            strata: indices(&self.strata, "strata")?,
             time: vv.time,
             panel: vv.panel,
             lat: vv.lat,
@@ -874,6 +924,7 @@ fn fereg_vcov(state: Robj, kind: List, ssc: List, factors: List, factor_names: S
         factors: &cols,
         factor_names: &names,
         cluster: &cl,
+        strata: &[],
         time: vv.time,
         panel: vv.panel,
         lat: vv.lat,
@@ -913,6 +964,48 @@ fn state_of(state: &Robj) -> Result<&FitState> {
     st.try_addr().map_err(|_| unavailable())
 }
 
+/// Percentile and bias-corrected bootstrap confidence intervals from stored draws (`B x k` R
+/// matrix) at a new confidence `level` in `(0, 1)`.
+#[extendr]
+fn fereg_bootstrap_ci(b_hat: Robj, draws: Robj, level: f64) -> Result<Robj> {
+    let beta = real_slice(&b_hat, "b_hat")?;
+    let k = beta.len();
+    let dim = draws
+        .get_attrib("dim")
+        .and_then(|d| d.as_integer_slice().map(|s| s.to_vec()))
+        .ok_or_else(|| invalid("fereg: `draws` must be a numeric matrix"))?;
+    if dim.len() != 2 || dim[0] < 0 || dim[1] < 0 {
+        return Err(invalid("fereg: `draws` must be a 2D matrix"));
+    }
+    let (b_reps, ncol) = (dim[0] as usize, dim[1] as usize);
+    if b_reps < 2 {
+        return Err(invalid("fereg: bootstrap CI requires at least 2 draws"));
+    }
+    if ncol != k {
+        return Err(invalid("fereg: `draws` columns must match `b_hat` length"));
+    }
+    if !level.is_finite() || level <= 0.0 || level >= 1.0 {
+        return Err(invalid("fereg: `level` must lie strictly between 0 and 1"));
+    }
+    let col_major = real_slice(&draws, "draws")?;
+    if col_major.len() != b_reps * k {
+        return Err(invalid("fereg: `draws` length does not match dimensions"));
+    }
+    let mut row_major = vec![0.0; b_reps * k];
+    for i in 0..b_reps {
+        for j in 0..k {
+            row_major[i * k + j] = col_major[j * b_reps + i];
+        }
+    }
+    let (_, s) = fereg_core::bootstrap::summarize_draws(row_major, b_reps, 0, 0, level, None, None, beta);
+    Ok(named(vec![
+        ("z0", reals(&s.z0)),
+        ("ci_normal", ci_matrix(&s.ci_normal)),
+        ("ci_percentile", ci_matrix(&s.ci_percentile)),
+        ("ci_bc", ci_matrix(&s.ci_bc)),
+    ]))
+}
+
 /// Version of the bundled fereg-core.
 #[extendr]
 fn fereg_core_version() -> &'static str {
@@ -929,5 +1022,6 @@ extendr_module! {
     fn fereg_bias_corr;
     fn fereg_apes;
     fn fereg_wildboot;
+    fn fereg_bootstrap_ci;
     fn fereg_core_version;
 }

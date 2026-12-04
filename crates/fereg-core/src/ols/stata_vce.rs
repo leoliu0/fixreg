@@ -14,7 +14,8 @@
 //! Meats are un-normalized sums ("N x m_omega"), in the convention of `vcov::robust_meat`:
 //! the callers' small-sample factors divide by N where the reference does.
 
-use crate::api::{Bandwidth, ConleyVce, Ctx, KernelVce, Psd, WeightKind};
+use crate::api::{Bandwidth, ConleyVce, Ctx, EstResult, KernelVce, NamedMat, Psd, WeightKind};
+use crate::bootstrap::BootstrapSummary;
 use crate::conley::{self, ConleyOpts};
 use crate::crv3::{self, JkProblem};
 use crate::error::RfError;
@@ -590,4 +591,43 @@ pub(crate) fn add_constant(codes: &[u32], g: usize, betas: Vec<f64>, w: Option<&
         }
     }
     out
+}
+
+/// Scatters bootstrap matrices (`b_bs`, `bias`, `bs_se`, `z0`, `bs_reps`, `ci_normal`,
+/// `ci_percentile`, `ci_bc`) across `k_all` columns using `pos` and appends bootstrap scalars.
+pub(crate) fn push_bootstrap_results(res: &mut EstResult, summary: &BootstrapSummary, pos: &[usize], k_all: usize) {
+    res.set_scalar("N_reps", summary.reps_completed as f64);
+    res.set_scalar("N_misreps", summary.reps_failed as f64);
+    res.set_scalar("bs_seed", summary.seed as f64);
+    res.set_scalar("level", ((summary.level * 100.0) * 1e10).round() / 1e10);
+    if let Some(ns) = summary.n_strata {
+        res.set_scalar("N_strata", ns as f64);
+    }
+    if k_all == 0 {
+        return;
+    }
+    let scatter_row = |src: &[f64], fill: f64| -> Vec<f64> {
+        let mut out = vec![fill; k_all];
+        for (&pa, &v) in pos.iter().zip(src) {
+            out[pa] = v;
+        }
+        out
+    };
+    let scatter_ci = |src: &[[f64; 2]]| -> Vec<f64> {
+        let mut out = vec![f64::NAN; 2 * k_all];
+        for (&pa, &[lo, hi]) in pos.iter().zip(src) {
+            out[pa] = lo;
+            out[k_all + pa] = hi;
+        }
+        out
+    };
+    let reps_vec = vec![summary.reps_completed as f64; pos.len()];
+    res.matrices.push(NamedMat { name: "b_bs".into(), rows: 1, cols: k_all, data: scatter_row(&summary.b_mean, 0.0) });
+    res.matrices.push(NamedMat { name: "bias".into(), rows: 1, cols: k_all, data: scatter_row(&summary.bias, 0.0) });
+    res.matrices.push(NamedMat { name: "bs_se".into(), rows: 1, cols: k_all, data: scatter_row(&summary.se, 0.0) });
+    res.matrices.push(NamedMat { name: "z0".into(), rows: 1, cols: k_all, data: scatter_row(&summary.z0, f64::NAN) });
+    res.matrices.push(NamedMat { name: "bs_reps".into(), rows: 1, cols: k_all, data: scatter_row(&reps_vec, 0.0) });
+    res.matrices.push(NamedMat { name: "ci_normal".into(), rows: 2, cols: k_all, data: scatter_ci(&summary.ci_normal) });
+    res.matrices.push(NamedMat { name: "ci_percentile".into(), rows: 2, cols: k_all, data: scatter_ci(&summary.ci_percentile) });
+    res.matrices.push(NamedMat { name: "ci_bc".into(), rows: 2, cols: k_all, data: scatter_ci(&summary.ci_bc) });
 }

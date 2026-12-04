@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::str::FromStr;
 
 use fereg_core::hac::Kernel;
-use fereg_core::{AbsorbTerm, AbsorberKind, Bandwidth, ConleyVce, DofOptions, Family, KernelVce, Psd, RfError, TimeVars, Vce, WeightKind};
+use fereg_core::{AbsorbTerm, AbsorberKind, Bandwidth, BootstrapVce, ConleyVce, DofOptions, Family, KernelVce, Psd, RfError, TimeVars, Vce, WeightKind};
 
 fn bad(msg: String) -> RfError {
     RfError::InvalidInput(format!("fereg plugin: {msg}"))
@@ -249,7 +249,7 @@ pub fn parse_vce(a: &Args, nfac: usize, nslope: usize, ncoord: usize) -> Result<
     let needs_cluster = matches!(vce, "cluster" | "crv3");
     match (needs_cluster, &cluster) {
         (true, None) => return Err(bad(format!("vce={vce} needs cluster="))),
-        (false, Some(_)) => return Err(bad("cluster= requires vce=cluster or vce=crv3".into())),
+        (false, Some(_)) if vce != "bootstrap" => return Err(bad("cluster= requires vce=cluster, vce=crv3, or vce=bootstrap".into())),
         _ => {}
     }
     Ok(match vce {
@@ -257,6 +257,37 @@ pub fn parse_vce(a: &Args, nfac: usize, nslope: usize, ncoord: usize) -> Result<
         "robust" => Vce::Robust,
         "cluster" => Vce::Cluster(cluster.unwrap_or_default()),
         "crv3" => Vce::Crv3(cluster.unwrap_or_default()),
+        "bootstrap" => {
+            if tvar.is_some() || ivar.is_some() {
+                return Err(bad("tvar=/ivar= is not allowed with vce=bootstrap".into()));
+            }
+            let bs_cl = match cluster {
+                None => Vec::new(),
+                Some(mut ds) if ds.len() == 1 => ds.pop().unwrap(),
+                Some(_) => return Err(code(198, "vce(bootstrap) supports at most one cluster dimension")),
+            };
+            let strata = match a.str_opt("strata") {
+                None => Vec::new(),
+                Some(s) => {
+                    let mut ds = s.split(';').map(|d| index_list(d, nfac, "strata factor")).collect::<Result<Vec<_>, _>>()?;
+                    if ds.len() != 1 {
+                        return Err(code(198, "vce(bootstrap) supports at most one strata dimension"));
+                    }
+                    ds.pop().unwrap()
+                }
+            };
+            let reps: usize = a.num_or("bs_reps", 50)?;
+            if reps < 2 {
+                return Err(code(198, "reps() must be an integer >= 2"));
+            }
+            let seed: u64 = a.num_or("bs_seed", 1)?;
+            let level_pct: f64 = a.num_or("bs_level", 95.0)?;
+            if !level_pct.is_finite() || level_pct <= 0.0 || level_pct >= 100.0 {
+                return Err(code(198, "level() must be strictly between 0 and 100"));
+            }
+            let level = level_pct / 100.0;
+            Vce::Bootstrap(BootstrapVce { cluster: bs_cl, strata, reps, seed, level })
+        }
         "hc2" => Vce::Hc2,
         "hc3" => Vce::Hc3,
         "dkraay" => {
@@ -384,16 +415,26 @@ mod tests {
             let mut t = vec!["prepare"];
             t.extend_from_slice(v);
             let a = args(&t);
-            let r = parse_vce(&a, 3, 1, ncoord);
-            if r.is_ok() {
-                a.finish().unwrap();
-            }
-            r
+            parse_vce(&a, 3, 1, ncoord).and_then(|v| a.finish().map(|()| v))
         };
         assert_eq!(vce(&["vce=cluster", "cluster=1;2*3"], 0).unwrap(), Vce::Cluster(vec![vec![0], vec![1, 2]]));
         assert!(vce(&["vce=cluster"], 0).is_err());
         assert!(vce(&["vce=robust", "cluster=1"], 0).is_err());
         assert_eq!(vce(&["vce=crv3", "cluster=2"], 0).unwrap(), Vce::Crv3(vec![vec![1]]));
+        assert_eq!(
+            vce(&["vce=bootstrap"], 0).unwrap(),
+            Vce::Bootstrap(BootstrapVce { cluster: Vec::new(), strata: Vec::new(), reps: 50, seed: 1, level: 0.95 })
+        );
+        assert_eq!(
+            vce(&["vce=bootstrap", "cluster=2*3", "strata=1", "bs_reps=200", "bs_seed=42", "bs_level=90"], 0).unwrap(),
+            Vce::Bootstrap(BootstrapVce { cluster: vec![1, 2], strata: vec![0], reps: 200, seed: 42, level: 0.9 })
+        );
+        assert_eq!(vce(&["vce=bootstrap", "cluster=1;2"], 0).unwrap_err().rc(), 198);
+        assert_eq!(vce(&["vce=bootstrap", "bs_reps=1"], 0).unwrap_err().rc(), 198);
+        assert_eq!(vce(&["vce=bootstrap", "bs_level=100"], 0).unwrap_err().rc(), 198);
+        assert_eq!(vce(&["vce=bootstrap", "bs_level=0"], 0).unwrap_err().rc(), 198);
+        assert!(vce(&["vce=bootstrap", "bw=2", "kernel=bartlett", "tvar=1"], 0).is_err());
+        assert!(vce(&["vce=robust", "strata=1"], 0).is_err());
         assert_eq!(vce(&["vce=hc3"], 0).unwrap(), Vce::Hc3);
         let tv = TimeVars { time: 2, panel: Some(0), delta: 2.0 };
         assert_eq!(vce(&["vce=dkraay", "tvar=3", "ivar=1", "tdelta=2", "dkbw=4"], 0).unwrap(), Vce::Dkraay { time: tv.clone(), bw: Some(4) });

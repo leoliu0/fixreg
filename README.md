@@ -82,7 +82,9 @@ Variances follow reghdfe and ivreghdfe: `vce(unadjusted)`, `vce(robust)`, `vce(c
 with absorbed fixed effects), `vce(crv3 clustvars)` and `vce(conley latvar lonvar, cutoff(#))`.
 `wildboot()` adds wild bootstrap tests, p-values and confidence intervals for `fereg`, `feppml`
 and `felogit` (WCR/WCU with MacKinnon–Nielsen–Webb `11`/`13`/`31`/`33`, heteroskedastic `HC1`/`HC2`/`HC3`,
-Davidson–MacKinnon WRE for IV and score bootstrap for GLMs/IV). See `help fereg`, `help feppml` and `help felogit`.
+Davidson–MacKinnon WRE for IV and score bootstrap for GLMs/IV), and `vce(bootstrap, ...)`
+adds nonparametric pairs, cluster, and stratified bootstrap with normal, percentile, and
+bias-corrected intervals (`estat bootstrap`). See `help fereg`, `help feppml` and `help felogit`.
 `felogit` adds logitfe's bias corrections and APEs: `analytical`, `jackknife` (`ss1`, `ss2`, `js`,
 `sj`, `jj`, `double`, `multiple()`), `ape`, `lags()`, `ibias()`, `tbias()`, `population()` and
 `network`.
@@ -121,7 +123,9 @@ Data can be pandas or polars. The result classes (`Feols`, `Feiv`, `Fepois`, `Fe
 with `vcov_kwargs={"time_id": ..., "panel_id": ..., "lag": ...}`, at estimation or post hoc.
 fereg extensions: HC2/HC3 with fixed effects, CRV3 for IV and logit, Newey–West /
 Driscoll–Kraay for IV, and fixest's Conley estimator (`vcov="conley"`,
-`vcov_kwargs={"lat": ..., "lon": ..., "cutoff": "100km"}`). `wildboottest()` / `m.wildboottest()`
+`vcov_kwargs={"lat": ..., "lon": ..., "cutoff": "100km"}`), and nonparametric pairs, cluster, and
+stratified bootstrap (`vcov="bootstrap"` or `{"bootstrap": "firm"}`, with
+`confint(ci_type=...)` and `bootstrap_summary()`). `wildboottest()` / `m.wildboottest()`
 provides wild bootstrap inference across OLS, IV and GLMs (MNW `11`/`13`/`31`/`33`, WRE, score,
 CI inversion). Not implemented: probit; `nid` variances (`NotImplementedError`); `ccv`, `decompose`, `ritest`,
 plotting and DiD helpers. `Felogit.bias_corr()` and `Felogit.get_apes()` follow alpaca's
@@ -166,7 +170,9 @@ clustering (`~firm`, `~firm + year`, `"twoway"`), Newey–West (`NW(2) ~ firm + 
 (`DK(2) ~ year`), Conley (`conley(100) ~ lat + lon`, `conley("60mi")`) and fixest's request
 objects (`NW()`, `vcov_NW()`, `vcov_conley()`, `vcov_hetero(type = "hc3")`, ...). CRV3
 (`vcov = crv3 ~ firm`, `vcov_crv3()`) is a fereg extension with fixest's cluster correction,
-and `boottest()` provides wild bootstrap tests and confidence intervals across OLS, IV and GLMs.
+nonparametric pairs/cluster/stratified bootstrap (`vcov = "bootstrap"`, `bootstrap(...) ~ firm`,
+`vcov_bootstrap()`, `confint(type = ...)`, `bootstrap_summary()`) is available across OLS, IV,
+Poisson, and logit, and `boottest()` provides wild bootstrap tests and confidence intervals across OLS, IV and GLMs.
 Not implemented: `fixef.rm = "infinite_coef"`, panel operators `l()`/`f()`/`d()`, `mvsw()`, the
 `.[]`/`..ctrl` formula macros, and variances given as functions or matrices. `fixef.tol` and
 `fixef.iter` are the settings of fereg's solver (defaults 1e-8 and 16000), which stops on a

@@ -579,6 +579,191 @@ memory bandwidth, so only the rows that are bound by computation gain (T=1 above
 - Thin LTO with 16 codegen units builds 5× faster and is within 2% either way; the release
   profile is unchanged.
 
+## 2026-11-29: bootstrap, wild bootstrap and CRV3
+
+Measured with `bench_csv` (new modes: `--vcov boot:B[:cluster:a]`, `--vcov crv3:a`,
+`--wildboot B` for H0: first coefficient = 0 with Rademacher weights), T=16, fixest "simple"
+panels, `y x1 | indiv_id + year` unless noted. The machine was shared (other jobs, load 3–12):
+the ratios below are far beyond that noise, and the small effects (items 24–25) were measured as
+interleaved A/B runs. Every row keeps its bits except the closed forms of item 22 (relative
+differences ≤ 1e-13 against the refits).
+
+| Row | Before | After | Ratio |
+|---|---|---|---|
+| Wild cluster bootstrap OLS 1e6, cluster `indiv_id` (G = 100k), B = 9999 | 26.60 s | 1.95 s | 13.7× |
+| Wild cluster bootstrap OLS 1e6, cluster `firm_id` (G = 4348), B = 9999 | 0.785 s | 0.067 s | 11.7× |
+| same, `x1`–`x5`, 3 FEs | 1.034 s | 0.110 s | 9.4× |
+| WRE (IV) 1e6, cluster `firm_id`, B = 999 | 1.491 s | 0.146 s | 10.2× |
+| Wild score bootstrap Poisson 1e6, cluster `firm_id`, B = 999 | 1.226 s | 0.551 s | 2.2× |
+| Heteroskedastic wild bootstrap 1e5, B = 999 | 0.303 s | 0.191 s | 1.6× |
+| Heteroskedastic wild bootstrap 1e4, `x1 x2`, B = 9999 | 1.454 s | 0.112 s | 13× |
+| Cluster bootstrap OLS 1e6, cluster `indiv_id`, B = 999 | 8.03 s | 0.169 s | 47× |
+| Cluster bootstrap OLS 1e5, cluster `firm_id` (refits), B = 199 | 0.123 s | 0.058 s | 2.1× |
+| Pairs bootstrap OLS 1e5, 3 FEs (refits), B = 199 | 0.206 s | 0.102 s | 2.0× |
+| Cluster bootstrap Poisson 1e5, cluster `indiv_id` (refits), B = 199 | 0.523 s | 0.286 s | 1.8× |
+| Pairs bootstrap OLS 1e6, no FE, `x1`–`x3`, B = 999 | 0.572 s | 0.579 s | 1.0 |
+| CRV3 OLS 1e5, cluster `indiv_id` (10k clusters) | 2.60 s | 0.0093 s | 280× |
+| CRV3 OLS 1e6, cluster `indiv_id` (100k clusters) | (100k refits) | 0.047 s | |
+| CRV3 OLS 1e5, cluster `firm_id` (refits) | 0.118 s | 0.089 s | 1.3× |
+
+The estimation rows of the 2026-11-19 table give identical bits and times within noise
+(item 25: OLS 1e7 3 FEs 0.174 → 0.170 s interleaved).
+
+### 18. Wild bootstrap draws in parallel
+
+The draw loops of the wild cluster (WCR/WCU, MNW 13/31/33), score and WRE bootstraps split the
+draws into tasks of `par::CHUNK` = 16384 draws, a row chunk size: with B ≤ 16384 the whole loop
+was one task on one thread (78% of the 26.6 s above). They now take about four tasks per worker
+(`weights::draw_chunk`). Each draw is computed on its own, so the results do not depend on the
+split.
+
+### 19. Clustered weights generated per draw
+
+`cluster_matrix` stored the B × G weight matrix (8 GB at G = 100k, B = 9999). The weights of
+draw b come from `SplitMix64::stream(seed, b)` alone, so `ClusterDraws` keeps the matrix only up
+to 64 MiB (it is read again by every CI evaluation of the score and WRE bootstraps) and otherwise
+regenerates each draw's row in the task that uses it. Rademacher signs take one branch-free
+expression per weight (same values).
+
+### 20. Heteroskedastic wild bootstrap: concurrent batches
+
+The batches of draws ran one after another, each parallel over its 16384-row chunks only: 7 tasks
+at 1e5 rows, one at 1e4. Batches are independent (streams per draw and row chunk), so as many run
+at once as the row chunks leave workers idle, within the accumulator budget of one accumulator
+per worker.
+
+### 21. Pools sized for replications
+
+`fit::fit`, `fit::wildboot` and the Stata OLS/IV/GLM estimators sized their pool with
+`threads_for(threads, n)`, one worker per 16384 rows: a bootstrap, wild bootstrap or CRV3 at
+1e5 rows had 7 workers, at ≤ 16384 rows one. `threads_for_reps` also counts the replications
+(bootstrap draws, wild bootstrap draws, one jackknife refit per cluster).
+
+### 22. Closed forms with FE terms not nested in the cluster
+
+The CRV3 and cluster-bootstrap closed forms (per-cluster Grams of the block residualized once)
+required every FE term to be nested in the cluster; `absorb(id year)` with `cluster(id)` fell
+back to one full refit per cluster or draw. `crv3::partial_nest` absorbs the nested terms and
+turns the others, when they are plain intercept terms with at most 64 levels in all, into dummy
+columns (one per level present, the first dropped once the constant is spanned) placed before the
+regressors; by Frisch–Waugh–Lovell the coefficients equal those with every term absorbed.
+`Lay::solve` drops collinear dummies silently (a level absent from a draw or left-out cluster)
+and reports only the other columns; `gather::Col::Indicator` builds the dummies without
+materializing them. The bootstrap uses the dummies only when the unit Grams fit their memory
+budget (item 23); otherwise it refits. Tests: crossed terms alone and with a nested term, OLS and
+IV, weighted, against the refits (CRV3 within 1e-14, bootstrap draws within 1e-9).
+
+### 23. Cluster bootstrap: precomputed unit Grams
+
+The clustered closed form streamed the rows in every draw when units averaged fewer rows than
+columns (`mean_unit_rows < r`). A draw reads each unit's packed Gram once, never more work than
+its rows, so the rows are streamed only when the unit Grams exceed 256 MB (draws differ from the
+streamed ones in the last bits).
+
+### 24. Refits: coefficients only, one pool per worker
+
+Bootstrap and CRV3 refits ran `fit::fit` in full. `fit::fit_coefs_in` returns a linear model
+without instruments once its coefficients are known (no y statistics, residual pass, R² or
+variance matrix) and runs in the caller's pool: each refit worker starts one pool for its loop
+instead of one per refit, and a single worker uses the outer pool. Pairs bootstrap 1e6 3 FEs
+B = 199: 2.03 → 1.80 s; 1e4, B = 999: 0.059 → 0.052 s; CRV3 by `firm_id`: 0.118 → 0.089 s.
+
+### 25. OLS outputs
+
+The OLS output phase wrote the fitted values (80 MB at 1e7) to compute sq.cor even when they are
+not returned, and copied the kept-row index. The fitted values are now written only when kept
+(sq.cor from the same chunk sums) and the index is moved.
+
+### Not done
+
+- Wild cluster bootstrap with large G: each draw streams the per-cluster data (6 MB at
+  G = 100k); blocking several draws per cluster pass (as matrix products) would reuse it from
+  cache.
+- Bootstrap refits of GLMs start IRLS from scratch; a warm start from the full-sample fit would
+  save iterations but moves the draws at the tolerance level.
+- Pairs bootstrap without FEs draws n bounded integers and increments a count per draw at random
+  (4 MB per task); bucketing the draws would make the counts cache-friendly with the same values.
+
+## 2026-11-30: blocked wild bootstrap draws
+
+Measured as on 2026-11-29 (`bench_csv`, T=16). "Before" is the end of that round re-run on an
+idle machine; every row keeps its bits.
+
+| Row | Before | After | Ratio |
+|---|---|---|---|
+| Wild cluster bootstrap OLS 1e6, cluster `indiv_id` (G = 100k), B = 9999 | 1.907 s | 0.315 s | 6.1× |
+| Wild cluster bootstrap OLS 1e6, cluster `firm_id` (G = 4348), B = 9999 | 0.071 s | 0.024 s | 2.9× |
+| same, `x1`–`x5`, 3 FEs | 0.094 s | 0.050 s | 1.9× |
+| WRE (IV) 1e6, cluster `firm_id`, B = 999 | 0.138 s | 0.057 s | 2.4× |
+| Wild score bootstrap Poisson 1e6, cluster `firm_id`, B = 999 | 0.546 s | 0.519 s | 1.05× |
+| Heteroskedastic wild bootstrap 1e5, B = 999 | 0.201 s | 0.037 s | 5.4× |
+| Heteroskedastic wild bootstrap 1e4, `x1 x2`, B = 9999 | 0.112 s | 0.025 s | 4.5× |
+| Cluster bootstrap OLS 1e6, cluster `indiv_id`, B = 999 | 0.171 s | 0.105 s | 1.6× |
+| Pairs bootstrap OLS 1e6, no FE, `x1`–`x3`, B = 999 | 0.582 s | 0.360 s | 1.6× |
+
+### 26. Clustered wild bootstrap draws in blocks
+
+The draw loops of the WCR/WCU `11` OLS and score bootstraps (one-way, error clusters = bootstrap
+clusters) read every cluster's numerator, coefficient-shift and FE-shift rows once per draw, in
+generic loops over the dimensions: about 25 ns per cluster and draw. `wildboot::blocked::Draws11`
+evaluates eight draws at a time, the draw index innermost. Pass 1 (sums over the clusters) keeps
+four accumulators of eight lanes in registers across a tile of 256 clusters; pass 2 builds the
+scores of several clusters at once (their dot products are independent) and adds their outer
+products to the variance cluster by cluster. Each tile's weights come from the draws' streams
+(Rademacher signs straight from the stream words into the lanes). Every draw adds its terms in
+cluster order with the same expressions, so the draws are bit-identical; a test compares 67
+configurations (4 weight types, FE none/nested/crossed, weights, q = 1 and 2, enumeration,
+Poisson score) bit for bit with the per-draw loop.
+
+The lanes are 64-byte aligned and copied as whole values: `target-cpu=x86-64-v2` tunes for Sandy
+Bridge, which splits unaligned 32-byte loads and stores in two even inside `avx2` functions.
+
+### 27. WRE draws in blocks
+
+The same blocking for the clustered WRE (IV) bootstrap: pass 1 sums the instrument-space rows,
+each lane's 2SLS solve runs on its own, pass 2 builds the cell scores. The WRE confidence interval
+re-runs the bootstrap at every trial value (about 15 times here).
+
+### 28. Heteroskedastic wild bootstrap in lanes
+
+One weight per row and draw: the loops called `fill_from_rng` with a one-element slice for each
+(25% of the time) and kept each draw's sums in memory. `weights::draw_one` gives the same value
+inline, and `blocked::HeteroLanes` runs eight draws per row in lanes (each with its own stream per
+row chunk) when there are no frequency weights and no dense FE projection.
+
+### 29. Variance of the cell scores at q = 1 and 2
+
+`Cells::variance_from_cell_q` with one subset (one-way clustering) runs fixed-width loops for q = 1
+and 2 (same operations in the same order). The per-draw loops of WRE outside the blocked case, MNW
+and multiway clustering call it once per draw.
+
+### 30. GLM score bootstrap: parallel elementwise setup
+
+Each restricted GLM refit (15 for the confidence interval here) built its offset,
+eta = link(mu), copies and working residuals serially: 7 ms of a 30 ms refit at 1e6 rows. They
+now run in parallel row chunks.
+
+### 31. Bootstrap Gram sums
+
+Pairs bootstrap without FEs: each draw's count-weighted Gram was accumulated into a runtime-width
+matrix in memory; it is now specialized by width (`dispatch_width!`, sums in registers).
+Clustered closed form: the unit Grams are added packed (one contiguous multiply-add per unit) and
+unpacked once.
+
+### Not done
+
+- AVX-512: Zen 5 runs 512-bit vectors at full rate, which would double the arithmetic rate of the
+  blocked loops, but the target feature needs Rust 1.89 (MSRV 1.85).
+- `-C target-feature=-slow-unaligned-mem-32` keeps whole the unaligned 32-byte accesses of all
+  AVX2 kernels (about 10,000 split accesses across 369 functions): 1–2.5% on the 1e7 rows at
+  T=16, nothing at T=1, and rustc warns that the flag will become an error.
+- The GLM score bootstrap's confidence interval refits the restricted GLM 14 times (0.30 s of
+  0.52 s). The point estimate is evaluated once per side; extrapolated warm starts would move the
+  results at the tolerance level.
+- MNW 13/31/33 and multiway clustering keep the per-draw loops.
+- Pairs bootstrap counts: random increments into a 4 MB array (17% of the time); `u8` counts with
+  an overflow fallback would fit in L2.
+
 ## Earlier tuning (commit log)
 
 - `0a25c0f`, `738d70f`: one-pass (parallel) sample scan, uninitialized read buffers.

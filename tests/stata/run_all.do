@@ -46,7 +46,7 @@ if (_rc) {
 		exit 9
 	}
 }
-foreach t in test_parse test_ols test_iv test_ppml test_logit test_dkraay test_hac test_hc test_crv3 test_conley test_logitfe test_wildboot {
+foreach t in test_parse test_ols test_iv test_ppml test_logit test_dkraay test_hac test_hc test_crv3 test_conley test_logitfe test_wildboot test_bootstrap {
 	di as text _n "{hline 78}" _n "running `t'.do" _n "{hline 78}"
 	quietly cd "`here'"
 	do `t'.do

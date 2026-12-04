@@ -17,13 +17,14 @@
 #' @param vcov Variance type, as in fixest: a string (`"iid"`, the default; `"hetero"` (HC1),
 #'   `"hc2"`, `"hc3"`, `"cluster"` (first `panel.id` variable, else first fixed effect),
 #'   `"twoway"`, `"threeway"`, `"fourway"`, `"NW"` / `"newey_west"`, `"DK"` /
-#'   `"driscoll_kraay"`, `"conley"`, and fereg's extension `"crv3"`; case and unique
+#'   `"driscoll_kraay"`, `"conley"`, and fereg's extensions `"crv3"` and `"bootstrap"` (case and unique
 #'   abbreviations are accepted), a one-sided formula (`~cl`, `~cl1 + cl2`, up to four
 #'   dimensions, `~cl1^cl2` clusters on the interaction), a formula `type ~ variables`
 #'   (`NW ~ id + period`, `NW(2) ~ id + period`, `NW ~ period` (time series without
 #'   `panel.id`), `DK(2) ~ period`, `conley(100) ~ lat + lon`, `conley("60mi") ~ lat + lon`,
-#'   `crv3 ~ g1 + g2`; `+ ssc(...)` among the variables sets the small-sample correction) or a
-#'   request object (see [vcov_requests]). Variables of Newey-West and Driscoll-Kraay variances
+#'   `crv3 ~ g1 + g2`, `bootstrap ~ cl`, `bootstrap(reps = 200, seed = 1) ~ cl`; `+ ssc(...)`
+#'   among the variables sets the small-sample correction) or a
+#'   request object (see [vcov_requests], including [bootstrap()] and [vcov_bootstrap()]). Variables of Newey-West and Driscoll-Kraay variances
 #'   default to `panel.id`, Conley coordinates are guessed from the column names. Rows with
 #'   missing values in a variance variable are removed (counted as "vcov" in the NA note).
 #' @param weights Observation weights: a one-sided formula (`~w`), a column name or a vector.
@@ -315,7 +316,7 @@ fit_setup <- function(m, args, data, env, n, w, off, drop, cache) {
   input <- list(
     n = n, y = y, x = lin$cols, endog = endo, inst = if (is_iv) inst$cols else list(),
     factors = reg$cols, factor_names = reg$names, fe = fe$core,
-    slopes = slope_reg$cols, weights = w, offset = off, cluster = vc$cluster,
+    slopes = slope_reg$cols, weights = w, offset = off, cluster = vc$cluster, strata = vc$strata,
     time = vc$time, panel = vc$panel, lat = vc$lat, lon = vc$lon, drop = drop
   )
   spec <- list(
@@ -379,19 +380,53 @@ vcov_matrix <- function(vout, perm, names) {
   V
 }
 
+permute_bootstrap <- function(bs, perm, nm) {
+  ci_perm <- function(m) {
+    out <- m[perm, , drop = FALSE]
+    dimnames(out) <- list(nm, c("lower", "upper"))
+    out
+  }
+  draws <- bs$draws[, perm, drop = FALSE]
+  colnames(draws) <- nm
+  list(
+    b_mean = stats::setNames(bs$b_mean[perm], nm),
+    bias = stats::setNames(bs$bias[perm], nm),
+    se = stats::setNames(bs$se[perm], nm),
+    z0 = stats::setNames(bs$z0[perm], nm),
+    ci_normal = ci_perm(bs$ci_normal),
+    ci_percentile = ci_perm(bs$ci_percentile),
+    ci_bc = ci_perm(bs$ci_bc),
+    draws = draws,
+    reps_requested = as.integer(bs$reps_requested),
+    reps_completed = as.integer(bs$reps_completed),
+    reps_failed = as.integer(bs$reps_failed),
+    seed = bs$seed,
+    level = bs$level,
+    n_strata = if (is.null(bs$n_strata)) NULL else as.integer(bs$n_strata),
+    n_clusters = if (is.null(bs$n_clusters)) NULL else as.integer(bs$n_clusters)
+  )
+}
+
 set_vcov <- function(res, vout, v, ssc_used) {
-  V <- vcov_matrix(vout, res$coef_perm, names(res$coefficients))
+  perm <- res$coef_perm
+  nm <- names(res$coefficients)
+  V <- vcov_matrix(vout, perm, nm)
+  bs <- if (!is.null(vout$bootstrap)) permute_bootstrap(vout$bootstrap, perm, nm) else NULL
+  if (!is.null(bs)) v$seed <- bs$seed
   vinfo <- list(
     type = v$type, dims = v$dims, label = vcov_label(v, vout), ssc = ssc_used,
     df_k = vout$df_k, df_t = nan_na(vout$df_t), t_dist = vout$t_dist,
     n_clusters = stats::setNames(vout$n_clusters, vapply(v$dims, dim_label, "")),
-    n_periods = nan_na(vout$n_periods), psd_fixed = vout$psd_fixed, request = v
+    n_periods = nan_na(vout$n_periods), psd_fixed = vout$psd_fixed, request = v,
+    bootstrap = bs
   )
   attr(V, "type") <- vinfo$label
   attr(V, "df.K") <- vinfo$df_k
   attr(V, "df.t") <- vinfo$df_t
   # fixest's attribute G: clusters per dimension; Newey-West / Driscoll-Kraay: time periods.
-  if (v$type %in% c("cluster", "crv3")) attr(V, "G") <- vinfo$n_clusters
+  if (v$type %in% c("cluster", "crv3") || (v$type == "bootstrap" && length(vinfo$n_clusters) > 0L)) {
+    attr(V, "G") <- vinfo$n_clusters
+  }
   if (v$type %in% c("nw", "dk")) attr(V, "G") <- vinfo$n_periods
   apply_vcov(res, V, vinfo)
 }
@@ -399,6 +434,7 @@ set_vcov <- function(res, vout, v, ssc_used) {
 apply_vcov <- function(res, V, vinfo) {
   res$cov.scaled <- V
   res$vcov_info <- vinfo
+  res$bootstrap <- vinfo$bootstrap
   res$coeftable <- make_coeftable(res$coefficients, V, vinfo)
   attr(res$coeftable, "vcov_type") <- vinfo$label
   res$se <- res$coeftable[, 2]

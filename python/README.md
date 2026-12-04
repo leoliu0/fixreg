@@ -33,7 +33,10 @@ four-way); Newey–West `"NW"` and Driscoll–Kraay `"DK"` with
 raises): HC2/HC3 with fixed effects, CRV3 for IV and logit (logit refits), Newey–West /
 Driscoll–Kraay for IV and Driscoll–Kraay without `panel_id`, and fixest's Conley spatial HAC:
 `vcov="conley", vcov_kwargs={"lat": "lat", "lon": "lon", "cutoff": "100km"}` (`cutoff` in km
-or `"60mi"`, default deduced as fixest; `pixel`, `distance="triangular"|"spherical"`).
+or `"60mi"`, default deduced as fixest; `pixel`, `distance="triangular"|"spherical"`), plus
+nonparametric pairs or one-way cluster bootstrap (`vcov="bootstrap"` or `vcov={"bootstrap": "firm"}`
+with `vcov_kwargs={"reps": 200, "seed": 42, "strata": ..., "level": 0.95}`, supporting
+`confint(ci_type="normal"|"percentile"|"bc")` and `bootstrap_summary()`).
 
 Fixed-effects logit bias corrections and average partial effects (pyfixest has neither; names and
 numbers follow the R package alpaca 0.3.5's `biasCorr()` / `getAPEs()`):

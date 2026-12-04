@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 
 from ._binding import (
+    bootstrap_ci,
     core_ssc,
     factor_arg,
     pchisq_upper,
@@ -163,6 +164,8 @@ class Feols:
     # ----------------------------------------------------------------- variance
 
     def _df_t_from(self, v: dict, spec: VcovSpec):
+        if spec.kind == "bootstrap":
+            return None
         if v["df_t"] is not None:
             return v["df_t"] if spec.is_clustered else _as_int(v["df_t"])
         # GLM: pyfixest still reports the t degrees of freedom (inference is normal).
@@ -181,6 +184,7 @@ class Feols:
         self._vcov_type_detail = spec.detail
         self._is_clustered = spec.is_clustered
         self._clustervar = list(spec.cluster) if spec.is_clustered else None
+        self._bootstrap = v.get("bootstrap")
         self._ssc = np.array([v["ssc_factor"]])
         self._psd_fixed = bool(v["psd_fixed"])
         # pyfixest's HAC attributes (as requested; None = default), plus the Newey-West /
@@ -201,7 +205,7 @@ class Feols:
         b = self._beta_hat
         self._se = np.sqrt(np.diagonal(self._vcov)) if self._k else np.array([])
         self._tstat = b / self._se if self._k else np.array([])
-        if self._method in _NORMAL_METHODS:
+        if self._method in _NORMAL_METHODS or self._vcov_spec.kind == "bootstrap":
             self._pvalue = 2.0 * np.asarray(pnorm(-np.abs(self._tstat)))
             z = abs(qnorm(alpha / 2))
         else:
@@ -213,9 +217,9 @@ class Feols:
         """Recomputes the variance matrix under ``vcov`` / ``vcov_kwargs`` (as in
         :func:`fereg.feols`) without refitting the model; returns ``self``.
 
-        The cluster, time, panel and coordinate columns are read from the stored data, or from
-        ``data`` (a frame with the rows of the estimation data). ``{"CRV3": ...}`` re-estimates
-        the model with the jackknife (its leave-one-cluster-out refits need the full fit).
+        The cluster, strata, time, panel and coordinate columns are read from the stored data, or from
+        ``data`` (a frame with the rows of the estimation data). ``{"CRV3": ...}`` and bootstrap
+        re-estimate the model (their refits need the full fit).
         """
         state = self._out.state
         if state is None:
@@ -232,14 +236,15 @@ class Feols:
                 f"{self._out.nobs_origin} input rows."
             )
         spec = parse_vcov(vcov, vcov_kwargs, columns=list(src.columns))
-        inputs = vcov_inputs(src, list(spec.cluster), spec.columns())
-        if spec.kind == "crv3":
-            v = self._refit_vcov(spec, inputs["factors"])
+        if spec.kind in ("crv3", "bootstrap"):
+            v = self._refit_vcov(spec, src)
         else:
             if self._is_iv and spec.kind in ("hc2", "hc3"):
                 # pyfixest `_deparse_vcov_input`.
                 raise VcovTypeNotSupportedError("HC2 and HC3 inference types are not supported for IV regressions.")
+            inputs = vcov_inputs(src, list(spec.cluster), spec.columns())
             factors = inputs.pop("factors")
+            inputs.pop("strata", None)
             v = state.vcov(
                 spec.kind,
                 ssc=core_ssc(self._ssc_dict),
@@ -253,23 +258,49 @@ class Feols:
         self.get_inference()
         return self
 
-    def _refit_vcov(self, spec: VcovSpec, cluster_factors: list) -> dict:
-        """Variance matrix of a re-estimation of the model with ``spec`` (clustered by
-        ``cluster_factors``, columns over the estimation data's rows)."""
+    def _refit_vcov(self, spec: VcovSpec, src: Any) -> dict:
+        """Variance matrix of a re-estimation of the model with ``spec`` (cluster and strata over ``src``)."""
+        from .design import factor_column
         from .estimation import fit_context
 
         d = self._design
+        extra_factors = []
+        cluster_dims = []
         base = len(d.factors)
+        for c in spec.cluster:
+            dim = []
+            for p in c.split("^"):
+                dim.append(base + len(extra_factors))
+                extra_factors.append(factor_column(src, p.strip()))
+            cluster_dims.append(dim)
+        strata_dims = None
+        if spec.strata is not None:
+            strata_dims = []
+            for p in spec.strata.split("^"):
+                strata_dims.append(base + len(extra_factors))
+                extra_factors.append(factor_column(src, p.strip()))
         design = replace(
             d,
-            factors=list(d.factors) + list(cluster_factors),
-            cluster=[[base + i] for i in range(len(cluster_factors))],
+            factors=list(d.factors) + extra_factors,
+            cluster=cluster_dims,
             cluster_names=list(spec.cluster),
+            strata=strata_dims,
+            strata_name=spec.strata,
         )
         with warnings.catch_warnings():
             # The fit's warnings (singletons, collinearity) were issued at estimation.
             warnings.simplefilter("ignore")
-            return fit_context(self._ctx, vcov=spec, design=design, lean=True).vcov
+            refit = fit_context(self._ctx, vcov=spec, design=design, lean=True)
+        if (
+            refit.nobs != self._N
+            or refit.coef_source != self._out.coef_source
+            or not np.allclose(refit.coef, self._out.coef, rtol=1e-10, atol=1e-10)
+        ):
+            raise ValueError(
+                f"Re-estimation for '{spec.detail}' did not reproduce the original model sample or coefficients; "
+                "check for missing values in cluster/strata columns or changes to the data."
+            )
+        return refit.vcov
 
     # ----------------------------------------------------------------- fit statistics
 
@@ -316,10 +347,12 @@ class Feols:
         diff = R @ self._beta_hat - q
         w = diff.T @ np.linalg.pinv(R @ self._vcov @ R.T) @ diff
         self._wald_statistic = w
-        if distribution == "F" and (not np.array_equal(R, np.eye(self._k)) or not np.all(q == 0)):
-            warnings.warn(
-                "Distribution changed to chi2, as R is not an identity matrix and q is not a zero vector."
-            )
+        is_boot = self._vcov_spec.kind == "bootstrap"
+        if distribution == "F" and (is_boot or not np.array_equal(R, np.eye(self._k)) or not np.all(q == 0)):
+            if not is_boot:
+                warnings.warn(
+                    "Distribution changed to chi2, as R is not an identity matrix and q is not a zero vector."
+                )
             distribution = "chi2"
         if distribution == "F":
             self._f_statistic = w / self._dfn
@@ -419,10 +452,20 @@ class Feols:
         joint: bool = False,
         seed: int | None = None,
         reps: int = 10_000,
+        ci_type: str = "normal",
     ) -> pd.DataFrame:
-        """Confidence intervals (t for OLS/IV, normal for GLMs)."""
+        """Confidence intervals (t for OLS/IV, normal for GLMs and bootstrap; ``ci_type`` in
+        ``{"normal", "percentile", "bc"}``)."""
         if joint:
             raise NotImplementedError("joint (simultaneous) confidence intervals are not supported by fereg.")
+        if ci_type not in ("normal", "percentile", "bc"):
+            raise ValueError("ci_type must be 'normal', 'percentile', or 'bc'.")
+        if not (0.0 < float(alpha) < 1.0):
+            raise ValueError("alpha must be strictly between 0 and 1.")
+        if ci_type != "normal" and self._bootstrap is None:
+            raise ValueError(
+                f"ci_type='{ci_type}' requires bootstrap inference (vcov='bootstrap' or {{'bootstrap': ...}})."
+            )
         if keep or drop:
             coefnames = _select_order_coefs(self._coefnames, keep, drop, bool(exact_match))
         else:
@@ -430,15 +473,55 @@ class Feols:
         idx = [i for i, c in enumerate(self._coefnames) if c in coefnames]
         if not idx:
             raise ValueError("No coefficients match the keep/drop patterns.")
-        if self._method in _NORMAL_METHODS:
-            crit = abs(qnorm(alpha / 2))
+        if self._bootstrap is not None:
+            level = 1.0 - float(alpha)
+            bs = self._bootstrap
+            if abs(level - bs["level"]) < 1e-12:
+                cis = bs[f"ci_{ci_type}"]
+            else:
+                cis = bootstrap_ci(self._beta_hat, bs["draws"], level)[f"ci_{ci_type}"]
+            lo = cis[idx, 0]
+            hi = cis[idx, 1]
         else:
-            crit = abs(qt(alpha / 2, self._df_t))
-        se = np.sqrt(np.diagonal(self._vcov))[idx]
-        b = self._beta_hat[idx]
-        out = pd.DataFrame({f"{alpha / 2 * 100:.1f}%": b - crit * se, f"{(1 - alpha / 2) * 100:.1f}%": b + crit * se})
+            if self._method in _NORMAL_METHODS:
+                crit = abs(qnorm(alpha / 2))
+            else:
+                crit = abs(qt(alpha / 2, self._df_t))
+            se = np.sqrt(np.diagonal(self._vcov))[idx]
+            b = self._beta_hat[idx]
+            lo, hi = b - crit * se, b + crit * se
+        out = pd.DataFrame({f"{alpha / 2 * 100:.1f}%": lo, f"{(1 - alpha / 2) * 100:.1f}%": hi})
         out.index = [self._coefnames[i] for i in idx]
         return out
+
+    def bootstrap_summary(self, alpha: float | None = None) -> pd.DataFrame:
+        """Observed coefficients, bootstrap mean, bias, SE, and Normal / Percentile / BC intervals."""
+        bs = self._bootstrap
+        if bs is None:
+            raise ValueError("bootstrap_summary() requires a model fitted with vcov='bootstrap'.")
+        level = bs["level"] if alpha is None else 1.0 - float(alpha)
+        if not (0.0 < level < 1.0):
+            raise ValueError("alpha must be strictly between 0 and 1.")
+        if abs(level - bs["level"]) < 1e-12:
+            ci_n, ci_p, ci_bc = bs["ci_normal"], bs["ci_percentile"], bs["ci_bc"]
+        else:
+            res = bootstrap_ci(self._beta_hat, bs["draws"], level)
+            ci_n, ci_p, ci_bc = res["ci_normal"], res["ci_percentile"], res["ci_bc"]
+        return pd.DataFrame(
+            {
+                "Observed": self._beta_hat,
+                "Bootstrap Mean": bs["b_mean"],
+                "Bias": bs["bias"],
+                "Std. Error": bs["se"],
+                "CI Normal Lower": ci_n[:, 0] if self._k else np.array([]),
+                "CI Normal Upper": ci_n[:, 1] if self._k else np.array([]),
+                "CI Percentile Lower": ci_p[:, 0] if self._k else np.array([]),
+                "CI Percentile Upper": ci_p[:, 1] if self._k else np.array([]),
+                "CI BC Lower": ci_bc[:, 0] if self._k else np.array([]),
+                "CI BC Upper": ci_bc[:, 1] if self._k else np.array([]),
+            },
+            index=pd.Index(self._coefnames, name="Coefficient"),
+        )
 
     def summary(self, digits: int = 3) -> None:
         from .summary import summary
@@ -695,7 +778,7 @@ class Feiv(Feols):
                 inst_names=[],
             )
             spec = ctx.vcov
-            if spec.is_clustered:
+            if spec.is_clustered and spec.kind != "bootstrap":
                 # pyfixest clusters the first stage by the first cluster variable only.
                 spec = parse_vcov({spec.detail: spec.cluster[0]})
                 design = replace(design, cluster=list(d.cluster[:1]), cluster_names=list(d.cluster_names[:1]))

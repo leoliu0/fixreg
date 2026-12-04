@@ -48,7 +48,7 @@ separation checks, same output and the same stored results, computed by a parall
 {synopt :{opt d}}save the sum of the fixed effects in {it:_ppmlhdfe_d} (overwritten if it exists){p_end}
 
 {syntab:Model}
-{synopt :{opth vce:(feppml##vce:vcetype)}}{opt r:obust} (default), {opt cl:uster} {it:clustervars} (multi-way allowed), {opt dk:raay} [{it:#}], {opt hc2}, {opt hc3}, {opt crv3} {it:clustervars}, or {opt conley} {it:latvar lonvar}[{cmd:,} {it:conley_options}]{p_end}
+{synopt :{opth vce:(feppml##vce:vcetype)}}{opt r:obust} (default), {opt cl:uster} {it:clustervars} (multi-way allowed), {opt dk:raay} [{it:#}], {opt hc2}, {opt hc3}, {opt crv3} {it:clustervars}, {opt conley} {it:latvar lonvar}[{cmd:,} {it:conley_options}], or {opt boot:strap} [{it:clustvar}][{cmd:,} {it:bs_options}]{p_end}
 {synopt :{opth cl:uster(varlist)}}synonym of {cmd:vce(cluster} {it:varlist}{cmd:)}{p_end}
 {synopt :{opt bw()} {opt kernel()} {opt dkraay()} {opt psd0} {opt psda}}kernel (HAC) variances, as in {help fereg##variance:fereg}{p_end}
 {synopt :{opth exp:osure(varname)}}include ln({it:varname}) in the model with coefficient constrained to 1{p_end}
@@ -135,7 +135,9 @@ asymptotic factor T/(T-1)); the {cmd:ivreghdfe} kernel options {opt bw()}, {opt 
 N/(N-1), or G/(G-1) with clustering); {opt vce(hc2)} and {opt vce(hc3)} (leverage of the IRLS-weighted design
 including the fixed effects, no factor); {opt vce(crv3 clustervars)} (leave-one-cluster-out refits, factor
 G/(G-1); the jackknifed {cmd:_cons} is the linearized one); {opt vce(conley ...)} ({cmd:fixest}'s Conley
-variance, factor N/(N-1)). The header adds the lines of {cmd:fereg} (DK bandwidth, Conley cutoff, kernel).
+variance, factor N/(N-1)); and {opt vce(bootstrap} [{it:clustvar}][{cmd:,} {it:bs_options}]{cmd:)}
+(nonparametric pairs or one-way cluster bootstrap, see {help fereg##variance:fereg}; stores
+{cmd:e(b_bs)}, {cmd:e(ci_*)} for {cmd:estat bootstrap}). The header adds the lines of {cmd:fereg}.
 
 {phang}
 {opt exposure(varname)} and {opt offset(varname)} add ln({it:varname}) or {it:varname} to the linear
@@ -305,6 +307,7 @@ All statistics except {opt xb} and {opt stdp} require {opt d()} when fixed effec
 {phang2}{cmd:. feppml hours age ttl_exp tenure, absorb(idcode year occ_code) vce(cluster idcode)}{p_end}
 {phang2}{cmd:. feppml hours age ttl_exp, absorb(fe1=idcode fe2=year) d(dsum) threads(8)}{p_end}
 {phang2}{cmd:. feppml hours age ttl_exp tenure, absorb(idcode year) vce(cluster idcode) wildboot(tenure = 0, reps(499) seed(7))}{p_end}
+{phang2}{cmd:. feppml hours age ttl_exp tenure, absorb(idcode year) vce(bootstrap idcode, reps(99) seed(7))}{p_end}
 
 
 {marker results}{...}
@@ -347,6 +350,7 @@ remain in the sample{p_end}
 {synopt:{cmd:e(N_clustervars)}}number of cluster variables{p_end}
 {synopt:{cmd:e(dkraay_bw)}, {cmd:e(bw)}, {cmd:e(conley_cutoff)}, {cmd:e(conley_pixel)}}as {help fereg##results:fereg}{p_end}
 {synopt:{cmd:e(wb_*)} scalars, macros, and {cmd:e(wb_ci)}}wild score bootstrap results, as {help fereg##results:fereg}{p_end}
+{synopt:{cmd:e(N_reps)}, {cmd:e(b_bs)}, {cmd:e(ci_*)}, ...}nonparametric bootstrap results ({cmd:vce(bootstrap)}), as {help fereg##results:fereg}{p_end}
 
 {synoptset 24 tabbed}{...}
 {p2col 5 24 28 2: Macros}{p_end}
@@ -362,8 +366,8 @@ remain in the sample{p_end}
 {synopt:{cmd:e(title2)}}{cmd:Absorbing # HDFE group(s)}{p_end}
 {synopt:{cmd:e(title3)}}{cmd:Statistics robust to heteroskedasticity} (clustered errors, {cmd:dkraay}, {cmd:conley}, kernels){p_end}
 {synopt:{cmd:e(title4)}}second line for {cmd:dkraay} and {cmd:conley}{p_end}
-{synopt:{cmd:e(vce)}}{cmd:robust}, {cmd:cluster}, {cmd:dkraay}, {cmd:hc2}, {cmd:hc3}, {cmd:crv3}, {cmd:conley}, or {cmd:ivreghdfe}'s description with a kernel{p_end}
-{synopt:{cmd:e(vcetype)}}{cmd:Robust}; {cmd:Robust HC2}, {cmd:Robust HC3}, {cmd:CRV3}, {cmd:Conley}{p_end}
+{synopt:{cmd:e(vce)}}{cmd:robust}, {cmd:cluster}, {cmd:dkraay}, {cmd:hc2}, {cmd:hc3}, {cmd:crv3}, {cmd:conley}, {cmd:bootstrap}, or {cmd:ivreghdfe}'s description with a kernel{p_end}
+{synopt:{cmd:e(vcetype)}}{cmd:Robust}; {cmd:Robust HC2}, {cmd:Robust HC3}, {cmd:CRV3}, {cmd:Conley}, {cmd:Bootstrap}{p_end}
 {synopt:{cmd:e(kernel)}, {cmd:e(tvar)}, {cmd:e(ivar)}, {cmd:e(bwchoice)}, {cmd:e(hacsubtitleV)}, {cmd:e(hacsubtitleV2)}}kernel variances, as {help fereg##results:fereg}{p_end}
 {synopt:{cmd:e(conley_lat)}, {cmd:e(conley_lon)}, {cmd:e(conley_distance)}}Conley coordinates and distance{p_end}
 {synopt:{cmd:e(clustvar)}}cluster variables{p_end}

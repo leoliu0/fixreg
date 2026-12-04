@@ -39,3 +39,7 @@ fereg_apes <- function(input, spec, at, ape, nthreads) {
 fereg_wildboot <- function(input, spec, wb, nthreads) {
   rust_result(.Call(wrap__fereg_wildboot, input, spec, wb, as.integer(nthreads)))
 }
+
+fereg_bootstrap_ci <- function(b_hat, draws, level) {
+  rust_result(.Call(wrap__fereg_bootstrap_ci, b_hat, draws, as.double(level)))
+}

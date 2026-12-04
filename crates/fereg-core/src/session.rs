@@ -93,6 +93,7 @@ pub struct Session {
     pub(crate) terms: Vec<Term>,
     pub(crate) clusters: Vec<ClusterDim>,
     pub(crate) wb_cluster: Option<ClusterDim>,
+    pub(crate) boot_strata: Option<ClusterDim>,
     pub(crate) vce: Vce,
     pub(crate) weight_kind: WeightKind,
     /// Raw weights per kept observation (kept order).
@@ -192,6 +193,10 @@ impl Session {
 
     pub fn clusters(&self) -> &[ClusterDim] {
         &self.clusters
+    }
+
+    pub fn boot_strata(&self) -> Option<&ClusterDim> {
+        self.boot_strata.as_ref()
     }
 
     pub fn vce(&self) -> &Vce {
@@ -300,6 +305,11 @@ impl Session {
             cd.codes = c.codes;
             cd.g = c.n as usize;
         }
+        if let Some(cd) = &mut self.boot_strata {
+            let c = factor::compact(&Codes { codes: std::mem::take(&mut cd.codes), n: cd.g as u32 }, &alive);
+            cd.codes = c.codes;
+            cd.g = c.n as usize;
+        }
         self.vdata.filter(&alive);
         self.weights = self.weights.as_ref().map(|w| filter(w, &alive));
         self.y_sep = self.y_sep.as_ref().map(|y| filter(y, &alive));
@@ -387,6 +397,17 @@ fn validate(p: &Prep) -> Result<(), RfError> {
     if matches!(&p.vce, Vce::Cluster(d) | Vce::Crv3(d) if d.is_empty()) {
         return bad("cluster dimension references an invalid factor");
     }
+    if let Vce::Bootstrap(b) = &p.vce {
+        if b.strata.iter().any(|&f| f >= p.factors.len()) {
+            return bad("bootstrap strata references an invalid factor");
+        }
+        if b.reps < 2 {
+            return bad("bootstrap replications must be at least 2");
+        }
+        if !b.level.is_finite() || b.level <= 0.0 || b.level >= 1.0 {
+            return bad("bootstrap confidence level must be strictly between 0 and 1");
+        }
+    }
     if let Some(tv) = p.vce.time_vars() {
         for f in std::iter::once(tv.time).chain(tv.panel) {
             if !matches!(p.factors.get(f), Some(FactorValues::Num(_))) {
@@ -463,7 +484,18 @@ fn prepare_in_pool(p: &Prep, ctx: &Ctx, kind: AbsorberKind, pool: &Pool) -> Resu
     let cluster_dims = p.vce.cluster_dims();
     let cluster_dims = cluster_dims.as_slice();
     let term_factors: Vec<&[usize]> = p.absorb.iter().map(|t| t.factors.as_slice()).collect();
-    let (term_codes, cluster_codes) = term_and_cluster_codes(codes, &term_factors, cluster_dims, pool)?;
+    let strata_spec: Option<Vec<usize>> = match &p.vce {
+        Vce::Bootstrap(b) if !b.strata.is_empty() => Some(b.strata.clone()),
+        _ => None,
+    };
+    let (term_codes, mut cluster_codes) = if let Some(st) = &strata_spec {
+        let mut all_dims = cluster_dims.to_vec();
+        all_dims.push(st.clone());
+        term_and_cluster_codes(codes, &term_factors, &all_dims, pool)?
+    } else {
+        term_and_cluster_codes(codes, &term_factors, cluster_dims, pool)?
+    };
+    let boot_strata_raw = strata_spec.and_then(|_| cluster_codes.pop());
     ctx.check()?;
 
     let mut alive = vec![true; p.n];
@@ -491,6 +523,14 @@ fn prepare_in_pool(p: &Prep, ctx: &Ctx, kind: AbsorberKind, pool: &Pool) -> Resu
         counts,
     };
     let mut session = Session::from_parts(parts, kind, pool, ctx)?;
+    if let Some((factors, c)) = boot_strata_raw {
+        let restricted = if session.n() < p.n {
+            factor::restrict(&c, &session.kept_index, pool)?
+        } else {
+            c
+        };
+        session.boot_strata = Some(ClusterDim { factors, codes: restricted.codes, g: restricted.n as usize });
+    }
     session.vdata = vce_data(p, &session.kept_index, pool)?;
     Ok(session)
 }
@@ -587,6 +627,7 @@ impl Session {
             terms,
             clusters,
             wb_cluster: None,
+            boot_strata: None,
             vce,
             weight_kind,
             weights,

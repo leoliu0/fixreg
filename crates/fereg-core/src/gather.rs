@@ -64,6 +64,8 @@ pub enum Col<'a> {
     Values(&'a [f64]),
     /// The constant 1 (an intercept column).
     One,
+    /// The dummy of one level: 1 where `codes[i] == level`, else 0.
+    Indicator { codes: &'a [u32], level: u32 },
 }
 
 impl Col<'_> {
@@ -72,6 +74,7 @@ impl Col<'_> {
         match self {
             Col::Values(v) => v[i],
             Col::One => 1.0,
+            Col::Indicator { codes, level } => f64::from(u8::from(codes[i] == *level)),
         }
     }
 }

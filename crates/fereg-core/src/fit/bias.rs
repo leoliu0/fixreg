@@ -402,6 +402,9 @@ pub fn bias_corr(input: &FitInput, spec: &FitSpec, opts: &BiasOptions, ctx: &Ctx
     if spec.vcov == VcovKind::Crv3 {
         return invalid("CRV3 is not available after bias correction");
     }
+    if matches!(spec.vcov, VcovKind::Bootstrap { .. }) {
+        return invalid("bootstrap is not available after bias correction");
+    }
     input::validate(input, spec)?;
     let which = resolve_which(input, opts)?;
     par::with_pool(par::threads_for(ctx.threads, input.n), |pool| {
@@ -634,7 +637,7 @@ struct SubFitter<'a> {
 
 impl<'a> SubFitter<'a> {
     fn new(input: &FitInput<'a>, spec: &FitSpec, xj: &'a [usize], binary: &'a [bool], pre: &'a [u32], kept: &[u32], full: &'a SubFit) -> SubFitter<'a> {
-        let base = FitInput { cluster: Vec::new(), time: None, panel: None, lat: None, lon: None, drop: None, ..input.clone() };
+        let base = FitInput { cluster: Vec::new(), strata: Vec::new(), time: None, panel: None, lat: None, lon: None, drop: None, ..input.clone() };
         let spec = FitSpec { vcov: VcovKind::Iid, keep_resid: true, keep_fixef: false, keep_state: false, ..spec.clone() };
         let in_full = pre.iter().map(|i| kept.binary_search(i).is_ok()).collect();
         let shortcut = spec.flavor == Flavor::Fixest;

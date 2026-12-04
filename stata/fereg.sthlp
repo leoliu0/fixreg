@@ -63,7 +63,7 @@ supported.
 {synopt :{opt noa:bsorb}}absorb only the constant (same as omitting {opt absorb()}){p_end}
 
 {syntab:Model}
-{synopt :{opth vce:(fereg##vce:vcetype)}}{opt un:adjusted} (default), {opt r:obust}, {opt cl:uster} {it:clustervars} (multi-way allowed), {opt dk:raay} [{it:#}], {opt hc2}, {opt hc3}, {opt crv3} {it:clustervars}, or {opt conley} {it:latvar lonvar}[{cmd:,} {it:conley_options}]{p_end}
+{synopt :{opth vce:(fereg##vce:vcetype)}}{opt un:adjusted} (default), {opt r:obust}, {opt cl:uster} {it:clustervars} (multi-way allowed), {opt dk:raay} [{it:#}], {opt hc2}, {opt hc3}, {opt crv3} {it:clustervars}, {opt conley} {it:latvar lonvar}[{cmd:,} {it:conley_options}], or {opt boot:strap} [{it:clustvar}][{cmd:,} {it:bs_options}]{p_end}
 {synopt :{opth cl:uster(varlist)}}synonym of {cmd:vce(cluster} {it:varlist}{cmd:)}{p_end}
 {synopt :{opth res:iduals(newvar)}}save the regression residuals; required by several {help fereg##postestimation:predict} options{p_end}
 {synopt :{opt res:iduals}}save the residuals in {it:_reghdfe_resid} (overwritten if it exists){p_end}
@@ -168,7 +168,7 @@ Several cluster variables give multi-way clustering (Cameron, Gelbach and Miller
 adjustment applied when the variance matrix is not positive semidefinite. A cluster variable may be an
 interaction such as {it:firm#year}, and may be a string variable. {cmd:pweight}s imply {cmd:vce(robust)} and
 cannot be combined with {cmd:vce(unadjusted)}. The time-series, leverage-based, jackknife and spatial
-variances ({opt dkraay}, {opt hc2}, {opt hc3}, {opt crv3}, {opt conley} and the kernel options) are described
+variances ({opt dkraay}, {opt hc2}, {opt hc3}, {opt crv3}, {opt conley}, {opt bootstrap} and the kernel options) are described
 in {help fereg##variance:Variance estimators}.
 
 {phang}
@@ -295,6 +295,16 @@ degrees. Without {opt cutoff()} the cutoff is {cmd:fixest}'s data-driven choice 
 {opt distance()} is {cmd:fixest}'s planar approximation ({cmd:triangular}, default) or the great-circle distance
 ({cmd:spherical}). The small-sample factor is N/(N-df_m-df_a), and e(df_r) = N-df_m-df_a.
 
+{phang}
+{opt vce(bootstrap} [{it:clustvar}] [{cmd:,} {opt r:eps(#)} {opt seed(#)} {opt cl:uster(var)} {opt st:rata(varlist)} {opt l:evel(#)}]{cmd:)}
+(also {opt bs}, {opt boot}): native nonparametric pairs or one-way cluster bootstrap (clustered when
+{it:clustvar} or {opt cluster()} is given, optionally stratified by {opt strata()}). Uses thread-independent
+replications, empirical VCE with (B_ok - 1) denominator (no small-sample adjustment), normal z inference, and
+stores {cmd:e(b_bs)}, {cmd:e(bias)}, {cmd:e(se)}, {cmd:e(z0)}, {cmd:e(reps)}, {cmd:e(ci_normal)},
+{cmd:e(ci_percentile)} and {cmd:e(ci_bc)} for {cmd:estat bootstrap}. Cannot be combined with {opt wildboot()},
+HAC/kernel options, multi-way clustering, or unclustered {cmd:fweight}s (which are allowed when
+clustered). With fine fixed effects (small group size), pairs bootstrap can inflate variance; prefer clustering at the fixed-effect level.
+
 
 {marker ignored}{...}
 {title:Accepted but ignored, and unsupported options}
@@ -322,10 +332,10 @@ depends on the algorithm and differs from {cmd:reghdfe}'s split.{p_end}
 {phang2}o {cmd:e(ic)} reports the iterations of {cmd:fereg}'s solver, which differ from {cmd:reghdfe}'s.
 Estimation messages read "(fereg converged in # iterations)".{p_end}
 {phang2}o String variables are allowed inside fixed-effect and cluster interactions ({cmd:reghdfe} rejects them).{p_end}
-{phang2}o {cmd:e(estat_cmd)} is {cmd:fereg_estat} (OLS), which provides the subcommands of {cmd:reghdfe_estat}
-({cmd:estat summarize}, {cmd:estat vce}, {cmd:estat ic}); unlike {cmd:reghdfe_estat}, {cmd:estat summarize}
-passes its variable list and options on to {help estat summarize}. After IV estimation it is not set, as after
-{cmd:ivreghdfe}.{p_end}
+{phang2}o {cmd:e(estat_cmd)} is {cmd:fereg_estat} (OLS, and IV with {cmd:vce(bootstrap)}), which provides
+{cmd:estat bootstrap} as well as the subcommands of {cmd:reghdfe_estat} ({cmd:estat summarize}, {cmd:estat vce},
+{cmd:estat ic}); unlike {cmd:reghdfe_estat}, {cmd:estat summarize} passes its variable list and options on to
+{help estat summarize}. After non-bootstrap IV estimation it is not set, as after {cmd:ivreghdfe}.{p_end}
 {phang2}o When the model fits the data exactly (residual sum of squares at most 1e-20 times the total sum of
 squares), {cmd:fereg} prints a note after the table that the standard errors are not meaningful
 ({cmd:reghdfe} prints nothing). The stored results are not affected.{p_end}
@@ -382,6 +392,8 @@ e(df_m) + 1 parameters). Typing {cmd:fereg} without arguments replays the result
 {phang2}{cmd:. fereg ln_wage age ttl_exp tenure, absorb(idcode year) vce(hc3)}{p_end}
 {phang2}{cmd:. fereg ln_wage age ttl_exp tenure, absorb(idcode year) vce(crv3 ind_code)}{p_end}
 {phang2}{cmd:. fereg ln_wage age ttl_exp tenure, absorb(idcode year) vce(cluster idcode) wildboot(tenure = 0, reps(999) seed(42))}{p_end}
+{phang2}{cmd:. fereg ln_wage age ttl_exp tenure, absorb(idcode year) vce(bootstrap idcode, reps(99) seed(42))}{p_end}
+{phang2}{cmd:. estat bootstrap, all}{p_end}
 
 
 {marker results}{...}
@@ -432,6 +444,8 @@ e(df_m) + 1 parameters). Typing {cmd:fereg} without arguments replays the result
 {synopt:{cmd:e(wb_reps)}, {cmd:e(wb_reps_feasible)}, {cmd:e(wb_q)}}bootstrap replications, feasible count, and restrictions count{p_end}
 {synopt:{cmd:e(wb_full_enum)}, {cmd:e(wb_impose_null)}, {cmd:e(wb_ssc)}, {cmd:e(wb_level)}}full-enumeration flag, null-imposed flag, small-sample factor, and CI level{p_end}
 {synopt:{cmd:e(wb_n_clust)}, {cmd:e(wb_point)}, {cmd:e(wb_se)}, {cmd:e(wb_ci_lo)}, {cmd:e(wb_ci_hi)}}bootstrap clusters, point estimate, bootstrap SE, and CI endpoints ({cmd:q = 1}){p_end}
+{synopt:{cmd:e(N_reps)}, {cmd:e(N_misreps)}, {cmd:e(bs_seed)}, {cmd:e(level)}, {cmd:e(N_strata)}, {cmd:e(bs_version)}}nonparametric bootstrap counts, seed, level, strata, and version ({cmd:vce(bootstrap)}){p_end}
+{synopt:{cmd:e(chi2)}, {cmd:e(p)}, {cmd:e(chi2df)}}Wald chi-squared test, p-value, and degrees of freedom ({cmd:vce(bootstrap)}){p_end}
 
 {synoptset 24 tabbed}{...}
 {p2col 5 24 28 2: Macros}{p_end}
@@ -447,8 +461,10 @@ e(df_m) + 1 parameters). Typing {cmd:fereg} without arguments replays the result
 {synopt:{cmd:e(title2)}}{cmd:Absorbing # HDFE group(s)}{p_end}
 {synopt:{cmd:e(title3)}}{cmd:Statistics robust to heteroskedasticity} (clustered errors, {cmd:dkraay}, {cmd:conley}); with a kernel, {cmd:e(hacsubtitleV)}{p_end}
 {synopt:{cmd:e(title4)}}{cmd:and autocorrelation (Driscoll-Kraay)} ({cmd:dkraay}), {cmd:and spatial correlation (Conley)} ({cmd:conley}); with a kernel, {cmd:e(hacsubtitleV2)}{p_end}
-{synopt:{cmd:e(vce)}}{cmd:ols}, {cmd:robust}, {cmd:cluster}, {cmd:dkraay}, {cmd:hc2}, {cmd:hc3}, {cmd:crv3} or {cmd:conley}; with a kernel, {cmd:ivreghdfe}'s description (e.g. {cmd:robust hac bartlett bw=3}){p_end}
-{synopt:{cmd:e(vcetype)}}{cmd:Robust} for robust, clustered, Driscoll-Kraay and HAC errors; {cmd:Robust HC2}, {cmd:Robust HC3} ({cmd:regress}); {cmd:CRV3}; {cmd:Conley}{p_end}
+{synopt:{cmd:e(vce)}}{cmd:ols}, {cmd:robust}, {cmd:cluster}, {cmd:dkraay}, {cmd:hc2}, {cmd:hc3}, {cmd:crv3}, {cmd:conley} or {cmd:bootstrap}; with a kernel, {cmd:ivreghdfe}'s description (e.g. {cmd:robust hac bartlett bw=3}){p_end}
+{synopt:{cmd:e(vcetype)}}{cmd:Robust} for robust, clustered, Driscoll-Kraay and HAC errors; {cmd:Robust HC2}, {cmd:Robust HC3} ({cmd:regress}); {cmd:CRV3}; {cmd:Conley}; {cmd:Bootstrap}{p_end}
+{synopt:{cmd:e(prefix)}}{cmd:bootstrap} ({cmd:vce(bootstrap)}){p_end}
+{synopt:{cmd:e(seed)}, {cmd:e(strata)}, {cmd:e(chi2type)}}bootstrap seed string, strata variable, and {cmd:Wald} ({cmd:vce(bootstrap)}){p_end}
 {synopt:{cmd:e(kernel)}}kernel ({cmd:Bartlett}, {cmd:Parzen}, {cmd:Truncated}, {cmd:Tukey-Hanning}, {cmd:Tukey-Hamming}, {cmd:Quadratic Spectral}, {cmd:Danielle}, {cmd:Tent}){p_end}
 {synopt:{cmd:e(tvar)}, {cmd:e(ivar)}}time and panel variables of the kernel{p_end}
 {synopt:{cmd:e(bwchoice)}}bandwidth selection of {cmd:bw(auto)}{p_end}
@@ -472,6 +488,8 @@ e(df_m) + 1 parameters). Typing {cmd:fereg} without arguments replays the result
 {synopt:{cmd:e(V)}}variance-covariance matrix of the estimators{p_end}
 {synopt:{cmd:e(dof_table)}}absorbed degrees of freedom: categories, redundant, coefficients, inexact, nested{p_end}
 {synopt:{cmd:e(wb_ci)}}1 x 2 wild bootstrap confidence interval ({cmd:q = 1}){p_end}
+{synopt:{cmd:e(b_bs)}, {cmd:e(bias)}, {cmd:e(se)}, {cmd:e(z0)}, {cmd:e(reps)}}bootstrap means, bias, SEs, bias-correction z0, and completed replications ({cmd:vce(bootstrap)}){p_end}
+{synopt:{cmd:e(ci_normal)}, {cmd:e(ci_percentile)}, {cmd:e(ci_bc)}}2 x K bootstrap normal, percentile, and BC confidence intervals ({cmd:vce(bootstrap)}){p_end}
 
 {synoptset 24 tabbed}{...}
 {p2col 5 24 28 2: Functions}{p_end}

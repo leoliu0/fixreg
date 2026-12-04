@@ -30,8 +30,20 @@ pub struct EstKeys {
     pub cached: Vec<usize>,
 }
 
+const BOOTSTRAP_MATS: [(&str, &str); 8] = [
+    ("b_bs", "b_bs"),
+    ("bs_bias", "bias"),
+    ("bs_se", "bs_se"),
+    ("bs_z0", "z0"),
+    ("bs_reps_mat", "bs_reps"),
+    ("ci_normal", "ci_normal"),
+    ("ci_percentile", "ci_percentile"),
+    ("ci_bc", "ci_bc"),
+];
+
 /// Parses token, threads/verbose/serialio, rowread, nout, the output positions and `cached`,
-/// plus the matrix-name keys in `mat_keys` (`(key, EstResult matrix name)`).
+/// plus the matrix-name keys in `mat_keys` (`(key, EstResult matrix name)`) and optional
+/// bootstrap result matrices.
 pub fn keys(a: &Args, mat_keys: &[(&str, &'static str)]) -> Result<EstKeys, RfError> {
     let token = a.str_req("token")?.to_string();
     let common = a.common(SERIALIO_DEFAULT)?;
@@ -45,6 +57,7 @@ pub fn keys(a: &Args, mat_keys: &[(&str, &'static str)]) -> Result<EstKeys, RfEr
     };
     let matrices = mat_keys
         .iter()
+        .chain(BOOTSTRAP_MATS.iter())
         .filter_map(|(key, res)| a.str_opt(key).map(|name| (name.to_string(), *res)))
         .collect();
     let cached = match a.str_opt("cached") {

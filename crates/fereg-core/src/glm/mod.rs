@@ -31,6 +31,7 @@ use crate::absorber::SolveOpts;
 use crate::api::{
     Ctx, EstResult, Family, GlmCollinear, GlmConvention, GlmOptions, GlmParts, Guess, Layout, NamedMat, Psd, SeparationCheck, Spec, Vce, WeightKind,
 };
+use crate::bootstrap::{BootProblem, BootstrapOptions, BootstrapSummary};
 use crate::crv3::{JkModel, JkProblem};
 use crate::leverage::FeCols;
 use crate::ols::stata_vce;
@@ -350,8 +351,9 @@ impl Session {
         // through EstResult::notes and the returned counts instead.
         let muted = Ctx { threads: ctx.threads, verbose: ctx.verbose, interrupt: ctx.interrupt, log: &|_: &str| {} };
         let ctx = if conv == GlmConvention::Fixest { &muted } else { ctx };
+        let reps = self.vce.replications().max(wb.map_or(0, |(_, w)| w.reps));
         let (res, wb_res, parts, _) =
-            par::with_pool(par::threads_for(ctx.threads, self.n()), |pool| self.glm_in_pool(rows, lay.nx, offset, s, g, conv, mode, false, (false, None, 0.0, None), wb, ctx, pool))??;
+            par::with_pool(par::threads_for_reps(ctx.threads, self.n(), reps), |pool| self.glm_in_pool(rows, lay.nx, offset, s, g, conv, mode, false, (false, None, 0.0, None), wb, ctx, pool))??;
         Ok((res, wb_res, parts))
     }
 
@@ -369,7 +371,7 @@ impl Session {
         ctx: &Ctx,
     ) -> Result<(EstResult, GlmEngineExtra), RfError> {
         validate_with(self, &rows, lay, offset.as_deref(), s, g, true)?;
-        let (res, _, _, extra) = par::with_pool(par::threads_for(ctx.threads, self.n()), |pool| {
+        let (res, _, _, extra) = par::with_pool(par::threads_for_reps(ctx.threads, self.n(), self.vce.replications()), |pool| {
             self.glm_in_pool(rows, lay.nx, offset, s, g, conv, OutMode::Engine, keep_unadjusted_vce, ml, None, ctx, pool)
         })??;
         let extra = extra.ok_or_else(|| RfError::Internal("glm_for_engine: missing engine outputs".into()))?;
@@ -1064,6 +1066,9 @@ impl Session {
             }
             (v, ..) => v.clone(),
         };
+        if matches!(&vce, Vce::Bootstrap(b) if b.cluster.is_empty()) && fw {
+            return Err(RfError::Code(101, "fweights not allowed with unclustered vce(bootstrap)".into()));
+        }
         let fill_row = |i: usize, a: &mut [f64]| {
             let row = &block[i * r..(i + 1) * r];
             for j in 0..k {
@@ -1094,6 +1099,7 @@ impl Session {
         let cluster_list = || self.clusters.iter().map(|c| c.g as f64).collect::<Vec<f64>>();
         let mut extra: Vec<(&str, f64)> = Vec::new();
         let mut macros: Vec<(String, String)> = Vec::new();
+        let mut boot_summary: Option<(BootstrapSummary, Vec<usize>)> = None;
         let score = |i: usize, a: &mut [f64]| {
             fill_row(i, a);
             e[i] * wv[i]
@@ -1193,6 +1199,102 @@ impl Session {
                 if self.clusters.len() > 1 && vcov::fix_psd(&mut v, msize, false) {
                     notes.push("Warning: VCV matrix was non-positive semi-definite; adjustment from Cameron, Gelbach & Miller applied.".to_string());
                 }
+                v
+            }
+            Vce::Bootstrap(bs) => {
+                let kept_cols: Vec<usize> = (0..k).filter(|&j| !dropped[j]).collect();
+                let kc = |v: &[f64]| fe_recovery::to_kept_order(v, row_order, pool);
+                let y = kc(&d.y)?;
+                let xs: Vec<Vec<f64>> = kept_cols.iter().map(|&j| kc(&(0..n).map(|i| d.x[i * k + j]).collect::<Vec<_>>())).collect::<Result<_, _>>()?;
+                let xr: Vec<&[f64]> = xs.iter().map(Vec::as_slice).collect();
+                let off = d.off.as_deref().map(kc).transpose()?;
+                let twk = tw.map(kc).transpose()?;
+                let fe: Vec<FeCols> =
+                    self.terms.iter().map(|t| FeCols { codes: &t.codes, g: t.g, intercept: t.intercept, slopes: t.slopes.iter().map(Vec::as_slice).collect() }).collect();
+                let icpt = self.terms.is_empty() && has_const;
+                let append_fe_cons = !icpt && has_const;
+                let kk = kept_cols.len();
+                let bk: Vec<f64> = kept_cols.iter().map(|&j| beta[j]).collect();
+                let beta_target: Vec<f64> = bk.iter().copied().chain(has_const.then_some(b0_s)).collect();
+                let reorder = |draw: &[f64]| -> Vec<f64> {
+                    draw[1..].iter().copied().chain(std::iter::once(draw[0])).collect()
+                };
+                let p = BootProblem {
+                    model: if fam == Family::Poisson { JkModel::Poisson } else { JkModel::Logit },
+                    flavor: crate::fit::Flavor::Fixest,
+                    n,
+                    y: &y,
+                    x: xr,
+                    endog: Vec::new(),
+                    inst: Vec::new(),
+                    intercept: icpt,
+                    weights: twk.as_deref(),
+                    offset: off.as_deref(),
+                    fe,
+                    fixef_tol: g.itol,
+                    fixef_maxiter: s.maxiter,
+                    glm_tol: g.tol,
+                    glm_maxiter: g.maxiter,
+                    collin_tol: crate::fit::FitSpec::default().collin_tol,
+                    separation: g.separation,
+                    append_fe_cons,
+                };
+                let cl = (!bs.cluster.is_empty()).then(|| (self.clusters[0].codes.as_slice(), self.clusters[0].g));
+                let st = self.boot_strata.as_ref().map(|st| (st.codes.as_slice(), st.g));
+                let opts = BootstrapOptions { reps: bs.reps, seed: bs.seed, level: bs.level };
+                let (v_sub, mut summary, boot_notes) = crate::bootstrap::bootstrap_vcov(
+                    &p,
+                    cl,
+                    st,
+                    opts,
+                    &beta_target,
+                    icpt.then_some(&reorder as &(dyn Fn(&[f64]) -> Vec<f64> + Sync)),
+                    ctx,
+                    pool,
+                )?;
+                notes.extend(boot_notes);
+                let sub_pos: Vec<usize> = kept_cols.iter().copied().chain(has_const.then_some(k)).collect();
+                let m_sub = sub_pos.len();
+                let mut v = vec![0.0; msize * msize];
+                for (a, &pa) in sub_pos.iter().enumerate() {
+                    for (b_i, &pb) in sub_pos.iter().enumerate() {
+                        v[pa * msize + pb] = v_sub[a * m_sub + b_i];
+                    }
+                }
+                if let Some(u) = summary.n_clusters {
+                    n_clust = Some((u as f64, vec![u as f64]));
+                }
+                // Unstandardize BootstrapSummary to raw scale before pushing Stata matrices.
+                for a in 0..kk {
+                    let sdx = d.sd_x[kept_cols[a]];
+                    summary.b_mean[a] /= sdx;
+                    summary.bias[a] /= sdx;
+                    summary.se[a] /= sdx;
+                    summary.ci_normal[a][0] /= sdx;
+                    summary.ci_normal[a][1] /= sdx;
+                    summary.ci_percentile[a][0] /= sdx;
+                    summary.ci_percentile[a][1] /= sdx;
+                    summary.ci_bc[a][0] /= sdx;
+                    summary.ci_bc[a][1] /= sdx;
+                    for row in summary.draws.chunks_exact_mut(m_sub) {
+                        row[a] /= sdx;
+                    }
+                }
+                if has_const && fam == Family::Poisson {
+                    let ln_sd = sd_y.ln();
+                    summary.b_mean[kk] += ln_sd;
+                    summary.ci_normal[kk][0] += ln_sd;
+                    summary.ci_normal[kk][1] += ln_sd;
+                    summary.ci_percentile[kk][0] += ln_sd;
+                    summary.ci_percentile[kk][1] += ln_sd;
+                    summary.ci_bc[kk][0] += ln_sd;
+                    summary.ci_bc[kk][1] += ln_sd;
+                    for row in summary.draws.chunks_exact_mut(m_sub) {
+                        row[kk] += ln_sd;
+                    }
+                }
+                let raw_pos: Vec<usize> = kept_cols.iter().map(|&j| d.cols[j]).chain(has_const.then_some(nx)).collect();
+                boot_summary = Some((summary, raw_pos));
                 v
             }
             Vce::Dkraay { bw, .. } => {
@@ -1408,6 +1510,9 @@ impl Session {
         res.matrices.push(NamedMat { name: "b".into(), rows: 1, cols: k_all, data: b_out });
         res.matrices.push(NamedMat { name: "V".into(), rows: k_all, cols: k_all, data: v_out });
         res.matrices.push(NamedMat { name: "dof_table".into(), rows: dof.slots.len(), cols: 5, data: dof.table() });
+        if let Some((summary, raw_pos)) = &boot_summary {
+            stata_vce::push_bootstrap_results(&mut res, summary, raw_pos, k_all);
+        }
 
         // d = sum FE (weighted mean 0 under the final IRLS weights) and saved FEs.
         let want_coefs = s.want_d || (s.want_fe && self.terms.iter().any(|t| t.save));

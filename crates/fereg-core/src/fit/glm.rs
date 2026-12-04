@@ -11,9 +11,10 @@ use super::fixef::{self, FeLevels, FeSubset};
 use super::input::{Excluded, Sample};
 use super::ols::{cor_part, sq_cor, y_stats};
 use super::state::{State, StateFe, term_refs};
-use super::vcov::{self, ClusterInfo, FeInfo, Jackknife, Model as VModel};
+use super::vcov::{self, BootstrapFn, ClusterInfo, FeInfo, Jackknife, Model as VModel};
 use super::{CoefSource, FitInput, FitOutput, FitSpec, FitStats, Flavor, Model, TestStat, VcovData, VcovKind, WeightsType, dist};
 use crate::api::{AbsorbTerm, Ctx, DofOptions, Family, GlmCollinear, GlmOptions, GlmParts, Guess, Layout, Separation, Spec, Vce, WeightKind};
+use crate::bootstrap::BootstrapOptions;
 use crate::error::RfError;
 use crate::factor::{self, Codes};
 use crate::glm::family::MU_MIN;
@@ -590,6 +591,7 @@ pub(crate) fn output(input: &FitInput, spec: &FitSpec, est: Estimated, ctx: &Ctx
         factors: &input.factors,
         factor_names: &input.factor_names,
         cluster: &input.cluster,
+        strata: &input.strata,
         time: input.time,
         panel: input.panel,
         lat: input.lat,
@@ -626,11 +628,38 @@ pub(crate) fn output(input: &FitInput, spec: &FitSpec, est: Estimated, ctx: &Ctx
             }
         }
     });
+    let is_boot = matches!(spec.vcov, VcovKind::Bootstrap { .. });
+    let boot_fe: Vec<FeCols> = if is_boot {
+        rep.codes
+            .iter()
+            .zip(&rep.terms)
+            .map(|((c, slopes), &(icpt, _))| FeCols { codes: &c.codes, g: c.n as usize, intercept: icpt, slopes: slopes.iter().map(Vec::as_slice).collect() })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let boot_data = is_boot.then(|| {
+        let x: Vec<&[f64]> = coef_source.iter().filter_map(|s| if let CoefSource::X(j) = s { Some(input.x[*j]) } else { None }).collect();
+        JkData::new(input.y, &x, &[], &[], input.offset, rep.w_obs.as_deref(), boot_fe, kept_index, pool)
+    });
+    let boot_problem = boot_data.as_ref().map(|d| d.boot_problem(jk_model(spec.model), coef_source.contains(&CoefSource::Intercept), spec));
+    let boot_fn = boot_problem.as_ref().map(|p| {
+        let cl = cl_info.first().map(|c| (c.codes, c.g));
+        let beta_target = coef.as_slice();
+        let opts = match spec.vcov {
+            VcovKind::Bootstrap { reps, seed, level } => BootstrapOptions { reps, seed, level },
+            _ => unreachable!(),
+        };
+        move |st: Option<(&[u32], usize)>| crate::bootstrap::bootstrap_vcov(p, cl, st, opts, beta_target, None, ctx, pool)
+    });
     let intercept_idx = coef_source.iter().position(|s| *s == CoefSource::Intercept);
     let mut extra_in = inputs.extra(has_fe, intercept_idx);
     extra_in.fe_hat = fe_hat.as_deref();
     extra_in.jackknife = jk_fn.as_ref().map(|f| f as &Jackknife);
+    extra_in.bootstrap = boot_fn.as_ref().map(|f| f as &BootstrapFn);
     let (vcov, mut notes) = vcov::compute(&model, spec.vcov, &spec.ssc, &fe_info, &cl_info, &extra_in, &refs, pool)?;
+    drop(boot_problem);
+    drop(boot_data);
     drop(fe_info);
     crate::solve::log_phase(ctx, &mut t, "fit: vcov");
     if !parts.converged {

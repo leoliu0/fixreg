@@ -569,6 +569,7 @@ pub fn check_case(j: &J, flavor: Flavor, kind: FactorKind, threads: usize, rtol:
             factors: &input.factors,
             factor_names: &case.factor_names,
             cluster: &cl,
+            strata: &[],
             time: case.factor_of(req, "time"),
             panel: case.factor_of(req, "panel"),
             lat: case.col_of(req, "lat"),

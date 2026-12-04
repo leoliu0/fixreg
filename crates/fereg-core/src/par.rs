@@ -60,6 +60,13 @@ pub fn threads_for(requested: usize, work: usize) -> usize {
     resolve_threads(requested).min(work.div_ceil(CHUNK)).max(1)
 }
 
+/// Threads for a call that also runs `reps` independent replications in parallel (bootstrap
+/// draws or refits, jackknife refits): the row cap of [`threads_for`] alone would leave them to a
+/// few workers on small samples. Results do not depend on the thread count either way.
+pub fn threads_for_reps(requested: usize, work: usize, reps: usize) -> usize {
+    resolve_threads(requested).min(work.div_ceil(CHUNK).max(reps)).max(1)
+}
+
 /// Runs `body` on the calling thread with a scoped pool of `threads` workers (0 = all CPUs).
 /// No worker outlives this call. Workers take the calling thread's [`FpEnv`] and, on Linux, one
 /// physical core each when there are as many workers as cores (the `cores` module).

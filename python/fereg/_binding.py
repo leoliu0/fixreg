@@ -18,6 +18,7 @@ __all__ = [
     "bias_corr_design",
     "apes_design",
     "wildboot_design",
+    "bootstrap_ci",
     "factor_arg",
     "core_ssc",
     "pnorm",
@@ -98,6 +99,7 @@ def _fit_call(
         panel=design.panel,
         lat=None if design.lat is None else _f64(design.lat),
         lon=None if design.lon is None else _f64(design.lon),
+        strata=None if design.strata is None else list(design.strata),
         model=model,
         flavor="pyfixest",
         intercept=bool(design.intercept),
@@ -168,6 +170,11 @@ def wildboot_design(design: Any, *, wb: dict, **options: Any) -> dict:
     options = {**options, "keep_resid": False, "keep_fixef": False, "keep_state": False}
     args, kwargs = _fit_call(design, **options)
     return _core.wildboot(*args, **kwargs, wb=wb)
+
+
+def bootstrap_ci(b_hat: np.ndarray, draws: np.ndarray, level: float) -> dict:
+    """Normal, percentile, and BC confidence intervals at ``level`` in ``(0, 1)`` from draws."""
+    return _core.bootstrap_ci(_f64(b_hat), np.ascontiguousarray(draws, dtype=np.float64), float(level))
 
 
 def _vectorized(f, x, *params):

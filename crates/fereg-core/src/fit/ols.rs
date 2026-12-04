@@ -11,10 +11,11 @@ use super::extra::{self, JkData, VcovInputs, fe_leverage, jk_model};
 use super::input::Sample;
 use super::fixef::{self, FeLevels};
 use super::state::{State, state_terms, term_refs};
-use super::vcov::{self, ClusterInfo, FeInfo, Jackknife, Model};
+use super::vcov::{self, BootstrapFn, ClusterInfo, FeInfo, Jackknife, Model};
 use super::{CoefSource, FitInput, FitOutput, FitSpec, FitStats, Flavor, IvFirstStage, IvStats, TestStat, VcovData, VcovKind, WeightsType, dist};
 use crate::absorber::SolveOpts;
 use crate::api::Ctx;
+use crate::bootstrap::BootstrapOptions;
 use crate::error::RfError;
 use crate::gather::Col;
 use crate::par::{self, CHUNK, Pool};
@@ -89,43 +90,36 @@ pub(crate) fn sq_cor(parts: Vec<[f64; 6]>) -> f64 {
     if a[4] == 0.0 { f64::NAN } else { a[5] * a[5] / (a[3] * a[4]) }
 }
 
-/// Fitted values y - e (kept order) and their squared correlation with y, in one chunked pass.
-fn fitted_sq_cor(y: &[f64], kept: &[u32], e: &[f64], pool: &Pool) -> Result<(Vec<f64>, f64), RfError> {
+/// Fitted values y - e (kept order; only when `keep`) and their squared correlation with y, in
+/// one chunked pass.
+fn fitted_sq_cor(y: &[f64], kept: &[u32], e: &[f64], keep: bool, pool: &Pool) -> Result<(Option<Vec<f64>>, f64), RfError> {
     let n = kept.len();
-    let mut fitted = par::alloc_uninit::<f64>(n)?;
+    let mut fitted = if keep { par::alloc_uninit::<f64>(n)? } else { Vec::new() };
+    let chunk = |fc: &mut [std::mem::MaybeUninit<f64>], kc: &[u32], ec: &[f64]| {
+        for ((f, &i), &ei) in fc.iter_mut().zip(kc).zip(ec) {
+            f.write(y[i as usize] - ei);
+        }
+        cor_part(kc.iter().zip(ec).map(|(&i, &ei)| {
+            let yi = y[i as usize];
+            (yi, yi - ei)
+        }))
+    };
     let parts: Vec<[f64; 6]> = if n <= CHUNK || pool.threads() <= 1 {
-        fitted
-            .chunks_mut(CHUNK)
-            .zip(kept.chunks(CHUNK).zip(e.chunks(CHUNK)))
-            .map(|(fc, (kc, ec))| {
-                for ((f, &i), &ei) in fc.iter_mut().zip(kc).zip(ec) {
-                    f.write(y[i as usize] - ei);
-                }
-                cor_part(kc.iter().zip(ec).map(|(&i, &ei)| {
-                    let yi = y[i as usize];
-                    (yi, yi - ei)
-                }))
+        kept.chunks(CHUNK)
+            .zip(e.chunks(CHUNK))
+            .enumerate()
+            .map(|(c, (kc, ec))| {
+                let fc = if keep { &mut fitted[c * CHUNK..c * CHUNK + kc.len()] } else { &mut [][..] };
+                chunk(fc, kc, ec)
             })
             .collect()
+    } else if keep {
+        pool.install(|| fitted.par_chunks_mut(CHUNK).zip(kept.par_chunks(CHUNK).zip(e.par_chunks(CHUNK))).map(|(fc, (kc, ec))| chunk(fc, kc, ec)).collect())
     } else {
-        pool.install(|| {
-            fitted
-                .par_chunks_mut(CHUNK)
-                .zip(kept.par_chunks(CHUNK).zip(e.par_chunks(CHUNK)))
-                .map(|(fc, (kc, ec))| {
-                    for ((f, &i), &ei) in fc.iter_mut().zip(kc).zip(ec) {
-                        f.write(y[i as usize] - ei);
-                    }
-                    cor_part(kc.iter().zip(ec).map(|(&i, &ei)| {
-                        let yi = y[i as usize];
-                        (yi, yi - ei)
-                    }))
-                })
-                .collect()
-        })
+        pool.install(|| kept.par_chunks(CHUNK).zip(e.par_chunks(CHUNK)).map(|(kc, ec)| chunk(&mut [], kc, ec)).collect())
     };
-    // SAFETY: every slot of `0..n` was written above.
-    Ok((unsafe { par::assume_init(fitted) }, sq_cor(parts)))
+    // SAFETY: with `keep`, every slot of `0..n` was written above.
+    Ok((keep.then(|| unsafe { par::assume_init(fitted) }), sq_cor(parts)))
 }
 
 /// Columns of the row block: [y, endog..., (1), inst..., x...].
@@ -210,13 +204,15 @@ struct Regressor {
     actual: Vec<f64>,
 }
 
-pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, ctx: &Ctx, pool: &Pool) -> Result<FitOutput, RfError> {
+pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, coef_only: bool, ctx: &Ctx, pool: &Pool) -> Result<FitOutput, RfError> {
     let Sample { mut session, dropped, levels_before_separation, .. } = sample;
     let mut t = std::time::Instant::now();
     let n = session.n();
     let has_fe = !input.fe.is_empty();
     let intercept = spec.intercept && !input.fe.iter().any(|t| t.intercept);
     let iv = !input.endog.is_empty();
+    // Coefficients only (bootstrap and jackknife refits); IV keeps its first-stage checks.
+    let lean = coef_only && !iv;
     let lay = Layout { r: 1 + input.endog.len() + usize::from(intercept) + input.inst.len() + input.x.len(), m: input.endog.len(), icpt: intercept, l: input.inst.len() };
     let r = lay.r;
 
@@ -229,7 +225,7 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, ctx: &Ctx
     cols.extend(input.inst.iter().chain(&input.x).map(|v| Col::Values(v)));
     let mut rows = session.gather_input(&cols, pool)?;
     crate::solve::log_phase(ctx, &mut t, "fit: gather");
-    let (sumw, _, ssr_null) = y_stats(input.y, session.kept_index(), session.weights(), pool);
+    let (sumw, _, ssr_null) = if lean { (f64::NAN, f64::NAN, f64::NAN) } else { y_stats(input.y, session.kept_index(), session.weights(), pool) };
     ctx.check()?;
     let want_coefs = (spec.keep_fixef || spec.keep_state) && has_fe;
     let (fe_iterations, coefs) = if has_fe {
@@ -299,6 +295,34 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, ctx: &Ctx
     if !design2.is_empty() && reg2.kept.is_empty() {
         return Err(RfError::InvalidInput("all the regressors are collinear (with the fixed effects)".into()));
     }
+    // Reported coefficients: intercept, x..., endog... (the contract's order).
+    let rank = |s: &CoefSource| match s {
+        CoefSource::Intercept => (0, 0),
+        CoefSource::X(j) => (1, *j),
+        CoefSource::Endog(j) => (2, *j),
+        CoefSource::Inst(j) => (3, *j),
+    };
+    let mut order: Vec<usize> = (0..reg2.kept.len()).collect();
+    order.sort_by_key(|&a| rank(&second[reg2.kept[a]].source));
+    let k = order.len();
+    let kk = reg2.kept.len();
+    let coef: Vec<f64> = order.iter().map(|&a| reg2.coef[a]).collect();
+    let coef_source: Vec<CoefSource> = order.iter().map(|&a| second[reg2.kept[a]].source).collect();
+    let inv2 = &reg2.inv;
+    let bread: Vec<f64> = order.iter().flat_map(|&a| order.iter().map(move |&b| inv2[a * kk + b])).collect();
+    let design_out: Vec<Vec<f64>> = order.iter().map(|&a| second[reg2.kept[a]].design.clone()).collect();
+    let mut collinear: Vec<CoefSource> = second.iter().zip(&reg2.excluded).filter(|(_, x)| **x).map(|(s, _)| s.source).collect();
+    if let Some(f) = firsts.first() {
+        for (s, _) in z_sources.iter().zip(&f.reg.excluded).filter(|(_, x)| **x) {
+            if !collinear.contains(s) {
+                collinear.push(*s);
+            }
+        }
+    }
+    if lean {
+        let obs = std::mem::take(&mut session.kept_index);
+        return Ok(FitOutput::coef_only(n, input.n, obs, dropped, coef_source, coef, collinear, spec.vcov));
+    }
     // Corrected residual (IV: with the original endogenous variables) and uncorrected one.
     let mut e = y.clone();
     for (&j, &b) in reg2.kept.iter().zip(&reg2.coef) {
@@ -353,30 +377,6 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, ctx: &Ctx
         }
     }
 
-    // Reported coefficients: intercept, x..., endog... (the contract's order).
-    let rank = |s: &CoefSource| match s {
-        CoefSource::Intercept => (0, 0),
-        CoefSource::X(j) => (1, *j),
-        CoefSource::Endog(j) => (2, *j),
-        CoefSource::Inst(j) => (3, *j),
-    };
-    let mut order: Vec<usize> = (0..reg2.kept.len()).collect();
-    order.sort_by_key(|&a| rank(&second[reg2.kept[a]].source));
-    let k = order.len();
-    let kk = reg2.kept.len();
-    let coef: Vec<f64> = order.iter().map(|&a| reg2.coef[a]).collect();
-    let coef_source: Vec<CoefSource> = order.iter().map(|&a| second[reg2.kept[a]].source).collect();
-    let inv2 = &reg2.inv;
-    let bread: Vec<f64> = order.iter().flat_map(|&a| order.iter().map(move |&b| inv2[a * kk + b])).collect();
-    let design_out: Vec<Vec<f64>> = order.iter().map(|&a| second[reg2.kept[a]].design.clone()).collect();
-    let mut collinear: Vec<CoefSource> = second.iter().zip(&reg2.excluded).filter(|(_, x)| **x).map(|(s, _)| s.source).collect();
-    if let Some(f) = firsts.first() {
-        for (s, _) in z_sources.iter().zip(&f.reg.excluded).filter(|(_, x)| **x) {
-            if !collinear.contains(s) {
-                collinear.push(*s);
-            }
-        }
-    }
 
     // Variance matrix (through the same state as post-hoc requests).
     let fweights = spec.flavor == Flavor::Pyfixest && spec.weights_type == WeightsType::Fweights && w_rows.is_some();
@@ -422,6 +422,7 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, ctx: &Ctx
         factors: &input.factors,
         factor_names: &input.factor_names,
         cluster: &input.cluster,
+        strata: &input.strata,
         time: input.time,
         panel: input.panel,
         lat: input.lat,
@@ -437,12 +438,13 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, ctx: &Ctx
         None
     };
     let crv3 = spec.vcov == VcovKind::Crv3;
+    let is_boot = matches!(spec.vcov, VcovKind::Bootstrap { .. });
     let fe_cols = || -> Vec<FeCols> {
         terms.iter().map(|t| FeCols { codes: &t.codes, g: t.g, intercept: t.intercept, slopes: t.slopes.iter().map(Vec::as_slice).collect() }).collect()
     };
     // The 2SLS refits use the instruments the first stages kept.
     let z_kept: Vec<CoefSource> = firsts.first().map_or(Vec::new(), |f| f.reg.kept.iter().map(|&a| z_sources[a]).collect());
-    let jk_data = crv3.then(|| {
+    let jk_data = (crv3 || is_boot).then(|| {
         JkData::new(
             input.y,
             &pick(&coef_source, x_of, &input.x),
@@ -455,12 +457,27 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, ctx: &Ctx
             pool,
         )
     });
-    let jk_problem = jk_data.as_ref().map(|d| d.problem(jk_model(spec.model), intercept, &coef, spec));
+    let jk_problem = if crv3 { jk_data.as_ref().map(|d| d.problem(jk_model(spec.model), intercept, &coef, spec)) } else { None };
     let jk_fn = jk_problem.as_ref().map(|p| move |codes: &[u32], g: usize| extra::jackknife_meat(p, codes, g, ctx, pool));
+    let boot_problem = if is_boot {
+        jk_data.as_ref().map(|d| d.boot_problem(jk_model(spec.model), coef_source.contains(&CoefSource::Intercept), spec))
+    } else {
+        None
+    };
+    let boot_fn = boot_problem.as_ref().map(|p| {
+        let cl = cl_info.first().map(|c| (c.codes, c.g));
+        let beta_target = coef.as_slice();
+        let opts = match spec.vcov {
+            VcovKind::Bootstrap { reps, seed, level } => BootstrapOptions { reps, seed, level },
+            _ => unreachable!(),
+        };
+        move |st: Option<(&[u32], usize)>| crate::bootstrap::bootstrap_vcov(p, cl, st, opts, beta_target, None, ctx, pool)
+    });
     let intercept_idx = coef_source.iter().position(|s| *s == CoefSource::Intercept);
     let mut extra2 = inputs.extra(has_fe, intercept_idx);
     extra2.fe_hat = fe_hat.as_deref();
     extra2.jackknife = jk_fn.as_ref().map(|f| f as &Jackknife);
+    extra2.bootstrap = boot_fn.as_ref().map(|f| f as &BootstrapFn);
     let (vcov, notes) = vcov::compute(&model, spec.vcov, &spec.ssc, &fe_info, &cl_info, &extra2, &refs, pool)?;
     crate::solve::log_phase(ctx, &mut t, "fit: vcov");
 
@@ -474,21 +491,37 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, ctx: &Ctx
         let cl_first = if spec.flavor == Flavor::Pyfixest { &cl_info[..cl_info.len().min(1)] } else { &cl_info[..] };
         let mut first_stage = Vec::with_capacity(m);
         let mut df2_first = f64::NAN;
+        let need_fs_boot = is_boot && spec.flavor != Flavor::Pyfixest;
+        let vkind1 = if is_boot && spec.flavor == Flavor::Pyfixest { VcovKind::Iid } else { spec.vcov };
         for (j, f) in firsts.iter().enumerate() {
             let design1: Vec<Vec<f64>> = f.reg.kept.iter().map(|&a| z_design[a].clone()).collect();
             let model1 = Model { nparams: np1, bread: &f.reg.inv, iid_scale: ssr_first[j] / (n_eff - 1.0), design: &design1, resid: &f.reg.resid, ..model };
             // The first stage of endogenous variable j: [(1), inst..., x...] (kept) on endog_j.
             let sources1: Vec<CoefSource> = f.reg.kept.iter().map(|&a| z_sources[a]).collect();
-            let jk_data1 = crv3.then(|| {
+            let jk_data1 = (crv3 || need_fs_boot).then(|| {
                 let mut x1 = pick(&sources1, inst_of, &input.inst);
                 x1.extend(pick(&sources1, x_of, &input.x));
                 JkData::new(input.endog[j], &x1, &[], &[], None, session.weights(), fe_cols(), kept_index, pool)
             });
-            let jk_problem1 = jk_data1.as_ref().map(|d| d.problem(jk_model(spec.model), intercept, &f.reg.coef, spec));
+            let jk_problem1 = if crv3 { jk_data1.as_ref().map(|d| d.problem(jk_model(spec.model), intercept, &f.reg.coef, spec)) } else { None };
             let jk_fn1 = jk_problem1.as_ref().map(|p| move |codes: &[u32], g: usize| extra::jackknife_meat(p, codes, g, ctx, pool));
+            let boot_problem1 = if need_fs_boot {
+                jk_data1.as_ref().map(|d| d.boot_problem(jk_model(spec.model), sources1.contains(&CoefSource::Intercept), spec))
+            } else {
+                None
+            };
+            let boot_fn1 = boot_problem1.as_ref().map(|p| {
+                let cl = cl_first.first().map(|c| (c.codes, c.g));
+                let opts = match spec.vcov {
+                    VcovKind::Bootstrap { reps, seed, level } => BootstrapOptions { reps, seed, level },
+                    _ => unreachable!(),
+                };
+                move |st: Option<(&[u32], usize)>| crate::bootstrap::bootstrap_vcov(p, cl, st, opts, &f.reg.coef, None, ctx, pool)
+            });
             let mut extra1 = inputs.extra(has_fe, sources1.iter().position(|s| *s == CoefSource::Intercept));
             extra1.jackknife = jk_fn1.as_ref().map(|f| f as &Jackknife);
-            let (v1, _) = vcov::compute(&model1, spec.vcov, &spec.ssc, &fe_info, cl_first, &extra1, &refs, pool)?;
+            extra1.bootstrap = boot_fn1.as_ref().map(|f| f as &BootstrapFn);
+            let (v1, _) = vcov::compute(&model1, vkind1, &spec.ssc, &fe_info, cl_first, &extra1, &refs, pool)?;
             if j == 0 {
                 df2_first = (nf - v1.df_k).max(1.0);
             }
@@ -536,13 +569,12 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, ctx: &Ctx
 
     // Per-observation outputs (estimation order) and fit statistics.
     let kept_index = session.kept_index();
-    let (fitted, cor2) = fitted_sq_cor(input.y, kept_index, &e2_kept, pool)?;
+    let (fitted, cor2) = fitted_sq_cor(input.y, kept_index, &e2_kept, keep_resid, pool)?;
     let resid = match (keep_resid, iv) {
         (false, _) => None,
         (true, false) => Some(e2_kept),
         (true, true) => Some(e_kept),
     };
-    let fitted = keep_resid.then_some(fitted);
     let weighted = w_rows.is_some();
     let ssr_fe_only = if has_fe { g[0] } else { f64::NAN };
     let only_intercept = np == 1 && intercept && k == 1;
@@ -614,8 +646,8 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, ctx: &Ctx
     // variables, i.e. of the corrected residual's combo. For IV this equals fixest's
     // y - Uhat beta - e_2 with Uhat the first-stage fitted values including the first-stage FE.
     let fe_levels = coefs.as_ref().map(|c| FeLevels { slots: session.absorber().term_values(&c.combine(&e), 0), subset: None });
-    let obs = kept_index.to_vec();
     let fe_sizes: Vec<usize> = terms.iter().map(|t| t.g).collect();
+    let obs = std::mem::take(&mut session.kept_index);
     let row_order = if spec.keep_state { session.row_order().to_vec() } else { Vec::new() };
     let weights = session.weights.take();
     let state_fe = state_terms(std::mem::take(&mut session.terms), input, &df_sizes);

@@ -136,12 +136,26 @@ pub enum VcovKind {
     /// cutoff; `spherical` = great-circle distance (fixest `distance = "spherical"`), else fixest's
     /// `"triangular"`. n/(n - K) (pyfixest flavor, an extension: N/(N - df_k)), df_t n - K.
     Conley { cutoff: Option<f64>, pixel: f64, spherical: bool },
+    /// Nonparametric pairs or one-way cluster bootstrap (observation or cluster resampling with
+    /// optional stratification). Empirical VCOV `(B_ok - 1)` denominator, normal inference (`df_t = None`),
+    /// plus normal / percentile / bias-corrected confidence intervals in [`VcovOutput::bootstrap`].
+    Bootstrap { reps: usize, seed: u64, level: f64 },
 }
 
 impl VcovKind {
     /// Clustered (CRV1 or CRV3): needs cluster dimensions and allows fixest's `K.fixef = "nonnested"`.
     pub fn is_clustered(&self) -> bool {
         matches!(self, VcovKind::Cluster | VcovKind::Crv3)
+    }
+
+    /// Independent replications the variance matrix runs in parallel: bootstrap draws, or one
+    /// jackknife refit per cluster (not known here: unbounded).
+    pub(crate) fn replications(&self) -> usize {
+        match self {
+            VcovKind::Bootstrap { reps, .. } => *reps,
+            VcovKind::Crv3 => usize::MAX,
+            _ => 0,
+        }
     }
 }
 
@@ -256,6 +270,8 @@ pub struct FitInput<'a> {
     pub offset: Option<&'a [f64]>,
     /// Cluster dimensions of the variance matrix (factor indices; more than one = interaction).
     pub cluster: Vec<Vec<usize>>,
+    /// Stratification factor indices of a bootstrap variance matrix (combined into strata).
+    pub strata: Vec<usize>,
     /// Time variable of Newey-West / Driscoll-Kraay (factor index; levels ascending = time order).
     pub time: Option<usize>,
     /// Panel (unit) variable of Newey-West (factor index); also the duplicate check of pyfixest's
@@ -379,6 +395,8 @@ pub struct VcovOutput {
     pub ssc_factor: f64,
     /// An eigenvalue was clipped (fixest PSD fix).
     pub psd_fixed: bool,
+    /// Bootstrap summary (mean, bias, SE, z0, and CIs) when `kind` is [`VcovKind::Bootstrap`].
+    pub bootstrap: Option<crate::bootstrap::BootstrapSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -546,6 +564,7 @@ pub struct VcovData<'a> {
     pub factors: &'a [FactorCol<'a>],
     pub factor_names: &'a [String],
     pub cluster: &'a [Vec<usize>],
+    pub strata: &'a [usize],
     pub time: Option<usize>,
     pub panel: Option<usize>,
     pub lat: Option<&'a [f64]>,
@@ -589,12 +608,89 @@ impl FitState {
 
 /// Estimates one model.
 pub fn fit(input: &FitInput, spec: &FitSpec, ctx: &Ctx) -> Result<FitOutput, RfError> {
+    fit_with(input, spec, false, ctx)
+}
+
+/// [`fit`] in the caller's pool for the refits of a bootstrap or jackknife (refit loops start
+/// one pool per worker, not per refit), which read only the coefficients, the estimation rows and
+/// the convergence flag: a linear model without instruments returns once they are known, without
+/// fit statistics, residuals or variance matrix ([`FitOutput::coef_only`]).
+pub(crate) fn fit_coefs_in(input: &FitInput, spec: &FitSpec, ctx: &Ctx, pool: &par::Pool) -> Result<FitOutput, RfError> {
     input::validate(input, spec)?;
-    par::with_pool(par::threads_for(ctx.threads, input.n), |pool| {
-        let sample = input::build(input, spec, ctx, pool)?;
-        match spec.model {
-            Model::Ols => ols::linear(input, spec, sample, ctx, pool),
-            Model::Poisson | Model::Logit => glm::glm(input, spec, sample, ctx, pool),
+    estimate(input, spec, true, ctx, pool)
+}
+
+fn fit_with(input: &FitInput, spec: &FitSpec, coef_only: bool, ctx: &Ctx) -> Result<FitOutput, RfError> {
+    input::validate(input, spec)?;
+    par::with_pool(par::threads_for_reps(ctx.threads, input.n, spec.vcov.replications()), |pool| estimate(input, spec, coef_only, ctx, pool))?
+}
+
+fn estimate(input: &FitInput, spec: &FitSpec, coef_only: bool, ctx: &Ctx, pool: &par::Pool) -> Result<FitOutput, RfError> {
+    let sample = input::build(input, spec, ctx, pool)?;
+    match spec.model {
+        Model::Ols => ols::linear(input, spec, sample, coef_only, ctx, pool),
+        Model::Poisson | Model::Logit => glm::glm(input, spec, sample, ctx, pool),
+    }
+}
+
+impl FitOutput {
+    /// The output of [`fit_coefs_in`]'s early return: coefficients, collinear regressors, the
+    /// estimation rows and counts; every statistic NaN, no variance matrix or per-observation
+    /// output.
+    #[allow(clippy::too_many_arguments)]
+    fn coef_only(
+        nobs: usize,
+        nobs_origin: usize,
+        obs: Vec<u32>,
+        dropped: Dropped,
+        coef_source: Vec<CoefSource>,
+        coef: Vec<f64>,
+        collinear: Vec<CoefSource>,
+        kind: VcovKind,
+    ) -> Self {
+        let nan = f64::NAN;
+        FitOutput {
+            nobs,
+            nobs_origin,
+            sumw: nan,
+            obs,
+            dropped,
+            coef_source,
+            coef,
+            collinear,
+            vcov: VcovOutput { kind, vcov: Vec::new(), df_k: nan, df_t: None, n_clusters: Vec::new(), n_periods: None, ssc_factor: nan, psd_fixed: false, bootstrap: None },
+            nparams: 0,
+            fe_sizes: Vec::new(),
+            stats: FitStats {
+                ssr: nan,
+                ssr_null: nan,
+                ssr_fe_only: nan,
+                sigma2: nan,
+                rmse: nan,
+                r2: nan,
+                ar2: nan,
+                wr2: nan,
+                war2: nan,
+                loglik: nan,
+                ll_null: nan,
+                deviance: nan,
+                null_deviance: nan,
+                pseudo_r2: nan,
+                apr2: nan,
+                sq_cor: nan,
+                f_test: TestStat::NA,
+                fe_iterations: 0,
+                irls_iterations: 0,
+                converged: true,
+            },
+            iv: None,
+            resid: None,
+            fitted: None,
+            eta: None,
+            irls_weights: None,
+            fixef: Vec::new(),
+            notes: Vec::new(),
+            state: None,
         }
-    })?
+    }
 }

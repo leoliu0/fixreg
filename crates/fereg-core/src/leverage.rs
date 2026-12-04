@@ -62,6 +62,7 @@ use crate::par::{self, CHUNK, Pool};
 
 /// One fixed-effect term, kept order: level codes `< g`, an intercept dummy per level when
 /// `intercept`, and one slope column `x * 1[level]` per entry of `slopes`.
+#[derive(Clone)]
 pub(crate) struct FeCols<'a> {
     pub codes: &'a [u32],
     pub g: usize,

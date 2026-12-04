@@ -25,6 +25,7 @@ use rayon::prelude::*;
 
 use crate::absorber::SolveOpts;
 use crate::api::{Bandwidth, ConleyVce, Ctx, EstResult, KernelVce, Layout, NamedMat, Psd, Spec, Vce, WeightKind};
+use crate::bootstrap::{BootProblem, BootstrapOptions, BootstrapSummary};
 use crate::crv3::{JkModel, JkProblem};
 use crate::hac::{self, Kernel};
 use crate::leverage::FeCols;
@@ -332,7 +333,8 @@ impl Session {
             Vce::Hc2 | Vce::Hc3 => return Err(RfError::Code(198, "vce() only supports cluster, robust, and unadjusted".into())),
             _ => {}
         }
-        par::with_pool(par::threads_for(ctx.threads, self.n()), |pool| self.iv_in_pool(rows, lay, s, wb, ctx, pool))?
+        let reps = self.vce.replications().max(wb.map_or(0, |(_, w)| w.reps));
+        par::with_pool(par::threads_for_reps(ctx.threads, self.n(), reps), |pool| self.iv_in_pool(rows, lay, s, wb, ctx, pool))?
     }
 
     fn iv_in_pool(
@@ -381,6 +383,9 @@ impl Session {
         };
         let dofm = s.iv.dofminus;
         let vce = effective_vce(&self.vce, w.kind);
+        if matches!(&vce, Vce::Bootstrap(b) if b.cluster.is_empty()) && w.kind == WeightKind::Fweight {
+            return Err(RfError::Code(101, "fweights not allowed with unclustered vce(bootstrap)".into()));
+        }
         // `vce(dkraay [#])` on IV is ivreghdfe's dkraay(#): Bartlett kernel, cluster on time.
         let dk_kernel = match &vce {
             Vce::Dkraay { time, bw } => Some(KernelVce {
@@ -398,7 +403,7 @@ impl Session {
             (Vce::Kernel(kv), _) | (_, Some(kv)) => Some(KernelPlan::new(kv, &self.vdata, w.kind, self.absorber.row_order(), pool)?),
             _ => None,
         };
-        let raw_cols = if matches!(vce, Vce::Crv3(_)) { Some(kept_columns(&rows, r, self.absorber.row_order())?) } else { None };
+        let raw_cols = if matches!(vce, Vce::Crv3(_) | Vce::Bootstrap(_)) { Some(kept_columns(&rows, r, self.absorber.row_order())?) } else { None };
         ctx.check()?;
         let cs = stats::col_stats(&rows, r, w.raw.as_deref(), pool);
         let want_coefs = !self.terms.is_empty() && (s.want_d || (s.want_fe && self.terms.iter().any(|t| t.save)));
@@ -512,6 +517,7 @@ impl Session {
             },
             (Vce::Unadjusted, _) => Mode::Iid,
             (Vce::Cluster(_) | Vce::Crv3(_), _) => Mode::Cluster { g: g_min },
+            (Vce::Bootstrap(bs), _) if !bs.cluster.is_empty() => Mode::Cluster { g: g_min },
             _ => Mode::Robust,
         };
         let dims: Vec<ClusterCodes> = self.clusters.iter().map(|c| ClusterCodes { codes: &c.codes, g: c.g }).collect();
@@ -640,55 +646,100 @@ impl Session {
                 (v, v_sm, omega, rank_s, rank_v)
             }
         };
-        // CRV3: the jackknife replaces V (S and the diagnostics stay cluster-robust).
+        // CRV3 / Bootstrap: replace V (S and the diagnostics stay cluster-robust or robust).
+        let mut boot_summary: Option<BootstrapSummary> = None;
+        let mut boot_notes: Vec<String> = Vec::new();
         if let Some(cols) = &raw_cols {
             let col = |c: usize| cols[c].as_slice();
             let fe: Vec<FeCols> =
                 self.terms.iter().map(|t| FeCols { codes: &t.codes, g: t.g, intercept: t.intercept, slopes: t.slopes.iter().map(Vec::as_slice).collect() }).collect();
-            let icpt = self.terms.is_empty() && (!no_absorb_nocons);
+            let icpt = self.terms.is_empty() && (!no_absorb_nocons) && (cons_col.is_none() || cons_kept);
             let ex_nocl: Vec<usize> = ex.iter().copied().filter(|&c| Some(c) != cons_col).collect();
-            // beta is ordered [endog, exog, _cons?]; the refits use [constant?, exog, endog].
             let b_of = |c: usize| beta[xcols.iter().position(|&x| x == c).expect("regressor")];
             let b0 = cs.wmean[0] - xcols.iter().zip(&beta).filter(|&(&c, _)| Some(c) != cons_col).map(|(&c, b)| cs.wmean[c] * b).sum::<f64>();
-            let jk_beta: Vec<f64> = icpt.then_some(b0).into_iter().chain(ex_nocl.iter().map(|&c| b_of(c))).chain(en.iter().map(|&c| b_of(c))).collect();
-            let p = JkProblem {
-                model: JkModel::Linear,
-                n,
-                y: col(0),
-                x: ex_nocl.iter().map(|&c| col(c)).collect(),
-                endog: en.iter().map(|&c| col(c)).collect(),
-                inst: iz.iter().map(|&c| col(c)).collect(),
-                intercept: icpt,
-                weights: self.weights.as_deref(),
-                offset: None,
-                fe,
-                beta: &jk_beta,
-                fixef_tol: s.tol,
-                fixef_maxiter: s.maxiter,
-                glm_tol: 1e-10,
-                glm_maxiter: 10_000,
-                collin_tol: crate::fit::FitSpec::default().collin_tol,
-            };
             let skip = usize::from(icpt);
             let k2_nc = ex_nocl.len();
-            let augment = |_: &[u32], _: usize, betas: Vec<f64>| -> Vec<f64> {
-                betas.chunks_exact(skip + k1 + k2_nc).flat_map(|b| {
+            if let Vce::Crv3(_) = &vce {
+                // beta is ordered [endog, exog, _cons?]; the refits use [constant?, exog, endog].
+                let jk_beta: Vec<f64> = icpt.then_some(b0).into_iter().chain(ex_nocl.iter().map(|&c| b_of(c))).chain(en.iter().map(|&c| b_of(c))).collect();
+                let p = JkProblem {
+                    model: JkModel::Linear,
+                    n,
+                    y: col(0),
+                    x: ex_nocl.iter().map(|&c| col(c)).collect(),
+                    endog: en.iter().map(|&c| col(c)).collect(),
+                    inst: iz.iter().map(|&c| col(c)).collect(),
+                    intercept: icpt,
+                    weights: self.weights.as_deref(),
+                    offset: None,
+                    fe,
+                    beta: &jk_beta,
+                    fixef_tol: s.tol,
+                    fixef_maxiter: s.maxiter,
+                    glm_tol: 1e-10,
+                    glm_maxiter: 10_000,
+                    collin_tol: crate::fit::FitSpec::default().collin_tol,
+                };
+                let augment = |_: &[u32], _: usize, betas: Vec<f64>| -> Vec<f64> {
+                    betas.chunks_exact(skip + k1 + k2_nc).flat_map(|b| {
+                        let mut out: Vec<f64> = b[skip + k2_nc..].iter().chain(&b[skip..skip + k2_nc]).copied().collect();
+                        if cons_kept {
+                            out.push(b[0]);
+                        }
+                        out
+                    }).collect()
+                };
+                let mut b_crv3: Vec<f64> = (0..k1 + k2_nc).map(|i| beta[i]).collect();
+                if cons_kept {
+                    b_crv3.push(b_of(cons_col.expect("cons")));
+                }
+                let meat = stata_vce::crv3_meat(&p, &self.clusters, &b_crv3, &augment, ctx, pool)?;
+                let q = if s.iv.small { (big_n - 1.0) / (big_n - k as f64 - sdof) * g_min / (g_min - 1.0) } else { 1.0 };
+                v = M { r: k, c: k, d: meat.iter().map(|x| q * x).collect() };
+                v_small = M { r: k, c: k, d: meat.iter().map(|x| ((big_n - 1.0) / (big_n - k as f64 - sdof) * g_min / (g_min - 1.0)) * x).collect() };
+                rank_v = dense::ginv(&v).1;
+            } else if let Vce::Bootstrap(bs) = &vce {
+                let mut b_boot: Vec<f64> = (0..k1 + k2_nc).map(|i| beta[i]).collect();
+                if cons_kept {
+                    b_boot.push(b_of(cons_col.expect("cons")));
+                }
+                let reorder = |b: &[f64]| -> Vec<f64> {
                     let mut out: Vec<f64> = b[skip + k2_nc..].iter().chain(&b[skip..skip + k2_nc]).copied().collect();
                     if cons_kept {
                         out.push(b[0]);
                     }
                     out
-                }).collect()
-            };
-            let mut b_crv3: Vec<f64> = (0..k1 + k2_nc).map(|i| beta[i]).collect();
-            if cons_kept {
-                b_crv3.push(b_of(cons_col.expect("cons")));
+                };
+                let p = BootProblem {
+                    model: JkModel::Linear,
+                    flavor: crate::fit::Flavor::Fixest,
+                    n,
+                    y: col(0),
+                    x: ex_nocl.iter().map(|&c| col(c)).collect(),
+                    endog: en.iter().map(|&c| col(c)).collect(),
+                    inst: iz.iter().map(|&c| col(c)).collect(),
+                    intercept: icpt,
+                    weights: self.weights.as_deref(),
+                    offset: None,
+                    fe,
+                    fixef_tol: s.tol,
+                    fixef_maxiter: s.maxiter,
+                    glm_tol: 1e-10,
+                    glm_maxiter: 10_000,
+                    collin_tol: crate::fit::FitSpec::default().collin_tol,
+                    separation: Default::default(),
+                    append_fe_cons: false,
+                };
+                let cl = (!bs.cluster.is_empty()).then(|| (self.clusters[0].codes.as_slice(), self.clusters[0].g));
+                let st = self.boot_strata.as_ref().map(|st| (st.codes.as_slice(), st.g));
+                let opts = BootstrapOptions { reps: bs.reps, seed: bs.seed, level: bs.level };
+                let (v_boot, summary, bnotes) = crate::bootstrap::bootstrap_vcov(&p, cl, st, opts, &b_boot, Some(&reorder), ctx, pool)?;
+                boot_notes = bnotes;
+                boot_summary = Some(summary);
+                v = M { r: k, c: k, d: v_boot.clone() };
+                v_small = M { r: k, c: k, d: v_boot };
+                rank_v = dense::ginv(&v).1;
             }
-            let meat = stata_vce::crv3_meat(&p, &self.clusters, &b_crv3, &augment, ctx, pool)?;
-            let q = if s.iv.small { (big_n - 1.0) / (big_n - k as f64 - sdof) * g_min / (g_min - 1.0) } else { 1.0 };
-            v = M { r: k, c: k, d: meat.iter().map(|x| q * x).collect() };
-            v_small = M { r: k, c: k, d: meat.iter().map(|x| ((big_n - 1.0) / (big_n - k as f64 - sdof) * g_min / (g_min - 1.0)) * x).collect() };
-            rank_v = dense::ginv(&v).1;
         }
         // Stata posts V only when it is exactly symmetric.
         v.symmetrize();
@@ -721,7 +772,8 @@ impl Session {
             j = f64::NAN;
         }
 
-        // Wald F on all non-constant coefficients (`test`: small -> F = chi^2/fdf1 using v_small).
+        // Wald F (or chi2 for bootstrap) on all non-constant coefficients (`test`: small -> F = chi^2/fdf1 using v_small).
+        let is_boot = matches!(vce, Vce::Bootstrap(_));
         let cons_f = if cons_kept { 1.0 } else { 0.0 };
         let k_nc = k - usize::from(cons_kept);
         let fdf1 = k_nc as f64;
@@ -729,16 +781,23 @@ impl Session {
             Mode::Cluster { g } => g - 1.0,
             _ => nk,
         };
-        let df_r = if s.iv.small { fdf2 } else { f64::NAN };
-        let f_stat = if k_nc > 0 {
+        let df_r = if is_boot {
+            f64::NAN
+        } else if s.iv.small {
+            fdf2
+        } else {
+            f64::NAN
+        };
+        let quad_stat = if k_nc > 0 {
             let non_cons: Vec<usize> = (0..k).filter(|&i| Some(xcols[i]) != cons_col).collect();
             let v_nc = v_small.pick(&non_cons, &non_cons);
             let b_nc: Vec<f64> = non_cons.iter().map(|&i| beta[i]).collect();
             let (vinv, _) = dense::ginv(&v_nc);
-            vinv.quad(&b_nc) / fdf1
+            vinv.quad(&b_nc)
         } else {
             f64::NAN
         };
+        let f_stat = if is_boot { f64::NAN } else { quad_stat / fdf1 };
 
         // Fit statistics.
         let yy = gm.at(0, 0);
@@ -757,7 +816,7 @@ impl Session {
         ctx.check()?;
 
         let model = Model { g: &gm, en: &en, ex: &ex, iz: &iz, n: big_n, sdof, dofm, mode };
-        let mut res = EstResult { status, ..EstResult::default() };
+        let mut res = EstResult { status, notes: boot_notes, ..EstResult::default() };
         let scal = |res: &mut EstResult, name: &str, v: f64| res.set_scalar(name, missing_if_nonfinite(v));
         scal(&mut res, "N", big_n);
         scal(&mut res, "df_r", df_r);
@@ -782,10 +841,16 @@ impl Session {
         scal(&mut res, "yy", yy);
         scal(&mut res, "yyc", yyc);
         scal(&mut res, "ll", ll);
-        scal(&mut res, "F", f_stat);
-        scal(&mut res, "Fp", dist::ftail(fdf1, fdf2, f_stat));
-        scal(&mut res, "Fdf1", fdf1);
-        scal(&mut res, "Fdf2", fdf2);
+        if is_boot {
+            scal(&mut res, "chi2", quad_stat);
+            scal(&mut res, "p", dist::chi2tail(fdf1, quad_stat));
+            scal(&mut res, "chi2df", fdf1);
+        } else {
+            scal(&mut res, "F", f_stat);
+            scal(&mut res, "Fp", dist::ftail(fdf1, fdf2, f_stat));
+            scal(&mut res, "Fdf1", fdf1);
+            scal(&mut res, "Fdf2", fdf2);
+        }
         scal(&mut res, "condxx", dense::cond_sym(&xx));
         scal(&mut res, "condzz", dense::cond_sym(&zz));
         scal(&mut res, "rankxx", k as f64);
@@ -807,7 +872,8 @@ impl Session {
             }
         }
         if let Mode::Cluster { g } = mode {
-            scal(&mut res, "N_clust", g);
+            let g_eff = boot_summary.as_ref().and_then(|s| s.n_clusters).map_or(g, |u| u as f64);
+            scal(&mut res, "N_clust", g_eff);
             if self.clusters.len() == 2 {
                 scal(&mut res, "N_clust1", self.clusters[0].g as f64);
                 scal(&mut res, "N_clust2", self.clusters[1].g as f64);
@@ -932,6 +998,9 @@ impl Session {
         res.matrices.push(NamedMat { name: "S".into(), rows: lz, cols: lz, data: scatter_sym(&omega, &pos_z, lz) });
         res.matrices.push(NamedMat { name: "W".into(), rows: lz, cols: lz, data: scatter_sym(&wmat, &pos_z, lz) });
         res.matrices.push(NamedMat { name: "dof_table".into(), rows: dof.slots.len(), cols: 5, data: dof.table() });
+        if let Some(summary) = &boot_summary {
+            stata_vce::push_bootstrap_results(&mut res, summary, &pos_x, kall);
+        }
 
         // Per-observation outputs, kept order.
         let row_order = self.absorber.row_order();

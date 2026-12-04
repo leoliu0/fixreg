@@ -12,7 +12,7 @@
 //! `bc=ape|analytical|jackknife` (felogit): bias correction and APEs, see `bc.rs`.
 //! See `PROTOCOL.md`.
 
-use fereg_core::{EstResult, Family, GlmCollinear, GlmConvention, GlmOptions, Guess, Layout, RfError, Separation, Spec};
+use fereg_core::{EstResult, Family, GlmCollinear, GlmConvention, GlmOptions, Guess, Layout, RfError, Separation, Spec, Vce};
 
 use crate::args::{self, Args};
 use crate::{Phases, bc, check_nvars, est, io, wb, with_ctx};
@@ -95,6 +95,17 @@ pub fn glm(a: &Args) -> Result<(), RfError> {
     let before_out = r + usize::from(has_offset) + nbc + 1;
     check_nvars(before_out + k.nout)?;
     let mut stored = est::take_session(&k)?;
+    if matches!(stored.session.vce(), Vce::Bootstrap(_)) {
+        if wb_req.is_some() {
+            return Err(RfError::Code(198, "wildboot() cannot be combined with vce(bootstrap)".into()));
+        }
+        if bc.is_some() {
+            return Err(RfError::Code(198, "vce(bootstrap) cannot be combined with bias correction or ape".into()));
+        }
+        if sepcheck {
+            return Err(RfError::Code(198, "vce(bootstrap) cannot be combined with tagsep()".into()));
+        }
+    }
     let vars: Vec<i32> = (1..=r as i32).collect();
 
     with_ctx(&k.common, |ctx| {

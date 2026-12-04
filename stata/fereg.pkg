@@ -35,6 +35,7 @@ f _rf_parse_hac.ado
 f _rf_parse_wildboot.ado
 f _rf_wb_post.ado
 f _rf_wb_table.ado
+f _rf_bs_post.ado
 f _rf_vce_args.ado
 f _rf_hac_gaps.ado
 f _rf_hac_post.ado

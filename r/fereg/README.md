@@ -35,7 +35,10 @@ leverage, fixed effects included; not for IV), one- to four-way clustering, Newe
 objects (`NW()`, `DK()`, `conley()`, `vcov_NW()`, `vcov_DK()`, `vcov_conley()`, `vcov_hetero()`,
 `vcov_cluster()`). CRV3 (`vcov = crv3 ~ g`, `vcov_crv3()`) is a fereg extension (fixest has no
 CRV3): the leave-one-cluster-out jackknife with fixest's cluster small-sample correction;
-after estimation it re-estimates the model.
+after estimation it re-estimates the model. Nonparametric pairs, one-way cluster, and stratified
+bootstrap (`vcov = "bootstrap"`, `bootstrap(reps = 200, seed = 1, strata = ~st) ~ cl`,
+`vcov_bootstrap()`) is also supported across OLS, IV, Poisson, and logit, with normal,
+percentile, and bias-corrected confidence intervals in `confint()` and `bootstrap_summary()`.
 
 Wild bootstrap inference (`boottest(fit, param = ...)` / `boottest(fit, R = ..., r = ...)`)
 covers clustered OLS (WCR/WCU, MacKinnon–Nielsen–Webb `11`/`13`/`31`/`33`, exact non-nested

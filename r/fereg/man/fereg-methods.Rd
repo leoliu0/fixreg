@@ -6,6 +6,8 @@
 \alias{coef.fereg}
 \alias{vcov.fereg}
 \alias{confint.fereg}
+\alias{bootstrap_summary}
+\alias{bootstrap_summary.fereg}
 \alias{nobs.fereg}
 \alias{residuals.fereg}
 \alias{fitted.fereg}
@@ -47,8 +49,13 @@
   ssc = NULL,
   cluster = NULL,
   se = NULL,
+  type = c("normal", "percentile", "bc"),
   ...
 )
+
+bootstrap_summary(object, level = NULL, ...)
+
+\method{bootstrap_summary}{fereg}(object, level = NULL, ...)
 
 \method{nobs}{fereg}(object, ...)
 
@@ -78,7 +85,7 @@
 
 \item{vcov, ssc, cluster, se}{Post-hoc variance (same forms as in \code{\link[=feols]{feols()}}, including the
 request objects of \link{vcov_requests}); computed from the retained estimation state without
-re-estimating, except CRV3, whose leave-one-cluster-out refits re-estimate the model on the
+re-estimating, except CRV3 and bootstrap, which re-estimate the model on the
 estimation data (found again from the call). \code{NULL} keeps the estimation's variance.}
 
 \item{stage}{IV only: \code{1} first stage(s), \code{2} second stage (default), \code{1:2} both.}
@@ -89,10 +96,12 @@ estimation data (found again from the call). \code{NULL} keeps the estimation's 
 
 \item{parm}{Coefficients (names or indices); all by default.}
 
-\item{level}{Confidence level.}
+\item{level}{Confidence level in \code{(0, 1)} (default \code{0.95}; \code{NULL} uses the level stored at
+estimation in \code{bootstrap_summary()}).}
 
-\item{type}{\code{resid()}: \code{"response"}, \code{"deviance"}, \code{"pearson"} or \code{"working"};
-\code{fitted()} / \code{predict()}: \code{"response"} or \code{"link"}.}
+\item{type}{\code{confint()}: \code{"normal"} (default), \code{"percentile"}, or \code{"bc"} (bias-corrected; the
+latter two require bootstrap inference); \code{resid()}: \code{"response"}, \code{"deviance"}, \code{"pearson"} or
+\code{"working"}; \code{fitted()} / \code{predict()}: \code{"response"} or \code{"link"}.}
 
 \item{na.rm}{\code{FALSE} returns one value per row of the estimation data (NA for removed rows).}
 
@@ -104,7 +113,8 @@ estimation data (found again from the call). \code{NULL} keeps the estimation's 
 \code{summary()}: the \code{fereg} object with the requested variance (coefficient table in
 \verb{$coeftable}); for IV with \code{stage = 1} or \code{1:2}, the requested stages (a \code{fereg_multi} when
 there are several). \code{coef()}: named vector of coefficients. \code{vcov()}: variance matrix.
-\code{confint()}: data frame of lower and upper bounds, one row per coefficient. \code{nobs()}: number
+\code{confint()}: data frame of lower and upper bounds, one row per coefficient. \code{bootstrap_summary()}:
+data frame of bootstrap means, bias, SEs, and normal, percentile, and BC intervals. \code{nobs()}: number
 of observations. \code{resid()}, \code{fitted()}, \code{predict()}: numeric vectors. \code{logLik()}: object of
 class \code{logLik}. \code{AIC()}, \code{BIC()}, \code{deviance()}, \code{sigma()}: numbers.
 }

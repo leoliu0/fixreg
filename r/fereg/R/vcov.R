@@ -113,6 +113,15 @@ effective_ssc <- function(ssc_arg, type) {
 #'   `vcov = "crv3"` (clusters guessed as for `"cluster"`) or `vcov = crv3 ~ g1 + g2`. CRV3 needs
 #'   the leave-one-out refits: after estimation (`summary(m, vcov = "crv3")`) the model is
 #'   re-estimated.
+#' * `bootstrap(reps, seed, strata, level)` / `vcov_bootstrap(cluster, strata, reps, seed, level)`:
+#'   **fereg extension**: nonparametric pairs (when no cluster is given) or one-way cluster
+#'   bootstrap, optionally stratified by `strata`. Re-estimates the model `reps` times
+#'   (default 50) using deterministic thread-independent draws keyed by `(seed, rep)` and
+#'   returns normal-distribution inference alongside normal, percentile, and bias-corrected (BC)
+#'   confidence intervals in `confint()` and [bootstrap_summary()]. Also requested with
+#'   `vcov = "bootstrap"` or `vcov = bootstrap(reps = 200, seed = 1) ~ cl`. After estimation
+#'   (`summary(m, vcov = ...)`), the model is re-estimated. With fine fixed effects (small group
+#'   sizes), pairs bootstrap can inflate variance; prefer clustering at the fixed-effect level.
 #'
 #' @param lag Number of lags (`NULL` = the default rule).
 #' @param cutoff,pixel,distance Conley options, see Details.
@@ -127,6 +136,10 @@ effective_ssc <- function(ssc_arg, type) {
 #' @param cluster Cluster variables: a character vector or a one-sided formula.
 #' @param ssc A small-sample correction ([ssc()]); overrides the `ssc` argument of the caller.
 #' @param vcov_fix Must be `TRUE` (fereg always applies fixest's positive-definiteness fix).
+#' @param reps Number of bootstrap replications (integer >= 2, default `50`).
+#' @param seed Non-negative integer seed for deterministic bootstrap draws; `NULL` draws a seed.
+#' @param strata Optional stratification variable for bootstrap (name, `"a^b"`, or one-sided formula).
+#' @param level Confidence level strictly in `(0, 1)` for stored bootstrap intervals (default `0.95`).
 #' @return A `fixest_vcov_request` object, or the variance matrix of `x`.
 #' @examples
 #' data(trade_toy, package = "fereg")
@@ -188,6 +201,27 @@ vcov_crv3 <- function(x, cluster = NULL, ssc = NULL) {
   slide_args(x, c("cluster", "ssc"))
   vcov <- if (is.null(cluster)) "crv3" else request_formula("crv3", cluster, "cluster")
   request_or_vcov(x, new_request(vcov, NULL, ssc))
+}
+
+#' @rdname vcov_requests
+#' @export
+bootstrap <- function(reps = 50L, seed = NULL, strata = NULL, level = 0.95) {
+  new_request("bootstrap", list(reps = reps, seed = seed, strata = strata, level = level))
+}
+
+#' @rdname vcov_requests
+#' @export
+vcov_bootstrap <- function(x, cluster = NULL, strata = NULL, reps = 50L, seed = NULL, level = 0.95) {
+  if (missing(x)) x <- NULL
+  slide_args(x, c("cluster", "strata", "reps", "seed", "level"))
+  vcov <- if (is.null(cluster)) {
+    "bootstrap"
+  } else if (inherits(cluster, "formula") && length(cluster) == 3) {
+    cluster
+  } else {
+    request_formula("bootstrap", cluster, "cluster")
+  }
+  request_or_vcov(x, new_request(vcov, list(reps = reps, seed = seed, strata = strata, level = level)))
 }
 
 #' @rdname vcov_requests
@@ -335,13 +369,13 @@ match_distance <- function(distance) {
 # fixest's built-in vcov names (dreamerr "match" choices, in fixest's order) plus fereg's "crv3".
 vcov_choices <- c(
   "iid", "normal", "standard", "hetero", "white", "hc1", "hc2", "hc3", "cluster", "twoway",
-  "threeway", "fourway", "NW", "newey_west", "DK", "driscoll_kraay", "conley", "crv3"
+  "threeway", "fourway", "NW", "newey_west", "DK", "driscoll_kraay", "conley", "crv3", "bootstrap"
 )
 vcov_types <- c(
   iid = "iid", normal = "iid", standard = "iid", hetero = "hetero", white = "hetero", hc1 = "hetero",
   hc2 = "hc2", hc3 = "hc3", cluster = "cluster", twoway = "cluster", threeway = "cluster",
   fourway = "cluster", NW = "nw", newey_west = "nw", DK = "dk", driscoll_kraay = "dk",
-  conley = "conley", crv3 = "crv3"
+  conley = "conley", crv3 = "crv3", bootstrap = "bootstrap"
 )
 
 # dreamerr's "match": exact or unique partial match, then the same ignoring case (an exact match
@@ -365,12 +399,13 @@ match_choice <- function(x, choices) {
 vcov_patterns <- list(
   cluster = c("", "cl1", "cl1 + cl2", "cl1 + cl2 + cl3", "c1 + cl2 + cl3 + cl4"),
   twoway = c("", "cl1 + cl2"), threeway = c("", "cl1 + cl2 + cl3"), fourway = c("", "cl1 + cl2 + cl3 + cl4"),
-  nw = c("", "time", "unit + time"), dk = c("", "time"), conley = c("", "lat + lng")
+  nw = c("", "time", "unit + time"), dk = c("", "time"), conley = c("", "lat + lng"),
+  bootstrap = c("", "cl1")
 )
 
 vcov_label_base <- c(
   iid = "IID", hetero = "Heteroskedasticity-robust", hc2 = "HC2", hc3 = "HC3", cluster = "Clustered",
-  crv3 = "CRV3", nw = "Newey-West", dk = "Driscoll-Kraay", conley = "Conley"
+  crv3 = "CRV3", nw = "Newey-West", dk = "Driscoll-Kraay", conley = "Conley", bootstrap = "Bootstrap"
 )
 
 # Parses vcov / cluster / se (fixest's oldargs_to_vcov + vcov.fixest parsing) into a request:
@@ -442,7 +477,7 @@ match_vcov_name <- function(x, prefix = NULL) {
 new_vcov <- function(name) {
   type <- unname(vcov_types[name])
   v <- list(type = type, name = name, dims = NULL, vars = list(), lag = NULL, cutoff = NULL, pixel = 0,
-    distance = "triangular", ssc = NULL, resolved = FALSE)
+    distance = "triangular", strata = NULL, reps = 50L, seed = NULL, level = 0.95, ssc = NULL, resolved = FALSE)
   if (name %in% c("twoway", "threeway", "fourway")) v$dims <- match(name, c("cluster", "twoway", "threeway", "fourway"))
   if (type %in% c("iid", "hetero", "hc2", "hc3")) v$resolved <- TRUE
   v
@@ -484,7 +519,8 @@ parse_vcov_formula <- function(f) {
 
 # Evaluation environment of request calls in formulas: fereg's request functions first.
 request_env <- function(parent) {
-  list2env(list(NW = NW, newey_west = newey_west, DK = DK, driscoll_kraay = driscoll_kraay, conley = conley, ssc = ssc),
+  list2env(list(NW = NW, newey_west = newey_west, DK = DK, driscoll_kraay = driscoll_kraay, conley = conley,
+    bootstrap = bootstrap, ssc = ssc),
     parent = if (is.null(parent)) globalenv() else parent)
 }
 
@@ -504,7 +540,8 @@ set_vcov_vars <- function(v, terms, extra) {
   if (length(terms) > 0) {
     switch(v$type,
       cluster = ,
-      crv3 = {
+      crv3 = ,
+      bootstrap = {
         v$dims <- lapply(terms, split_hat)
       },
       nw = {
@@ -523,7 +560,26 @@ set_vcov_vars <- function(v, terms, extra) {
   apply_extra(v, extra)
 }
 
-# Request arguments (lag, cutoff, pixel, distance) of NW() / DK() / conley() objects.
+parse_strata <- function(strata) {
+  if (is.null(strata)) return(NULL)
+  expr <- if (inherits(strata, "formula")) {
+    if (length(strata) != 2L) stop("fereg: `strata` formula must be one-sided (e.g. ~st or ~s1^s2)", call. = FALSE)
+    strata[[2L]]
+  } else if (is.character(strata) && length(strata) == 1L && !is.na(strata) && nzchar(trimws(strata))) {
+    tryCatch(str2lang(strata), error = function(e) stop("fereg: invalid `strata` specification '", strata, "'", call. = FALSE))
+  } else {
+    stop("fereg: `strata` must be a single variable name (or `a^b`) or a one-sided formula", call. = FALSE)
+  }
+  terms <- split_plus(expr)
+  if (length(terms) != 1L || terms[[1L]]$sign != 1L) {
+    stop("fereg: `strata` supports at most one stratification variable (use `a^b` to interact)", call. = FALSE)
+  }
+  e <- terms[[1L]]$expr
+  if (length(all.vars(e)) == 0L) stop("fereg: `strata` must name at least one variable", call. = FALSE)
+  split_hat(e)
+}
+
+# Request arguments (lag, cutoff, pixel, distance, bootstrap) of NW() / DK() / conley() / bootstrap() objects.
 apply_extra <- function(v, extra) {
   if (!is.null(extra$lag)) {
     lag <- extra$lag
@@ -536,6 +592,32 @@ apply_extra <- function(v, extra) {
     if (!is.null(extra$cutoff)) v$cutoff <- check_cutoff(extra$cutoff)
     if (!is.null(extra$pixel)) v$pixel <- check_pixel(extra$pixel)
     if (!is.null(extra$distance)) v$distance <- match_distance(extra$distance)
+  }
+  if (v$type == "bootstrap") {
+    if ("reps" %in% names(extra)) {
+      reps <- extra$reps
+      if (!is.numeric(reps) || length(reps) != 1L || !is.finite(reps) || reps != floor(reps) || reps < 2) {
+        stop("fereg: `reps` must be an integer >= 2", call. = FALSE)
+      }
+      v$reps <- as.double(reps)
+    }
+    if ("seed" %in% names(extra) && !is.null(extra$seed)) {
+      seed <- extra$seed
+      if (!is.numeric(seed) || length(seed) != 1L || !is.finite(seed) || seed != floor(seed) || seed < 0 || seed > 9007199254740992) {
+        stop("fereg: `seed` must be a single non-negative integer", call. = FALSE)
+      }
+      v$seed <- as.double(seed)
+    }
+    if ("level" %in% names(extra)) {
+      lvl <- extra$level
+      if (!is.numeric(lvl) || length(lvl) != 1L || !is.finite(lvl) || lvl <= 0 || lvl >= 1) {
+        stop("fereg: `level` must lie strictly between 0 and 1", call. = FALSE)
+      }
+      v$level <- as.double(lvl)
+    }
+    if ("strata" %in% names(extra) && !is.null(extra$strata)) {
+      v$strata <- parse_strata(extra$strata)
+    }
   }
   v
 }
@@ -639,9 +721,16 @@ enum_roman <- function(x) {
 # list(cluster = factor indices per dimension, time, panel = factor indices or NULL,
 #      lat, lon = double vectors or NULL).
 vcov_columns <- function(v, reg) {
-  out <- list(cluster = list(), time = NULL, panel = NULL, lat = NULL, lon = NULL)
+  out <- list(cluster = list(), strata = integer(0), time = NULL, panel = NULL, lat = NULL, lon = NULL)
   if (v$type %in% c("cluster", "crv3")) {
     out$cluster <- lapply(v$dims, function(d) vapply(d, function(e) factor_index(reg, e), 0))
+  } else if (v$type == "bootstrap") {
+    if (!is.null(v$dims)) {
+      out$cluster <- lapply(v$dims, function(d) vapply(d, function(e) factor_index(reg, e), 0))
+    }
+    if (!is.null(v$strata)) {
+      out$strata <- vapply(v$strata, function(e) factor_index(reg, e), 0)
+    }
   } else if (v$type %in% c("nw", "dk")) {
     if (!is.null(v$vars$unit)) out$panel <- factor_index(reg, v$vars$unit)
     out$time <- time_index(reg, v$vars$time)
@@ -688,15 +777,23 @@ coord_values <- function(reg, expr, label) {
   as.double(v)
 }
 
-# The request for the core: list(type, lag, cutoff (km), pixel (km), spherical).
+# The request for the core: list(type, lag, cutoff (km), pixel (km), spherical, reps, seed, level).
 core_kind <- function(v) {
   km <- function(x) if (identical(attr(v$cutoff, "metric"), "mi")) x * 1.60934 else x
+  seed <- if (identical(v$type, "bootstrap")) {
+    if (is.null(v$seed)) as.double(sample.int(2147483647L, 1L)) else as.double(v$seed)
+  } else {
+    NA_real_
+  }
   list(
     type = v$type,
     lag = if (is.null(v$lag)) NA_real_ else as.double(v$lag),
     cutoff = if (is.null(v$cutoff)) NA_real_ else as.double(v$cutoff),
     pixel = as.double(km(v$pixel)),
-    spherical = identical(v$distance, "spherical")
+    spherical = identical(v$distance, "spherical"),
+    reps = as.double(v$reps %||% 50),
+    seed = seed,
+    level = as.double(v$level %||% 0.95)
   )
 }
 
@@ -721,6 +818,14 @@ vcov_label <- function(v, vout = NULL) {
       metric <- attr(v$cutoff, "metric") %||% "km"
       km <- if (is.null(v$cutoff)) vout$cutoff else as.double(v$cutoff)
       paste0("Conley (", format_num(if (metric == "mi") km / 1.60934 else km), metric, ")")
+    },
+    bootstrap = {
+      r <- vout$bootstrap$reps_completed %||% v$reps
+      parts <- character(0)
+      if (!is.null(v$dims) && length(v$dims) > 0L) parts <- c(parts, dims())
+      if (!is.null(v$strata) && length(v$strata) > 0L) parts <- c(parts, paste0("strata=", dim_label(v$strata)))
+      parts <- c(parts, paste0("R=", format_num(r)))
+      paste0("Bootstrap (", paste(parts, collapse = ", "), ")")
     }
   )
 }
@@ -730,6 +835,13 @@ format_num <- function(x) paste0(as.double(x))
 
 # fixest's format_se_type(): the "S.E. type" cell of etable, shortened to `width` characters.
 format_se_type <- function(x, width, by = TRUE) {
+  if (startsWith(x, "Bootstrap")) {
+    if (nchar(x) <= width) return(x)
+    inner <- sub("^Bootstrap \\((.*)\\)$", "\\1", x)
+    inner <- trimws(sub(",?\\s*R=[0-9]+$", "", inner))
+    short <- if (nzchar(inner)) paste0("Boot. (", inner, ")") else "Boot."
+    return(if (nchar(short) <= width || !nzchar(inner)) short else "Boot.")
+  }
   if (!grepl("(", x, fixed = TRUE) || !grepl("Clustered", x, fixed = TRUE)) {
     if (nchar(x) <= width) return(x)
     x_split <- c("$", strsplit(x, "")[[1]])

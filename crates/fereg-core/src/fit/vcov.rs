@@ -7,6 +7,7 @@ use rayon::prelude::*;
 
 use super::design::{eval, sparse};
 use super::{Flavor, GDf, KFixef, Ssc, TDf, VcovKind, VcovOutput};
+use crate::bootstrap::BootstrapSummary;
 use crate::conley::{self, ConleyOpts};
 use crate::dof::nested_within;
 use crate::error::RfError;
@@ -166,6 +167,10 @@ pub(crate) fn check_kind(kind: VcovKind, flavor: Flavor, iv: bool, v: &KindVars)
         VcovKind::Conley { cutoff, pixel, .. } if cutoff.is_some_and(|c| !(c.is_finite() && c >= 0.0)) || !(pixel.is_finite() && pixel >= 0.0) => {
             bad("the Conley cutoff and pixel must be non-negative numbers")
         }
+        VcovKind::Bootstrap { reps, .. } if reps < 2 => bad("bootstrap requires at least 2 replications"),
+        VcovKind::Bootstrap { level, .. } if !level.is_finite() || level <= 0.0 || level >= 1.0 => {
+            bad("bootstrap level must lie strictly between 0 and 1")
+        }
         _ => Ok(()),
     }
 }
@@ -175,13 +180,18 @@ pub(crate) fn check_kind(kind: VcovKind, flavor: Flavor, iv: bool, v: &KindVars)
 /// model). Called serially.
 pub(crate) type Jackknife<'a> = dyn Fn(&[u32], usize) -> Result<Vec<f64>, RfError> + 'a;
 
-/// Inputs of the HC2/HC3, HAC, Conley and CRV3 variance matrices over the estimation rows.
+/// Nonparametric bootstrap over the model's estimation rows (fit time only).
+pub(crate) type BootstrapFn<'a> = dyn Fn(Option<(&[u32], usize)>) -> Result<(Vec<f64>, BootstrapSummary, Vec<String>), RfError> + 'a;
+
+/// Inputs of the HC2/HC3, HAC, Conley, CRV3 and bootstrap variance matrices over the estimation rows.
 #[derive(Default)]
 pub(crate) struct Extra<'a> {
     /// Kept-order codes of the time and panel variables with their numbers of levels (time codes
     /// ascending in time: fixest's dense rank).
     pub time: Option<(&'a [u32], usize)>,
     pub panel: Option<(&'a [u32], usize)>,
+    /// Stratification codes (kept order) and number of strata for bootstrap.
+    pub strata: Option<(&'a [u32], usize)>,
     /// Latitude and longitude, kept order.
     pub coords: Option<(&'a [f64], &'a [f64])>,
     /// HC2/HC3: leverage of the fixed-effect columns, kept order (`None` without fixed effects).
@@ -191,6 +201,8 @@ pub(crate) struct Extra<'a> {
     pub intercept: Option<usize>,
     /// CRV3 (fit time only).
     pub jackknife: Option<&'a Jackknife<'a>>,
+    /// Bootstrap (fit time only).
+    pub bootstrap: Option<&'a BootstrapFn<'a>>,
 }
 
 /// Every subset of `size` of `0..q` in lexicographic order (the order of [`vcov::multiway_meat`]).
@@ -292,7 +304,7 @@ pub(crate) fn compute(
     let n = m.n;
     let fixest = m.flavor == Flavor::Fixest;
     let df_k = df_k(m, kind, ssc, fe, clusters, refs);
-    let n_clusters: Vec<usize> = if kind.is_clustered() { clusters.iter().map(|c| c.g).collect() } else { Vec::new() };
+    let mut n_clusters: Vec<usize> = if kind.is_clustered() { clusters.iter().map(|c| c.g).collect() } else { Vec::new() };
     let g_min = n_clusters.iter().copied().min().unwrap_or(0) as f64;
     let design: Vec<Vec<(usize, f64)>> = m.design.iter().map(|d| sparse(d)).collect();
     let resid = sparse(m.resid);
@@ -309,7 +321,21 @@ pub(crate) fn compute(
     let n_periods = if hac { extra.time.map(|t| t.1) } else { None };
     let mut kind_out = kind;
     let mut factor = 1.0;
-    let mut v = if k == 0 {
+    let mut notes = Vec::new();
+    let mut bootstrap: Option<BootstrapSummary> = None;
+    let is_boot = matches!(kind, VcovKind::Bootstrap { .. });
+    let mut v = if is_boot {
+        let boot = extra.bootstrap.ok_or_else(|| {
+            RfError::InvalidInput("a bootstrap variance matrix re-estimates the model: estimate it with vcov = bootstrap".into())
+        })?;
+        let (v_boot, summary, bnotes) = boot(extra.strata)?;
+        if let Some(u) = summary.n_clusters {
+            n_clusters = vec![u];
+        }
+        notes.extend(bnotes);
+        bootstrap = Some(summary);
+        v_boot
+    } else if k == 0 {
         Vec::new()
     } else {
         match kind {
@@ -482,17 +508,17 @@ pub(crate) fn compute(
                 }
                 vcov::sandwich(m.bread, &meat, k, factor)
             }
+            VcovKind::Bootstrap { .. } => unreachable!(),
         }
     };
-    let mut notes = Vec::new();
     let mut psd_fixed = false;
-    if fixest && k > 0 && v.iter().all(|x| x.is_finite()) {
+    if fixest && !is_boot && k > 0 && v.iter().all(|x| x.is_finite()) {
         psd_fixed = posdef_fix(&mut v, k);
         if psd_fixed {
             notes.push("The VCOV matrix is not positive definite and was 'fixed'.".to_string());
         }
     }
-    let df_t = if m.normal {
+    let df_t = if m.normal || is_boot {
         None
     } else {
         let clustered = kind.is_clustered();
@@ -508,7 +534,7 @@ pub(crate) fn compute(
             (_, Flavor::Pyfixest) => n - df_k,
         })
     };
-    Ok((VcovOutput { kind: kind_out, vcov: v, df_k, df_t, n_clusters, n_periods, ssc_factor: factor, psd_fixed }, notes))
+    Ok((VcovOutput { kind: kind_out, vcov: v, df_k, df_t, n_clusters, n_periods, ssc_factor: factor, psd_fixed, bootstrap }, notes))
 }
 
 /// fixest `mat_posdef_fix`: when an eigenvalue is <= 0, rebuilds the matrix with the eigenvalues

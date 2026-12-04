@@ -85,12 +85,14 @@ class Design:
     coefnames: list[str] = field(default_factory=list)
     # encoding state (categorical levels per factor) reused by `build_design(like=...)`
     levels: dict = field(default_factory=dict)
-    # Newey-West / Driscoll-Kraay time and panel variables (factor indices) and Conley
-    # coordinates (degrees) of the variance matrix; None = not used
+    # Newey-West / Driscoll-Kraay time and panel variables (factor indices), Conley
+    # coordinates (degrees), and bootstrap strata (factor indices); None = not used
     time: int | None = None
     panel: int | None = None
     lat: np.ndarray | None = None
     lon: np.ndarray | None = None
+    strata: list[int] | None = None
+    strata_name: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -336,6 +338,12 @@ def vcov_inputs(data, cluster: list[str], columns: dict[str, str | None]) -> dic
     if columns.get("panel") is not None:
         out["panel"] = len(factors)
         factors.append(_factor_from_frame(frame, columns["panel"]))
+    out["strata"] = None
+    if columns.get("strata") is not None:
+        parts = [p.strip() for p in columns["strata"].split("^")]
+        out["strata"] = [len(factors) + i for i in range(len(parts))]
+        for p in parts:
+            factors.append(_factor_from_frame(frame, p))
     out["factors"] = factors
     for key in ("lat", "lon"):
         name = columns.get(key)
@@ -1124,6 +1132,10 @@ def build_design(
         panel_idx = factor_index(vcols["panel"])
     lat = None if vcols.get("lat") is None else _coordinate(frame, vcols["lat"])
     lon = None if vcols.get("lon") is None else _coordinate(frame, vcols["lon"])
+    strata_name = vcols.get("strata")
+    strata_dims = None
+    if strata_name is not None:
+        strata_dims = [factor_index(p.strip()) for p in strata_name.split("^")]
 
     w = None
     if weights is not None and (like is None or weights in frame.columns):
@@ -1282,6 +1294,8 @@ def build_design(
         panel=panel_idx,
         lat=lat,
         lon=lon,
+        strata=strata_dims,
+        strata_name=strata_name,
     )
 
 

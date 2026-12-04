@@ -109,7 +109,7 @@ pub fn wildboot(input: &FitInput, spec: &FitSpec, wb: &WildBootOptions, ctx: &Ct
     spec_run.keep_fixef = false;
     spec_run.keep_state = false;
 
-    par::with_pool(par::threads_for(ctx.threads, input_adj.n), |pool| {
+    par::with_pool(par::threads_for_reps(ctx.threads, input_adj.n, wb.spec.reps), |pool| {
         let sample = input::build(&input_adj, &spec_run, ctx, pool)?;
         match spec_run.model {
             Model::Ols => wildboot_linear(&input_adj, &spec_run, sample, wb, ctx, pool),

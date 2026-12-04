@@ -8,6 +8,10 @@
 //!   [--slope firm_id:x2] [--vcov iid|hetero|cluster:a+b] [--flavor fixest|pyfixest]
 //!   [--reps 5] [--threads 1] [--verbose]`
 //!
+//! `--vcov crv3:a` times the CRV3 jackknife; `--vcov boot:B[:cluster:a]` times the nonparametric (pairs or cluster) bootstrap with `B`
+//! replications; `--wildboot B` (with `--vcov cluster:a` or `hetero`) times `fit::wildboot` of
+//! H0: first coefficient = 0 with `B` Rademacher draws.
+//!
 //! Factor columns are read as i64 (the Python package's parquet path); `--slope f:v` adds the
 //! term `f[v]` (intercept and slope).
 
@@ -20,7 +24,7 @@ use fereg_core::fit::{self, FactorCol, FeTerm, FitInput, FitSpec, Flavor, Model,
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
-    let list = |k: &str| get(k).map(|v| v.split(',').map(str::to_string).collect::<Vec<_>>()).unwrap_or_default();
+    let list = |k: &str| get(k).map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>()).unwrap_or_default();
     let path = args.get(1).expect("usage: bench_csv <file.csv> --y y --x x1 --fe a,b [options]");
     let reps: usize = get("--reps").and_then(|v| v.parse().ok()).unwrap_or(5);
     let threads: usize = get("--threads").and_then(|v| v.parse().ok()).unwrap_or(1);
@@ -42,7 +46,14 @@ fn main() {
         (f.to_string(), v.to_string())
     });
     let vcov = get("--vcov").unwrap_or_else(|| "iid".into());
-    let cluster: Vec<String> = vcov.strip_prefix("cluster:").map(|c| c.split('+').map(str::to_string).collect()).unwrap_or_default();
+    let boot: Option<usize> = vcov.strip_prefix("boot:").map(|b| b.split(':').next().unwrap().parse().expect("boot:B"));
+    let cl_spec = if boot.is_some() {
+        vcov.split_once(":cluster:").map(|(_, c)| c.to_string())
+    } else {
+        vcov.strip_prefix("cluster:").or_else(|| vcov.strip_prefix("crv3:")).map(str::to_string)
+    };
+    let cluster: Vec<String> = cl_spec.map(|c| c.split('+').map(str::to_string).collect()).unwrap_or_default();
+    let wildboot: Option<usize> = get("--wildboot").map(|v| v.parse().expect("--wildboot B"));
 
     let mut factor_names: Vec<String> = fe.clone();
     for c in cluster.iter().chain(slope.iter().map(|(f, _)| f)) {
@@ -93,6 +104,8 @@ fn main() {
     let vcov_kind = match vcov.as_str() {
         "iid" => VcovKind::Iid,
         "hetero" => VcovKind::Hetero,
+        _ if boot.is_some() => VcovKind::Bootstrap { reps: boot.unwrap(), seed: 1, level: 0.95 },
+        v if v.starts_with("crv3:") => VcovKind::Crv3,
         _ => VcovKind::Cluster,
     };
     let spec = FitSpec { model, flavor, vcov: vcov_kind, keep_fixef: false, ..Default::default() };
@@ -103,6 +116,41 @@ fn main() {
         fit::fit(&input, &spec, &Ctx { threads, verbose: 2, interrupt: &never, log: &log }).expect("fit");
     }
     let ctx = Ctx::quiet(threads);
+    if let Some(b) = wildboot {
+        let wb = fit::WildBootOptions {
+            hyp: {
+                let k = x.len() + endog.len() + usize::from(fe.is_empty());
+                let mut r = vec![0.0; k];
+                r[usize::from(fe.is_empty())] = 1.0;
+                fereg_core::wildboot::Hypothesis::new(r, vec![0.0], 1, k).expect("hypothesis")
+            },
+            spec: fereg_core::wildboot::WildBootSpec { reps: b, ..Default::default() },
+            bootcluster: None,
+        };
+        let mut times = Vec::new();
+        let mut last = None;
+        for _ in 0..reps {
+            let t = Instant::now();
+            let out = fit::wildboot(&input, &spec, &wb, &ctx).expect("wildboot");
+            times.push(t.elapsed().as_secs_f64());
+            last = Some(out);
+        }
+        times.sort_by(f64::total_cmp);
+        let r = last.expect("one run").result;
+        let hash = r.t_boot.iter().chain([&r.stat, &r.p_val]).fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ v.to_bits()).wrapping_mul(0x0100_0000_01b3));
+        let ci = r.conf_int.unwrap_or((f64::NAN, f64::NAN));
+        println!(
+            "{path} threads={threads} median of {reps}: {:.4}s (min {:.4}s) nobs={} stat={:.15e} p={:.6} ci=({:.10e},{:.10e}) bits={hash:016x}",
+            times[times.len() / 2],
+            times[0],
+            r.nobs,
+            r.stat,
+            r.p_val,
+            ci.0,
+            ci.1
+        );
+        return;
+    }
     let mut times = Vec::new();
     let mut last = None;
     for _ in 0..reps {

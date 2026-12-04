@@ -12,6 +12,7 @@ extern crate self as fereg_core;
 pub mod absorber;
 pub mod api;
 pub mod bias;
+pub mod bootstrap;
 pub mod cg;
 pub mod conley;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]

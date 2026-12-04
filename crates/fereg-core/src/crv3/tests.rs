@@ -112,6 +112,10 @@ enum Fe {
     NestedTwo,
     NestedSlope,
     Cross,
+    /// The nested term with a slope plus the crossed one.
+    NestedCross,
+    /// The crossed term with a slope (no closed form).
+    CrossSlope,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -134,6 +138,10 @@ impl Sim {
             Fe::NestedTwo => vec![t(&self.nested, 3 * self.g), t(&self.nested2, 2 * self.g)],
             Fe::NestedSlope => vec![FeCols { codes: &self.nested, g: 3 * self.g, intercept: true, slopes: vec![&self.slope] }],
             Fe::Cross => vec![t(&self.cross, CROSS)],
+            Fe::NestedCross => {
+                vec![FeCols { codes: &self.nested, g: 3 * self.g, intercept: true, slopes: vec![&self.slope] }, t(&self.cross, CROSS)]
+            }
+            Fe::CrossSlope => vec![FeCols { codes: &self.cross, g: CROSS, intercept: true, slopes: vec![&self.slope] }],
         }
     }
 
@@ -237,11 +245,11 @@ fn closed_form_equals_refit() {
     let s = sim(2400, 24, 7);
     for weighted in [false, true] {
         for iv in [false, true] {
-            for fe in [Fe::None, Fe::Nested, Fe::NestedTwo, Fe::NestedSlope] {
+            for fe in [Fe::None, Fe::Nested, Fe::NestedTwo, Fe::NestedSlope, Fe::Cross, Fe::NestedCross] {
                 let c = Case { model: JkModel::Linear, iv, weighted, offset: false, fe };
                 let zero = [0.0; 4];
                 let p = s.problem(c, &zero[..n_coef(&s.problem(c, &zero))]);
-                assert!(closed_form_applies(&p, &s.cluster), "{c:?}");
+                assert!(partial_nest(p.model, &p.fe, &s.cluster).is_some(), "{c:?}");
                 let k = n_coef(&p);
                 let a = run(&p, &s.cluster, s.g, 4, Path::Auto, None).unwrap();
                 let b = run(&p, &s.cluster, s.g, 4, Path::Refit, None).unwrap();
@@ -251,8 +259,9 @@ fn closed_form_equals_refit() {
             }
         }
     }
-    let c = Case { model: JkModel::Linear, iv: false, weighted: false, offset: false, fe: Fe::Cross };
-    assert!(!closed_form_applies(&s.problem(c, &[0.0; 2]), &s.cluster));
+    let c = Case { model: JkModel::Linear, iv: false, weighted: false, offset: false, fe: Fe::CrossSlope };
+    let p = s.problem(c, &[0.0; 2]);
+    assert!(partial_nest(p.model, &p.fe, &s.cluster).is_none());
 }
 
 #[test]

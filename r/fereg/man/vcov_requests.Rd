@@ -10,6 +10,8 @@
 \alias{vcov_hetero}
 \alias{vcov_cluster}
 \alias{vcov_crv3}
+\alias{bootstrap}
+\alias{vcov_bootstrap}
 \alias{vcov_NW}
 \alias{vcov_DK}
 \alias{vcov_conley}
@@ -37,6 +39,17 @@ vcov_hetero(
 vcov_cluster(x, cluster = NULL, ssc = NULL, vcov_fix = TRUE)
 
 vcov_crv3(x, cluster = NULL, ssc = NULL)
+
+bootstrap(reps = 50L, seed = NULL, strata = NULL, level = 0.95)
+
+vcov_bootstrap(
+  x,
+  cluster = NULL,
+  strata = NULL,
+  reps = 50L,
+  seed = NULL,
+  level = 0.95
+)
 
 vcov_NW(x, unit = NULL, time = NULL, lag = NULL, ssc = NULL, vcov_fix = TRUE)
 
@@ -69,6 +82,14 @@ first argument is not an estimation it is taken as the next argument (\code{vcov
 \item{ssc}{A small-sample correction (\code{\link[=ssc]{ssc()}}); overrides the \code{ssc} argument of the caller.}
 
 \item{vcov_fix}{Must be \code{TRUE} (fereg always applies fixest's positive-definiteness fix).}
+
+\item{reps}{Number of bootstrap replications (integer >= 2, default \code{50}).}
+
+\item{seed}{Non-negative integer seed for deterministic bootstrap draws; \code{NULL} draws a seed.}
+
+\item{strata}{Optional stratification variable for bootstrap (name, \code{"a^b"}, or one-sided formula).}
+
+\item{level}{Confidence level strictly in \code{(0, 1)} for stored bootstrap intervals (default \code{0.95}).}
 
 \item{cluster}{Cluster variables: a character vector or a one-sided formula.}
 
@@ -115,6 +136,15 @@ cluster small-sample correction and multiway inclusion-exclusion. Also requested
 \code{vcov = "crv3"} (clusters guessed as for \code{"cluster"}) or \code{vcov = crv3 ~ g1 + g2}. CRV3 needs
 the leave-one-out refits: after estimation (\code{summary(m, vcov = "crv3")}) the model is
 re-estimated.
+\item \code{bootstrap(reps, seed, strata, level)} / \code{vcov_bootstrap(cluster, strata, reps, seed, level)}:
+\strong{fereg extension}: nonparametric pairs (when no cluster is given) or one-way cluster
+bootstrap, optionally stratified by \code{strata}. Re-estimates the model \code{reps} times
+(default 50) using deterministic thread-independent draws keyed by \code{(seed, rep)} and
+returns normal-distribution inference alongside normal, percentile, and bias-corrected (BC)
+confidence intervals in \code{confint()} and \code{\link[=fereg-methods]{bootstrap_summary()}}. Also requested with
+\code{vcov = "bootstrap"} or \code{vcov = bootstrap(reps = 200, seed = 1) ~ cl}. After estimation
+(\code{summary(m, vcov = ...)}), the model is re-estimated. With fine fixed effects (small group
+sizes), pairs bootstrap can inflate variance; prefer clustering at the fixed-effect level.
 }
 }
 \examples{

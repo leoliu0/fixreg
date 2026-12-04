@@ -40,13 +40,14 @@ estimations.}
 \item{vcov}{Variance type, as in fixest: a string (\code{"iid"}, the default; \code{"hetero"} (HC1),
 \code{"hc2"}, \code{"hc3"}, \code{"cluster"} (first \code{panel.id} variable, else first fixed effect),
 \code{"twoway"}, \code{"threeway"}, \code{"fourway"}, \code{"NW"} / \code{"newey_west"}, \code{"DK"} /
-\code{"driscoll_kraay"}, \code{"conley"}, and fereg's extension \code{"crv3"}; case and unique
+\code{"driscoll_kraay"}, \code{"conley"}, and fereg's extensions \code{"crv3"} and \code{"bootstrap"} (case and unique
 abbreviations are accepted), a one-sided formula (\code{~cl}, \code{~cl1 + cl2}, up to four
 dimensions, \code{~cl1^cl2} clusters on the interaction), a formula \code{type ~ variables}
 (\code{NW ~ id + period}, \code{NW(2) ~ id + period}, \code{NW ~ period} (time series without
 \code{panel.id}), \code{DK(2) ~ period}, \code{conley(100) ~ lat + lon}, \code{conley("60mi") ~ lat + lon},
-\code{crv3 ~ g1 + g2}; \code{+ ssc(...)} among the variables sets the small-sample correction) or a
-request object (see \link{vcov_requests}). Variables of Newey-West and Driscoll-Kraay variances
+\code{crv3 ~ g1 + g2}, \code{bootstrap ~ cl}, \code{bootstrap(reps = 200, seed = 1) ~ cl}; \code{+ ssc(...)}
+among the variables sets the small-sample correction) or a
+request object (see \link{vcov_requests}, including \code{\link[=bootstrap]{bootstrap()}} and \code{\link[=vcov_bootstrap]{vcov_bootstrap()}}). Variables of Newey-West and Driscoll-Kraay variances
 default to \code{panel.id}, Conley coordinates are guessed from the column names. Rows with
 missing values in a variance variable are removed (counted as "vcov" in the NA note).}
 

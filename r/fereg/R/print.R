@@ -129,6 +129,10 @@ print.fereg <- function(x, n, ...) {
   for (l in fe_header_lines(x)) cat(l, "\n", sep = "")
   if (inherits(x, "fereg_biascorr")) cat(bias_label(x), "\n", sep = "")
   cat("Standard-errors:", x$vcov_info$label, "\n")
+  if (!is.null(x$bootstrap) && x$bootstrap$reps_failed > 0L) {
+    cat(sprintf("Bootstrap: %d/%d replications succeeded (%d failed)\n",
+      x$bootstrap$reps_completed, x$bootstrap$reps_requested, x$bootstrap$reps_failed))
+  }
 
   ct <- x$coeftable
   k <- nrow(ct)

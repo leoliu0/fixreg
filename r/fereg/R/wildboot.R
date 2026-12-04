@@ -141,7 +141,7 @@ boottest.fereg <- function(
     v_eff <- object$vcov_info$request
     v_eff$type <- "cluster"
     v_eff$ssc <- NULL
-  } else if (object$vcov_info$type %in% c("nw", "dk", "conley")) {
+  } else if (object$vcov_info$type %in% c("nw", "dk", "conley", "bootstrap")) {
     stop(
       "fereg: boottest() is not defined for '", object$vcov_info$label,
       "' VCOV; pass `clustid` explicitly or use iid/hetero/clustered VCOV",

@@ -1,28 +1,29 @@
 *! version 0.5.1  fereg: the variance-estimator keys of -prepare- (PROTOCOL.md, "Variance estimators")
 * Usage: _rf_vce_args, factors(prepare's factor list) vcetype() [clustervars() tvar() ivar() tdelta()
 *            dkraay_bw() hac(0|1) kernelkey() bw() kiefer(0|1) psd() lat() lon() cutoff() pixel()
-*            distance()]
-* c_local rf_vceargs: the quoted key=value arguments; tvar/ivar/cluster positions refer to factors()
+*            distance() stratavars() bsreps() bsseed() bslevel()]
+* c_local rf_vceargs: the quoted key=value arguments; tvar/ivar/cluster/strata positions refer to factors()
 program _rf_vce_args
 	version 16
 	syntax, vcetype(string) [factors(string) clustervars(string) tvar(string) ivar(string) ///
 		tdelta(string) dkraay_bw(string) hac(integer 0) kernelkey(string) bw(string) kiefer(integer 0) ///
-		psd(string) lat(string) lon(string) cutoff(string) pixel(string) distance(string)]
+		psd(string) lat(string) lon(string) cutoff(string) pixel(string) distance(string) ///
+		stratavars(string) bsreps(string) bsseed(string) bslevel(string)]
 
 	local args `""vce=`vcetype'""'
-	if inlist("`vcetype'", "cluster", "crv3") {
+	if inlist("`vcetype'", "cluster", "crv3") | ("`vcetype'" == "bootstrap" & `"`clustervars'"' != "") {
 		* dimensions separated by ";", each f1*f2 (1-based factor positions)
-		local clukey
-		foreach dim of local clustervars {
-			local parts : subinstr local dim "#" " ", all
-			local cpos
-			foreach v of local parts {
-				local k : list posof "`v'" in factors
-				local cpos = cond("`cpos'" == "", "`k'", "`cpos'*`k'")
-			}
-			local clukey = cond("`clukey'" == "", "`cpos'", "`clukey';`cpos'")
+		EncodeDims "`clustervars'" "`factors'"
+		local args `"`args' "cluster=`rf_encdims'""'
+	}
+	if ("`vcetype'" == "bootstrap") {
+		if (`"`stratavars'"' != "") {
+			EncodeDims "`stratavars'" "`factors'"
+			local args `"`args' "strata=`rf_encdims'""'
 		}
-		local args `"`args' "cluster=`clukey'""'
+		if (`"`bsreps'"' != "") local args `"`args' "bs_reps=`bsreps'""'
+		if (`"`bsseed'"' != "") local args `"`args' "bs_seed=`bsseed'""'
+		if (`"`bslevel'"' != "") local args `"`args' "bs_level=`bslevel'""'
 	}
 	if ("`tvar'" != "") {
 		local k : list posof "`tvar'" in factors
@@ -44,4 +45,19 @@ program _rf_vce_args
 		if ("`cutoff'" != "") local args `"`args' "cutoff=`cutoff'""'
 	}
 	c_local rf_vceargs `"`args'"'
+end
+
+program EncodeDims
+	args dimlist factors
+	local key
+	foreach dim of local dimlist {
+		local parts : subinstr local dim "#" " ", all
+		local dpos
+		foreach v of local parts {
+			local k : list posof "`v'" in factors
+			local dpos = cond("`dpos'" == "", "`k'", "`dpos'*`k'")
+		}
+		local key = cond("`key'" == "", "`dpos'", "`key';`dpos'")
+	}
+	c_local rf_encdims `"`key'"'
 end

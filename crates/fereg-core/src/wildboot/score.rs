@@ -4,7 +4,8 @@
 use rayon::prelude::*;
 
 use super::ols::{ConstraintProj, HeteroInput, eval_affine_t, eval_stat_and_se, linear_num_obs, matvec, run_hetero};
-use super::weights::{cluster_matrix, resolve_reps};
+use super::blocked::{self, Draws11, LANES};
+use super::weights::{ClusterDraws, draw_chunk, resolve_reps};
 use super::{
     BootMethod, BootType, Cells, ClusterConfig, Hypothesis, NonNestedPlan, StatType, WildBootResult, WildBootSpec, accumulate_dnn_groups,
     classify_non_nested, compute_pvalue, invert_ci_search, invert_ci_wcu, nullspace_reparam, path2_project_matrices, sym_pinv, to_kept_u32,
@@ -255,7 +256,7 @@ fn linear_score_common(cfg: LinearScoreCfg<'_>, absorber: Option<&mut dyn Absorb
         return Err(RfError::InvalidInput("wildboot: cluster bootstrap requires at least 2 clusters".into()));
     }
     let (reps, full_enum) = resolve_reps(cfg.spec.weights, cfg.spec.reps, Some(cl.g_boot));
-    let v_mat = cluster_matrix(cfg.spec.weights, cl.g_boot, reps, full_enum, cfg.spec.seed, pool)?;
+    let draws = ClusterDraws::new(cfg.spec.weights, cl.g_boot, reps, full_enum, cfg.spec.seed, pool)?;
 
     let affine_ci = q == 1 && cfg.spec.impose_null && cfg.spec.conf_int;
     let mut e1_buf = Vec::new();
@@ -311,7 +312,7 @@ fn linear_score_common(cfg: LinearScoreCfg<'_>, absorber: Option<&mut dyn Absorb
             num_obs_override: Some(&num_wald),
             point_for_affine: point,
             reps,
-            v_mat: &v_mat,
+            draws: &draws,
             fixef_tol: cfg.fixef_tol,
             fixef_maxiter: cfg.fixef_maxiter,
         },
@@ -398,7 +399,7 @@ pub(crate) fn glm_score(input: GlmScoreInput<'_>, mut absorber: Option<&mut dyn 
     if !input.spec.impose_null {
         let mut res = if let Some(cl) = input.cluster {
             let (reps, full_enum) = resolve_reps(input.spec.weights, input.spec.reps, Some(cl.g_boot));
-            let v_mat = cluster_matrix(input.spec.weights, cl.g_boot, reps, full_enum, input.spec.seed, pool)?;
+            let draws = ClusterDraws::new(input.spec.weights, cl.g_boot, reps, full_enum, input.spec.seed, pool)?;
             let targets = [input.e_work_u];
             let core = clustered_score_kernel(
                 ClusteredScoreKernelCfg {
@@ -417,7 +418,7 @@ pub(crate) fn glm_score(input: GlmScoreInput<'_>, mut absorber: Option<&mut dyn 
                     num_obs_override: Some(&num_wald),
                     point_for_affine: None,
                     reps,
-                    v_mat: &v_mat,
+                    draws: &draws,
                     fixef_tol: input.fixef_tol,
                     fixef_maxiter: input.fixef_maxiter,
                 },
@@ -527,17 +528,17 @@ pub(crate) fn glm_score(input: GlmScoreInput<'_>, mut absorber: Option<&mut dyn 
         None
     };
 
-    // Pre-generate clustered weight matrix once (reused identically for every CI search evaluation).
+    // Clustered weights once (reused identically for every CI search evaluation).
     let (reps, full_enum, v_mat_opt) = if let Some(cl) = input.cluster {
         let (r, fe) = resolve_reps(input.spec.weights, input.spec.reps, Some(cl.g_boot));
-        let vm = cluster_matrix(input.spec.weights, cl.g_boot, r, fe, input.spec.seed, pool)?;
+        let vm = ClusterDraws::new(input.spec.weights, cl.g_boot, r, fe, input.spec.seed, pool)?;
         (r, fe, Some(vm))
     } else {
         (input.spec.reps, false, None)
     };
 
     let mut warm_mu = input.mu_u.to_vec();
-    let mut out = eval_glm_restricted(&input, &input.hyp.r_vec, absorber.as_deref_mut(), &mut warm_mu, v_mat_opt.as_deref(), reps, full_enum, point, ctx, pool)?;
+    let mut out = eval_glm_restricted(&input, &input.hyp.r_vec, absorber.as_deref_mut(), &mut warm_mu, v_mat_opt.as_ref(), reps, full_enum, point, ctx, pool)?;
     if q == 1 && input.spec.conf_int {
         let pt = point.expect("q==1");
         let se_scale = se_unrestricted.or(out.se).unwrap_or(1.0);
@@ -547,7 +548,7 @@ pub(crate) fn glm_score(input: GlmScoreInput<'_>, mut absorber: Option<&mut dyn 
         let mut ci_warm_hi = input.mu_u.to_vec();
         let ci = invert_ci_search(pt, se_scale, alpha, input.spec.pval_type, input.spec.tol, input.spec.maxiter, out.reps_feasible, |r_trial| {
             let wref = if r_trial < pt { &mut ci_warm_lo } else { &mut ci_warm_hi };
-            match eval_glm_restricted(&input, &[r_trial], absorber.as_deref_mut(), wref, v_mat_opt.as_deref(), reps, full_enum, point, ctx, pool) {
+            match eval_glm_restricted(&input, &[r_trial], absorber.as_deref_mut(), wref, v_mat_opt.as_ref(), reps, full_enum, point, ctx, pool) {
                 Ok(res) => Ok(res.p_val),
                 Err(_) => Ok(f64::NAN),
             }
@@ -563,7 +564,7 @@ fn eval_glm_restricted<'b, 'obj>(
     r_vec: &[f64],
     mut absorber: Option<&'b mut (dyn Absorber + 'obj)>,
     warm: &mut [f64],
-    v_mat_opt: Option<&[f64]>,
+    v_mat_opt: Option<&ClusterDraws>,
     reps: usize,
     full_enum: bool,
     point: Option<f64>,
@@ -574,7 +575,7 @@ fn eval_glm_restricted<'b, 'obj>(
     let fit = restricted_glm_fit(input, r_vec, absorber.as_deref_mut(), warm, ctx, pool)?;
     warm.copy_from_slice(&fit.mu);
     if let Some(cl) = input.cluster {
-        let v_mat = v_mat_opt.expect("cluster weights");
+        let draws = v_mat_opt.expect("cluster weights");
         let targets = [fit.e_work.as_slice()];
         let core = clustered_score_kernel(
             ClusteredScoreKernelCfg {
@@ -593,7 +594,7 @@ fn eval_glm_restricted<'b, 'obj>(
                 num_obs_override: None,
                 point_for_affine: None,
                 reps,
-                v_mat,
+                draws,
                 fixef_tol: input.fixef_tol,
                 fixef_maxiter: input.fixef_maxiter,
             },
@@ -706,22 +707,26 @@ fn restricted_glm_fit<'b, 'obj>(
     let m = k - q;
     let (beta0, n_basis) = nullspace_reparam(&input.hyp.r_mat, r_vec, q, k)?;
 
-    // New offset = off_raw + X_raw * beta0.
-    let mut off_new = vec![0.0; n];
-    for i in 0..n {
-        let xr = &input.x_raw[i * k..(i + 1) * k];
-        let mut o = input.offset.map_or(0.0, |v| v[i]);
-        for j in 0..k {
-            o += xr[j] * beta0[j];
-        }
-        off_new[i] = o;
-    }
-
-    let mut mu = warm_mu.to_vec();
-    let mut eta = vec![0.0; n];
-    for (e, &mi) in eta.iter_mut().zip(&mu) {
-        *e = family::link(input.family, mi);
-    }
+    // New offset = off_raw + X_raw * beta0; eta from the warm mu (rows in parallel).
+    let mut off_new = par::alloc_vec(n, 0.0)?;
+    let mut mu = par::alloc_vec(n, 0.0)?;
+    let mut eta = par::alloc_vec(n, 0.0)?;
+    pool.install(|| {
+        off_new.par_chunks_mut(CHUNK).zip(mu.par_chunks_mut(CHUNK)).zip(eta.par_chunks_mut(CHUNK)).enumerate().for_each(|(ci, ((oc, mc), ec))| {
+            let base = ci * CHUNK;
+            for (j, ((o_dst, m_dst), e_dst)) in oc.iter_mut().zip(mc.iter_mut()).zip(ec.iter_mut()).enumerate() {
+                let i = base + j;
+                let xr = &input.x_raw[i * k..(i + 1) * k];
+                let mut o = input.offset.map_or(0.0, |v| v[i]);
+                for l in 0..k {
+                    o += xr[l] * beta0[l];
+                }
+                *o_dst = o;
+                *m_dst = warm_mu[i];
+                *e_dst = family::link(input.family, warm_mu[i]);
+            }
+        });
+    });
 
     let mut w_irls = vec![0.0; n];
     if m == 0 && input.terms.is_empty() {
@@ -775,7 +780,7 @@ fn restricted_glm_fit<'b, 'obj>(
         let d = GlmData {
             family: input.family,
             n,
-            y: input.y_raw.to_vec(),
+            y: par::copy_into(None, input.y_raw, pool)?,
             k: m,
             x: x_new,
             cols: (0..m).collect(),
@@ -805,7 +810,7 @@ fn restricted_glm_fit<'b, 'obj>(
         let out = irls::irls(abs, &d, &mut mu, &mut eta, &cfg, pool, ctx)?;
         w_irls = out.w;
         // Re-residualize raw full k columns under final restricted IRLS weights w_irls.
-        let mut x_tilde = input.x_raw.to_vec();
+        let mut x_tilde = par::copy_into(None, input.x_raw, pool)?;
         if !input.terms.is_empty() {
             abs.set_weights(Some(&w_irls), pool, ctx)?;
             let opts = SolveOpts { tol: input.fixef_tol.min(1e-10), maxiter: input.fixef_maxiter, want_coefs: false };
@@ -813,24 +818,30 @@ fn restricted_glm_fit<'b, 'obj>(
         }
         let (gram, _) = stats::gram(&x_tilde, k, Some(&w_irls), pool);
         let bread = sym_pinv(&gram, k, 1e-12);
-        let mut e_work = vec![0.0; n];
-        for i in 0..n {
-            let iw = family::irls_weight(input.family, mu[i]);
-            e_work[i] = if iw > 1e-30 { (input.y_raw[i] - mu[i]) / iw } else { 0.0 };
-        }
+        let e_work = work_resid(input, &mu, pool)?;
         return Ok(RestrictedGlmOut { x_tilde, bread, w_irls, e_work, mu });
     }
 
     // m == 0 && terms.is_empty(): no FEs to residualize.
-    let x_tilde = input.x_raw.to_vec();
+    let x_tilde = par::copy_into(None, input.x_raw, pool)?;
     let (gram, _) = stats::gram(&x_tilde, k, Some(&w_irls), pool);
     let bread = sym_pinv(&gram, k, 1e-12);
-    let mut e_work = vec![0.0; n];
-    for i in 0..n {
-        let iw = family::irls_weight(input.family, mu[i]);
-        e_work[i] = if iw > 1e-30 { (input.y_raw[i] - mu[i]) / iw } else { 0.0 };
-    }
+    let e_work = work_resid(input, &mu, pool)?;
     Ok(RestrictedGlmOut { x_tilde, bread, w_irls, e_work, mu })
+}
+
+/// Working residuals `(y - mu) / w(mu)` (0 where the IRLS weight vanishes), rows in parallel.
+fn work_resid(input: &GlmScoreInput<'_>, mu: &[f64], pool: &Pool) -> Result<Vec<f64>, RfError> {
+    let mut e_work = par::alloc_vec(mu.len(), 0.0)?;
+    pool.install(|| {
+        e_work.par_chunks_mut(CHUNK).zip(mu.par_chunks(CHUNK)).zip(input.y_raw.par_chunks(CHUNK)).for_each(|((ec, mc), yc)| {
+            for ((e, &mi), &yi) in ec.iter_mut().zip(mc).zip(yc) {
+                let iw = family::irls_weight(input.family, mi);
+                *e = if iw > 1e-30 { (yi - mi) / iw } else { 0.0 };
+            }
+        });
+    });
+    Ok(e_work)
 }
 
 struct ClusteredScoreKernelCfg<'a> {
@@ -849,7 +860,7 @@ struct ClusteredScoreKernelCfg<'a> {
     num_obs_override: Option<&'a [f64]>,
     point_for_affine: Option<f64>,
     reps: usize,
-    v_mat: &'a [f64],
+    draws: &'a ClusterDraws,
     fixef_tol: f64,
     fixef_maxiter: usize,
 }
@@ -1159,14 +1170,37 @@ fn clustered_score_kernel<'b, 'obj>(
     let q_cell_len = if affine_ci { n_cells * 2 } else { n_cells * q };
     let v_len = if affine_ci { 4 } else { q * q };
 
+    let finish = |num: &[f64], v: &[f64]| -> (f64, Option<[f64; 5]>) {
+        if affine_ci {
+            let coef = [num[0], num[1], v[0], v[1], v[3]];
+            let delta = cfg.hyp.r_vec[0] - cfg.point_for_affine.expect("q==1");
+            (eval_affine_t(delta, coef[0], coef[1], coef[2], coef[3], coef[4]), Some(coef))
+        } else {
+            (eval_stat_and_se(num, v, q).0, None)
+        }
+    };
+    // One-way clustering by the bootstrap clusters: draws in blocks (same values).
+    let blocked = match (&nn_data, cells.single_mult(cl.ssc_factor, cl.per_subset_g_adj)) {
+        (NnData::Path2 { .. }, _) | (_, None) => None,
+        _ if !cl.err_equals_boot || !(affine_ci || n_tgt == 1) || !blocked::enabled() => None,
+        (nn, Some(mult)) => {
+            let (m_nn, psi, f_cell_z) = match nn {
+                NnData::Path1 { m_nn, psi, f_cell_z } => (*m_nn, psi.as_slice(), f_cell_z.as_slice()),
+                _ => (0, &[][..], &[][..]),
+            };
+            Some(Draws11::new(g_boot, (n_tgt, q, k, m_nn), &r_phi, &phi, psi, a_cell, b_cell, f_cell_z, mult))
+        }
+    };
+
     let eval_draw = |b: usize,
+                     vrow: &mut [f64],
                      db_buf: &mut [f64],
                      gamma_buf: &mut [f64],
                      q_cell_buf: &mut [f64],
                      v_buf: &mut [f64],
                      num_buf: &mut [f64]|
      -> (f64, Option<[f64; 5]>) {
-        let vb = &cfg.v_mat[b * g_boot..(b + 1) * g_boot];
+        let vb = cfg.draws.row(b, vrow);
         num_buf[..n_tgt * q].fill(0.0);
         db_buf[..n_tgt * k].fill(0.0);
         for g in 0..g_boot {
@@ -1235,47 +1269,50 @@ fn clustered_score_kernel<'b, 'obj>(
                 }
             }
         }
-        if affine_ci {
-            cells.variance_from_cell_q(q_cell_buf, 2, cl.ssc_factor, cl.per_subset_g_adj, v_buf);
-            let coef = [num_buf[0], num_buf[1], v_buf[0], v_buf[1], v_buf[3]];
-            let delta = cfg.hyp.r_vec[0] - cfg.point_for_affine.expect("q==1");
-            (eval_affine_t(delta, coef[0], coef[1], coef[2], coef[3], coef[4]), Some(coef))
-        } else {
-            cells.variance_from_cell_q(q_cell_buf, q, cl.ssc_factor, cl.per_subset_g_adj, v_buf);
-            (eval_stat_and_se(num_buf, v_buf, q).0, None)
-        }
+        cells.variance_from_cell_q(q_cell_buf, if affine_ci { 2 } else { q }, cl.ssc_factor, cl.per_subset_g_adj, v_buf);
+        finish(num_buf, v_buf)
     };
 
     let reps = cfg.reps;
     let mut t_boot = vec![0.0; reps];
     let mut affine_coefs = if affine_ci { vec![[0.0; 5]; reps] } else { Vec::new() };
+    // Draws `base..base + tc.len()` (`ac` empty unless `affine_ci`).
+    let run_draws = |base: usize, tc: &mut [f64], ac: &mut [[f64; 5]]| {
+        if let Some(bk) = &blocked {
+            let mut s = bk.scratch();
+            for j0 in (0..tc.len()).step_by(LANES) {
+                let nb = LANES.min(tc.len() - j0);
+                bk.eval(cfg.draws, base + j0, nb, &mut s);
+                for d in 0..nb {
+                    let (val, c) = finish(s.num(d), s.var(d));
+                    tc[j0 + d] = val;
+                    if let Some(c) = c {
+                        ac[j0 + d] = c;
+                    }
+                }
+            }
+            return;
+        }
+        let mut vrow = cfg.draws.scratch();
+        let mut db_buf = vec![0.0; n_tgt * k];
+        let mut gamma_buf = vec![0.0; n_tgt * m_nn_buf];
+        let mut q_cell_buf = vec![0.0; q_cell_len];
+        let mut v_buf = vec![0.0; v_len];
+        let mut num_buf = vec![0.0; n_tgt * q];
+        for (j, tb) in tc.iter_mut().enumerate() {
+            let (val, c) = eval_draw(base + j, &mut vrow, &mut db_buf, &mut gamma_buf, &mut q_cell_buf, &mut v_buf, &mut num_buf);
+            *tb = val;
+            if let Some(c) = c {
+                ac[j] = c;
+            }
+        }
+    };
+    let dc = if blocked.is_some() { draw_chunk(reps, pool).next_multiple_of(LANES) } else { draw_chunk(reps, pool) };
     pool.install(|| {
         if affine_ci {
-            t_boot.par_chunks_mut(CHUNK).zip(affine_coefs.par_chunks_mut(CHUNK)).enumerate().for_each(|(ci, (tc, ac))| {
-                let mut db_buf = vec![0.0; n_tgt * k];
-                let mut gamma_buf = vec![0.0; n_tgt * m_nn_buf];
-                let mut q_cell_buf = vec![0.0; q_cell_len];
-                let mut v_buf = vec![0.0; v_len];
-                let mut num_buf = vec![0.0; n_tgt * q];
-                let base = ci * CHUNK;
-                for (j, (tb, ab)) in tc.iter_mut().zip(ac.iter_mut()).enumerate() {
-                    let (v, c) = eval_draw(base + j, &mut db_buf, &mut gamma_buf, &mut q_cell_buf, &mut v_buf, &mut num_buf);
-                    *tb = v;
-                    *ab = c.expect("affine");
-                }
-            });
+            t_boot.par_chunks_mut(dc).zip(affine_coefs.par_chunks_mut(dc)).enumerate().for_each(|(ci, (tc, ac))| run_draws(ci * dc, tc, ac));
         } else {
-            t_boot.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, tc)| {
-                let mut db_buf = vec![0.0; n_tgt * k];
-                let mut gamma_buf = vec![0.0; n_tgt * m_nn_buf];
-                let mut q_cell_buf = vec![0.0; q_cell_len];
-                let mut v_buf = vec![0.0; v_len];
-                let mut num_buf = vec![0.0; n_tgt * q];
-                let base = ci * CHUNK;
-                for (j, tb) in tc.iter_mut().enumerate() {
-                    *tb = eval_draw(base + j, &mut db_buf, &mut gamma_buf, &mut q_cell_buf, &mut v_buf, &mut num_buf).0;
-                }
-            });
+            t_boot.par_chunks_mut(dc).enumerate().for_each(|(ci, tc)| run_draws(ci * dc, tc, &mut []));
         }
     });
 
@@ -1548,9 +1585,10 @@ fn clustered_score_mnw(cfg: ClusteredScoreKernelCfg<'_>, ctx: &Ctx, pool: &Pool)
     let reps = cfg.reps;
     let mut t_boot = vec![0.0; reps];
     let mut affine_coefs = if affine_ci { vec![[0.0; 5]; reps] } else { Vec::new() };
+    let dc = draw_chunk(reps, pool);
     pool.install(|| {
-        let eval_b = |b: usize, db_buf: &mut [f64], ja_db: &mut [f64], v_buf: &mut [f64], num_buf: &mut [f64]| -> (f64, Option<[f64; 5]>) {
-            let vb = &cfg.v_mat[b * g_boot..(b + 1) * g_boot];
+        let eval_b = |b: usize, vrow: &mut [f64], db_buf: &mut [f64], ja_db: &mut [f64], v_buf: &mut [f64], num_buf: &mut [f64]| -> (f64, Option<[f64; 5]>) {
+            let vb = cfg.draws.row(b, vrow);
             num_buf[..n_tgt * q].fill(0.0);
             db_buf[..n_tgt * p].fill(0.0);
             for (g, pr) in pres.iter().enumerate() {
@@ -1607,27 +1645,29 @@ fn clustered_score_mnw(cfg: ClusteredScoreKernelCfg<'_>, ctx: &Ctx, pool: &Pool)
         };
 
         if affine_ci {
-            t_boot.par_chunks_mut(CHUNK).zip(affine_coefs.par_chunks_mut(CHUNK)).enumerate().for_each(|(ci, (tc, ac))| {
+            t_boot.par_chunks_mut(dc).zip(affine_coefs.par_chunks_mut(dc)).enumerate().for_each(|(ci, (tc, ac))| {
+                let mut vrow = cfg.draws.scratch();
                 let mut db_buf = vec![0.0; n_tgt * p];
                 let mut ja_db = vec![0.0; q];
                 let mut v_buf = vec![0.0; q * q];
                 let mut num_buf = vec![0.0; n_tgt * q];
-                let base = ci * CHUNK;
+                let base = ci * dc;
                 for (j, (tb, ab)) in tc.iter_mut().zip(ac.iter_mut()).enumerate() {
-                    let (v, c) = eval_b(base + j, &mut db_buf, &mut ja_db, &mut v_buf, &mut num_buf);
+                    let (v, c) = eval_b(base + j, &mut vrow, &mut db_buf, &mut ja_db, &mut v_buf, &mut num_buf);
                     *tb = v;
                     *ab = c.expect("affine");
                 }
             });
         } else {
-            t_boot.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, tc)| {
+            t_boot.par_chunks_mut(dc).enumerate().for_each(|(ci, tc)| {
+                let mut vrow = cfg.draws.scratch();
                 let mut db_buf = vec![0.0; n_tgt * p];
                 let mut ja_db = vec![0.0; q];
                 let mut v_buf = vec![0.0; q * q];
                 let mut num_buf = vec![0.0; n_tgt * q];
-                let base = ci * CHUNK;
+                let base = ci * dc;
                 for (j, tb) in tc.iter_mut().enumerate() {
-                    *tb = eval_b(base + j, &mut db_buf, &mut ja_db, &mut v_buf, &mut num_buf).0;
+                    *tb = eval_b(base + j, &mut vrow, &mut db_buf, &mut ja_db, &mut v_buf, &mut num_buf).0;
                 }
             });
         }

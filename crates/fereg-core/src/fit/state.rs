@@ -125,8 +125,9 @@ impl State {
     }
 
     pub(crate) fn vcov(&self, kind: VcovKind, ssc: &Ssc, data: &VcovData, ctx: &Ctx) -> Result<VcovOutput, RfError> {
-        if kind == VcovKind::Crv3 && self.bias_corrected {
-            return Err(RfError::InvalidInput("CRV3 is not available after bias correction".into()));
+        if matches!(kind, VcovKind::Crv3 | VcovKind::Bootstrap { .. }) && self.bias_corrected {
+            let what = if kind == VcovKind::Crv3 { "CRV3" } else { "bootstrap" };
+            return Err(RfError::InvalidInput(format!("{what} is not available after bias correction")));
         }
         let nobs = self.obs.len();
         let rows_needed = self.obs.last().map_or(0, |&i| i as usize + 1);
@@ -148,6 +149,9 @@ impl State {
         vcov::check_kind(kind, self.flavor, self.iv, &vars)?;
         if kind == VcovKind::Crv3 {
             return Err(RfError::InvalidInput("a CRV3 variance matrix re-estimates the model: estimate it with vcov = CRV3".into()));
+        }
+        if matches!(kind, VcovKind::Bootstrap { .. }) {
+            return Err(RfError::InvalidInput("a bootstrap variance matrix re-estimates the model: estimate it with vcov = bootstrap".into()));
         }
         par::with_pool(par::threads_for(ctx.threads, nobs), |pool| {
             let dims: Vec<Codes> =

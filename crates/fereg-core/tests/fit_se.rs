@@ -62,6 +62,7 @@ fn run(j: &J, flavor: Flavor, threads: usize) -> Option<(FitOutput, Option<VcovO
             factors: &input.factors,
             factor_names: &case.factor_names,
             cluster: &input.cluster,
+            strata: &[],
             time: input.time,
             panel: input.panel,
             lat: input.lat,

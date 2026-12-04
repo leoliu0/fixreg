@@ -3,7 +3,8 @@
 
 use rayon::prelude::*;
 
-use super::weights::{cluster_matrix, fill_from_rng, hetero_chunk_rng, resolve_reps};
+use super::blocked::{self, Draws11, HeteroLanes, LANES};
+use super::weights::{ClusterDraws, draw_chunk, draw_one, fill_from_rng, hetero_chunk_rng, resolve_reps};
 use super::{
     BootMethod, BootType, Cells, ClusterConfig, Hypothesis, NonNestedPlan, StatType, WildBootResult, WildBootSpec, accumulate_dnn_groups, classify_non_nested,
     compute_pvalue, invert_ci_search, invert_ci_wcu, path2_project_matrices, quad_inv_sym, sym_pinv, to_kept_u32,
@@ -267,7 +268,7 @@ fn run_cluster_11(
     )?;
 
     let (reps, full_enum) = resolve_reps(input.spec.weights, input.spec.reps, Some(g_boot));
-    let v_mat = cluster_matrix(input.spec.weights, g_boot, reps, full_enum, input.spec.seed, pool)?;
+    let draws = ClusterDraws::new(input.spec.weights, g_boot, reps, full_enum, input.spec.seed, pool)?;
 
     let proj = ConstraintProj::new(input.bread, &input.hyp.r_mat, q, k);
     let (num_obs, point) = linear_num_obs(input.beta, input.hyp);
@@ -471,14 +472,36 @@ fn run_cluster_11(
 
     // Draw loop (supports affine q == 1 CI precomputation when affine_ci == true).
     let n_cells = cells.n_cells;
+    let finish = |num: &[f64], v: &[f64]| -> (f64, Option<[f64; 5]>) {
+        if affine_ci {
+            let coef = [num[0], num[1], v[0], v[1], v[3]];
+            let delta = input.hyp.r_vec[0] - point.expect("q==1");
+            (eval_affine_t(delta, coef[0], coef[1], coef[2], coef[3], coef[4]), Some(coef))
+        } else {
+            (eval_stat_and_se(num, v, q).0, None)
+        }
+    };
+    // One-way clustering by the bootstrap clusters: draws in blocks (same values).
+    let blocked = match (&nn_data, cells.single_mult(cl.ssc_factor, cl.per_subset_g_adj)) {
+        (NnData::Path2 { .. }, _) | (_, None) => None,
+        _ if !cl.err_equals_boot || !blocked::enabled() => None,
+        (nn, Some(mult)) => {
+            let (m_nn, psi, f_cell_z) = match nn {
+                NnData::Path1 { m_nn, psi, f_cell_z } => (*m_nn, psi.as_slice(), f_cell_z.as_slice()),
+                _ => (0, &[][..], &[][..]),
+            };
+            Some(Draws11::new(g_boot, (n_tgt, q, k, m_nn), &r_phi, &phi, psi, a_cell, b_cell, f_cell_z, mult))
+        }
+    };
     let eval_draw = |b: usize,
+                     vrow: &mut [f64],
                      db_buf: &mut [f64],
                      gamma_buf: &mut [f64],
                      q_cell_buf: &mut [f64],
                      v_buf: &mut [f64],
                      num_buf: &mut [f64]|
      -> (f64, Option<[f64; 5]>) {
-        let vb = &v_mat[b * g_boot..(b + 1) * g_boot];
+        let vb = draws.row(b, vrow);
         num_buf[..n_tgt * q].fill(0.0);
         db_buf[..n_tgt * k].fill(0.0);
         for g in 0..g_boot {
@@ -550,16 +573,8 @@ fn run_cluster_11(
             }
         }
 
-        if affine_ci {
-            cells.variance_from_cell_q(q_cell_buf, 2, cl.ssc_factor, cl.per_subset_g_adj, v_buf);
-            let coef = [num_buf[0], num_buf[1], v_buf[0], v_buf[1], v_buf[3]];
-            let delta = input.hyp.r_vec[0] - point.expect("q==1");
-            (eval_affine_t(delta, coef[0], coef[1], coef[2], coef[3], coef[4]), Some(coef))
-        } else {
-            cells.variance_from_cell_q(q_cell_buf, q, cl.ssc_factor, cl.per_subset_g_adj, v_buf);
-            let (tb, _) = eval_stat_and_se(num_buf, v_buf, q);
-            (tb, None)
-        }
+        cells.variance_from_cell_q(q_cell_buf, if affine_ci { 2 } else { q }, cl.ssc_factor, cl.per_subset_g_adj, v_buf);
+        finish(num_buf, v_buf)
     };
 
     let m_nn_buf = match &nn_data {
@@ -571,33 +586,43 @@ fn run_cluster_11(
 
     let mut t_boot = vec![0.0; reps];
     let mut affine_coefs = if affine_ci { vec![[0.0; 5]; reps] } else { Vec::new() };
+    // Draws `base..base + tc.len()` (`ac` empty unless `affine_ci`).
+    let run_draws = |base: usize, tc: &mut [f64], ac: &mut [[f64; 5]]| {
+        if let Some(bk) = &blocked {
+            let mut s = bk.scratch();
+            for j0 in (0..tc.len()).step_by(LANES) {
+                let nb = LANES.min(tc.len() - j0);
+                bk.eval(&draws, base + j0, nb, &mut s);
+                for d in 0..nb {
+                    let (val, c) = finish(s.num(d), s.var(d));
+                    tc[j0 + d] = val;
+                    if let Some(c) = c {
+                        ac[j0 + d] = c;
+                    }
+                }
+            }
+            return;
+        }
+        let mut vrow = draws.scratch();
+        let mut db_buf = vec![0.0; n_tgt * k];
+        let mut gamma_buf = vec![0.0; n_tgt * m_nn_buf];
+        let mut q_cell_buf = vec![0.0; q_cell_len];
+        let mut v_buf = vec![0.0; v_len];
+        let mut num_buf = vec![0.0; n_tgt * q];
+        for (j, tb) in tc.iter_mut().enumerate() {
+            let (val, c) = eval_draw(base + j, &mut vrow, &mut db_buf, &mut gamma_buf, &mut q_cell_buf, &mut v_buf, &mut num_buf);
+            *tb = val;
+            if let Some(c) = c {
+                ac[j] = c;
+            }
+        }
+    };
+    let dc = if blocked.is_some() { draw_chunk(reps, pool).next_multiple_of(LANES) } else { draw_chunk(reps, pool) };
     pool.install(|| {
         if affine_ci {
-            t_boot.par_chunks_mut(CHUNK).zip(affine_coefs.par_chunks_mut(CHUNK)).enumerate().for_each(|(ci, (tc, ac))| {
-                let mut db_buf = vec![0.0; n_tgt * k];
-                let mut gamma_buf = vec![0.0; n_tgt * m_nn_buf];
-                let mut q_cell_buf = vec![0.0; q_cell_len];
-                let mut v_buf = vec![0.0; v_len];
-                let mut num_buf = vec![0.0; n_tgt * q];
-                let base = ci * CHUNK;
-                for (j, (tb, ab)) in tc.iter_mut().zip(ac.iter_mut()).enumerate() {
-                    let (val, c) = eval_draw(base + j, &mut db_buf, &mut gamma_buf, &mut q_cell_buf, &mut v_buf, &mut num_buf);
-                    *tb = val;
-                    *ab = c.expect("affine");
-                }
-            });
+            t_boot.par_chunks_mut(dc).zip(affine_coefs.par_chunks_mut(dc)).enumerate().for_each(|(ci, (tc, ac))| run_draws(ci * dc, tc, ac));
         } else {
-            t_boot.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, tc)| {
-                let mut db_buf = vec![0.0; n_tgt * k];
-                let mut gamma_buf = vec![0.0; n_tgt * m_nn_buf];
-                let mut q_cell_buf = vec![0.0; q_cell_len];
-                let mut v_buf = vec![0.0; v_len];
-                let mut num_buf = vec![0.0; n_tgt * q];
-                let base = ci * CHUNK;
-                for (j, tb) in tc.iter_mut().enumerate() {
-                    *tb = eval_draw(base + j, &mut db_buf, &mut gamma_buf, &mut q_cell_buf, &mut v_buf, &mut num_buf).0;
-                }
-            });
+            t_boot.par_chunks_mut(dc).enumerate().for_each(|(ci, tc)| run_draws(ci * dc, tc, &mut []));
         }
     });
 
@@ -938,14 +963,15 @@ fn run_cluster_mnw(input: OlsBootInput<'_>, cl: &ClusterConfig<'_>, ctx: &Ctx, p
     let (stat, se) = eval_stat_and_se(&num_obs, &v_obs, q);
 
     let (reps, full_enum) = resolve_reps(input.spec.weights, input.spec.reps, Some(g_boot));
-    let v_mat = cluster_matrix(input.spec.weights, g_boot, reps, full_enum, input.spec.seed, pool)?;
+    let draws = ClusterDraws::new(input.spec.weights, g_boot, reps, full_enum, input.spec.seed, pool)?;
 
     let mut t_boot = vec![0.0; reps];
     let mut affine_coefs = if affine_ci { vec![[0.0; 5]; reps] } else { Vec::new() };
+    let dc = draw_chunk(reps, pool);
 
     pool.install(|| {
-        let work = |b: usize, db_buf: &mut [f64], ja_db: &mut [f64], v_buf: &mut [f64], num_buf: &mut [f64]| -> (f64, Option<[f64; 5]>) {
-            let vb = &v_mat[b * g_boot..(b + 1) * g_boot];
+        let work = |b: usize, vrow: &mut [f64], db_buf: &mut [f64], ja_db: &mut [f64], v_buf: &mut [f64], num_buf: &mut [f64]| -> (f64, Option<[f64; 5]>) {
+            let vb = draws.row(b, vrow);
             num_buf[..n_dgp * q].fill(0.0);
             db_buf[..n_dgp * p].fill(0.0);
             for (g, pr) in pres.iter().enumerate() {
@@ -1006,27 +1032,29 @@ fn run_cluster_mnw(input: OlsBootInput<'_>, cl: &ClusterConfig<'_>, ctx: &Ctx, p
         };
 
         if affine_ci {
-            t_boot.par_chunks_mut(CHUNK).zip(affine_coefs.par_chunks_mut(CHUNK)).enumerate().for_each(|(ci, (tc, ac))| {
+            t_boot.par_chunks_mut(dc).zip(affine_coefs.par_chunks_mut(dc)).enumerate().for_each(|(ci, (tc, ac))| {
+                let mut vrow = draws.scratch();
                 let mut db_buf = vec![0.0; n_dgp * p];
                 let mut ja_db = vec![0.0; q];
                 let mut v_buf = vec![0.0; q * q];
                 let mut num_buf = vec![0.0; n_dgp * q];
-                let base = ci * CHUNK;
+                let base = ci * dc;
                 for (j, (tb, ab)) in tc.iter_mut().zip(ac.iter_mut()).enumerate() {
-                    let (val, c) = work(base + j, &mut db_buf, &mut ja_db, &mut v_buf, &mut num_buf);
+                    let (val, c) = work(base + j, &mut vrow, &mut db_buf, &mut ja_db, &mut v_buf, &mut num_buf);
                     *tb = val;
                     *ab = c.expect("affine");
                 }
             });
         } else {
-            t_boot.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, tc)| {
+            t_boot.par_chunks_mut(dc).enumerate().for_each(|(ci, tc)| {
+                let mut vrow = draws.scratch();
                 let mut db_buf = vec![0.0; n_dgp * p];
                 let mut ja_db = vec![0.0; q];
                 let mut v_buf = vec![0.0; q * q];
                 let mut num_buf = vec![0.0; n_dgp * q];
-                let base = ci * CHUNK;
+                let base = ci * dc;
                 for (j, tb) in tc.iter_mut().enumerate() {
-                    *tb = work(base + j, &mut db_buf, &mut ja_db, &mut v_buf, &mut num_buf).0;
+                    *tb = work(base + j, &mut vrow, &mut db_buf, &mut ja_db, &mut v_buf, &mut num_buf).0;
                 }
             });
         }
@@ -1294,18 +1322,46 @@ pub(crate) fn run_hetero(hi: HeteroInput<'_>, ctx: &Ctx, pool: &Pool) -> Result<
     let mut affine_coefs = if affine_ci { vec![[0.0; 5]; reps] } else { Vec::new() };
     let sym_sz = q * (q + 1) / 2;
 
-    let mut b0 = 0usize;
-    while b0 < reps {
-        ctx.check()?;
-        let b_cnt = (reps - b0).min(batch_size);
+    // Batches are independent (each draw has its own streams), so when the row chunks leave
+    // workers idle several batches run at once; the accumulator budget above assumes one
+    // accumulator per worker, which `conc` keeps.
+    let conc = (pool.threads() / n.div_ceil(CHUNK).max(1)).max(1);
+    // No frequency weights and no FE projection or a one-way one: draws in lanes (same values).
+    let lanes = match &fe_proj {
+        _ if hi.is_fweight || !blocked::enabled() => None,
+        FeProj::Dense { .. } => None,
+        fp => Some(HeteroLanes {
+            k,
+            n_tgt,
+            q,
+            affine: affine_ci,
+            x: hi.x,
+            w: hi.w_rows,
+            targets: &targets_owned,
+            fe: match fp {
+                FeProj::OneWay { codes_row, g, .. } => Some((codes_row.as_slice(), *g)),
+                _ => None,
+            },
+            z: &z_row,
+            denom_sq_mult: &denom_sq_mult,
+            eff_ssc,
+            weights: hi.spec.weights,
+            seed: hi.spec.seed,
+        }),
+    };
+    let run_batch = |b0: usize, b_cnt: usize| -> (Vec<f64>, Vec<[f64; 5]>) {
+        let mut tb_out = vec![0.0; b_cnt];
+        let mut ac_out = if affine_ci { vec![[0.0; 5]; b_cnt] } else { Vec::new() };
         let sx_len = b_cnt * n_tgt * k;
         let sfe_len = b_cnt * n_tgt * fe_dim;
 
         // Pass 1: accumulate X' W u* and D' W u* for draws b0..b0+b_cnt in deterministic chunks.
         let p1 = par::sum_chunks(pool, n, CHUNK, sx_len + sfe_len, |range, acc| {
+            if let Some(hl) = &lanes {
+                return hl.pass1(range, b0, b_cnt, acc);
+            }
             let ci = range.start / CHUNK;
             let mut rngs: Vec<_> = (0..b_cnt).map(|bi| hetero_chunk_rng(hi.spec.seed, b0 + bi, ci)).collect();
-            let mut v_one = [0.0f64; 1];
             let mut v_rep = Vec::new();
             for i in range {
                 let wi = hi.w_rows.map_or(1.0, |w| w[i]);
@@ -1314,8 +1370,7 @@ pub(crate) fn run_hetero(hi: HeteroInput<'_>, ctx: &Ctx, pool: &Pool) -> Result<
                 let ki = hi.row_order[i] as usize;
                 for bi in 0..b_cnt {
                     let s1 = if f_cnt == 1 {
-                        fill_from_rng(hi.spec.weights, &mut rngs[bi], &mut v_one);
-                        v_one[0]
+                        draw_one(hi.spec.weights, &mut rngs[bi])
                     } else {
                         v_rep.resize(f_cnt, 0.0);
                         fill_from_rng(hi.spec.weights, &mut rngs[bi], &mut v_rep);
@@ -1385,9 +1440,11 @@ pub(crate) fn run_hetero(hi: HeteroInput<'_>, ctx: &Ctx, pool: &Pool) -> Result<
         // Pass 2: exact same RNG stream per (bi, chunk) accumulates quadratic meat in R^q (or affine 2x2).
         let meat_len = if affine_ci { b_cnt * 3 } else { b_cnt * sym_sz };
         let p2 = par::sum_chunks(pool, n, CHUNK, meat_len, |range, acc| {
+            if let Some(hl) = &lanes {
+                return hl.pass2(range, b0, b_cnt, &delta_beta, &gamma_fe, acc);
+            }
             let ci = range.start / CHUNK;
             let mut rngs: Vec<_> = (0..b_cnt).map(|bi| hetero_chunk_rng(hi.spec.seed, b0 + bi, ci)).collect();
-            let mut v_one = [0.0f64; 1];
             let mut v_rep = Vec::new();
             let mut proj_t = [0.0f64; 2];
             for i in range {
@@ -1400,8 +1457,8 @@ pub(crate) fn run_hetero(hi: HeteroInput<'_>, ctx: &Ctx, pool: &Pool) -> Result<
 
                 for bi in 0..b_cnt {
                     let (s1, s2) = if f_cnt == 1 {
-                        fill_from_rng(hi.spec.weights, &mut rngs[bi], &mut v_one);
-                        (v_one[0], v_one[0] * v_one[0])
+                        let v = draw_one(hi.spec.weights, &mut rngs[bi]);
+                        (v, v * v)
                     } else {
                         v_rep.resize(f_cnt, 0.0);
                         fill_from_rng(hi.spec.weights, &mut rngs[bi], &mut v_rep);
@@ -1497,8 +1554,8 @@ pub(crate) fn run_hetero(hi: HeteroInput<'_>, ctx: &Ctx, pool: &Pool) -> Result<
                 let n0 = r_db[bi * 2];
                 let n1 = r_db[bi * 2 + 1];
                 let coef = [n0, n1, p2[bi * 3], p2[bi * 3 + 1], p2[bi * 3 + 2]];
-                t_boot[b0 + bi] = eval_affine_t(delta, coef[0], coef[1], coef[2], coef[3], coef[4]);
-                affine_coefs[b0 + bi] = coef;
+                tb_out[bi] = eval_affine_t(delta, coef[0], coef[1], coef[2], coef[3], coef[4]);
+                ac_out[bi] = coef;
             }
         } else {
             let mut v_buf = vec![0.0; q * q];
@@ -1513,10 +1570,28 @@ pub(crate) fn run_hetero(hi: HeteroInput<'_>, ctx: &Ctx, pool: &Pool) -> Result<
                     }
                 }
                 let nvec = &r_db[bi * q..(bi + 1) * q];
-                t_boot[b0 + bi] = eval_stat_and_se(nvec, &v_buf, q).0;
+                tb_out[bi] = eval_stat_and_se(nvec, &v_buf, q).0;
             }
         }
-        b0 += b_cnt;
+        (tb_out, ac_out)
+    };
+    let mut b0 = 0usize;
+    while b0 < reps {
+        ctx.check()?;
+        let end = (b0 + batch_size * conc).min(reps);
+        let groups: Vec<(usize, usize)> = (b0..end).step_by(batch_size).map(|s| (s, (end - s).min(batch_size))).collect();
+        let outs: Vec<(Vec<f64>, Vec<[f64; 5]>)> = if groups.len() == 1 {
+            vec![run_batch(groups[0].0, groups[0].1)]
+        } else {
+            pool.install(|| groups.par_iter().map(|&(s, c)| run_batch(s, c)).collect())
+        };
+        for (&(s, c), (tb, ac)) in groups.iter().zip(outs) {
+            t_boot[s..s + c].copy_from_slice(&tb);
+            if affine_ci {
+                affine_coefs[s..s + c].copy_from_slice(&ac);
+            }
+        }
+        b0 = end;
     }
 
     let (p_val, reps_feasible) = compute_pvalue(stat, &t_boot, q, hi.spec.pval_type);

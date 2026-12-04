@@ -3,8 +3,9 @@
 
 use rayon::prelude::*;
 
+use super::blocked::{self, LANES, WreBlock, WreCells};
 use super::ols::{ConstraintProj, eval_stat_and_se, linear_num_obs, matvec};
-use super::weights::{cluster_matrix, fill_from_rng, hetero_chunk_rng, resolve_reps};
+use super::weights::{ClusterDraws, draw_chunk, fill_from_rng, hetero_chunk_rng, resolve_reps};
 use super::{
     BootMethod, BootType, Cells, ClusterConfig, Hypothesis, NonNestedPlan, StatType, WildBootResult, WildBootSpec, accumulate_dnn_groups,
     classify_non_nested, compute_pvalue, invert_ci_search, invert_ci_wcu, path2_project_matrices, sym_pinv, to_kept_u32,
@@ -303,7 +304,7 @@ fn run_wre_clustered(
     )?;
 
     let (reps, full_enum) = resolve_reps(input.spec.weights, input.spec.reps, Some(g_boot));
-    let v_mat = cluster_matrix(input.spec.weights, g_boot, reps, full_enum, input.spec.seed, pool)?;
+    let draws = ClusterDraws::new(input.spec.weights, g_boot, reps, full_enum, input.spec.seed, pool)?;
 
     let proj = ConstraintProj::new(input.bread, &input.hyp.r_mat, q, k);
     let (num_obs, point) = linear_num_obs(input.beta, input.hyp);
@@ -747,8 +748,88 @@ fn run_wre_clustered(
             Vec::new()
         };
 
+        // The draw's 2SLS solve from its sums `zw_u1` (`l`), `zw_u2` (`l * m`): `delta_b`, `c_b`,
+        // `num_b`, `eta_b` (the other buffers are scratch).
+        #[allow(clippy::too_many_arguments)]
+        let solve_draw = |zw_u1: &[f64],
+                          zw_u2: &[f64],
+                          pi_b: &mut [f64],
+                          j_mat: &mut [f64],
+                          a_zz_j: &mut [f64],
+                          h_in: &mut [f64],
+                          rhs: &mut [f64],
+                          delta_b: &mut [f64],
+                          hj: &mut [f64],
+                          c_b: &mut [f64],
+                          num_b: &mut [f64],
+                          eta_b: &mut [f64]| {
+            // pi_b = pi_tilde + zz_inv * zw_u2 (`L * m`)
+            pi_b.copy_from_slice(pi_tilde);
+            for d in 0..l {
+                let zrow = &zz_inv_glob[d * l..(d + 1) * l];
+                for r in 0..m {
+                    let mut s = 0.0;
+                    for dd in 0..l {
+                        s += zrow[dd] * zw_u2[dd * m + r];
+                    }
+                    pi_b[d * m + r] += s;
+                }
+            }
+
+            wre_solve_2sls(pi_b, &a_zz, zw_u1, &input.hyp.r_mat, m, k1, l2, q, j_mat, a_zz_j, h_in, rhs, delta_b, hj, c_b);
+
+            // Notice for UCU (impose_null == false), test H0*b: R*beta* = R*beta_hat => num*b = R * delta_b!
+            // For UCR (impose_null == true), test H0*b: R*beta* = r => num*b = R * delta_b!
+            matvec(&input.hyp.r_mat, delta_b, q, k, num_b);
+
+            // eta_b = Pi_tilde * delta_2 + [0_{l2}; delta_1]
+            for d in 0..l {
+                let mut s = 0.0;
+                for r in 0..m {
+                    s += pi_tilde[d * m + r] * delta_b[r];
+                }
+                if d >= l2 {
+                    s += delta_b[m + (d - l2)];
+                }
+                eta_b[d] = s;
+            }
+        };
+
+        // One-way clustering by the bootstrap clusters: draws in blocks (same values).
+        let w1 = l + l * m + (1 + m) * m_nn_val;
+        let wre_cells = match (&nn_wre, cells.single_mult(cl.ssc_factor, cl.per_subset_g_adj)) {
+            (NnWre::Path2 { .. }, _) | (_, None) => None,
+            _ if !cl.err_equals_boot || !blocked::enabled() => None,
+            (nn, Some(mult)) => Some((
+                WreCells {
+                    l,
+                    m,
+                    q,
+                    m_nn: m_nn_val,
+                    cell_u1: &cell_u1,
+                    cell_u2: &cell_u2,
+                    a_zz_cell: &a_zz_cell,
+                    f_cell_z: match nn {
+                        NnWre::Path1 { f_cell_z, .. } => f_cell_z.as_slice(),
+                        _ => &[],
+                    },
+                    mult,
+                },
+                {
+                    let mut row1 = Vec::with_capacity(g_boot * w1);
+                    for g in 0..g_boot {
+                        row1.extend_from_slice(&boot_u1[g * l..(g + 1) * l]);
+                        row1.extend_from_slice(&boot_u2[g * l * m..(g + 1) * l * m]);
+                        row1.extend_from_slice(&psi_cur[g * (1 + m) * m_nn_val..(g + 1) * (1 + m) * m_nn_val]);
+                    }
+                    row1
+                },
+            )),
+        };
+
+        let dc = if wre_cells.is_some() { draw_chunk(reps, pool).next_multiple_of(LANES) } else { draw_chunk(reps, pool) };
         pool.install(|| {
-            t_boot.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, tc)| {
+            t_boot.par_chunks_mut(dc).enumerate().for_each(|(ci, tc)| {
                 let mut zw_u1 = vec![0.0; l];
                 let mut zw_u2 = vec![0.0; l * m];
                 let mut pi_b = vec![0.0; l * m];
@@ -761,6 +842,32 @@ fn run_wre_clustered(
                 let mut c_b = vec![0.0; q * l];
                 let mut num_b = vec![0.0; q];
                 let mut eta_b = vec![0.0; l];
+                if let Some((wc, row1)) = &wre_cells {
+                    let mut blk = WreBlock::new(w1, l, m, q);
+                    let mut nums = vec![0.0; LANES * q];
+                    let base = ci * dc;
+                    for j0 in (0..tc.len()).step_by(LANES) {
+                        let nb = LANES.min(tc.len() - j0);
+                        blk.sums(&draws, base + j0, nb, row1, w1);
+                        for d in 0..nb {
+                            for (x, z) in zw_u1.iter_mut().enumerate() {
+                                *z = blk.sum(x, d);
+                            }
+                            for (x, z) in zw_u2.iter_mut().enumerate() {
+                                *z = blk.sum(l + x, d);
+                            }
+                            solve_draw(&zw_u1, &zw_u2, &mut pi_b, &mut j_mat, &mut a_zz_j, &mut h_in, &mut rhs, &mut delta_b, &mut hj, &mut c_b, &mut num_b, &mut eta_b);
+                            nums[d * q..(d + 1) * q].copy_from_slice(&num_b);
+                            blk.set_lane(d, &eta_b, &delta_b[..m], &c_b);
+                        }
+                        blk.cells(wc, &draws, base + j0, nb);
+                        for d in 0..nb {
+                            tc[j0 + d] = eval_stat_and_se(&nums[d * q..(d + 1) * q], blk.var(d), q).0;
+                        }
+                    }
+                    return;
+                }
+                let mut vrow = draws.scratch();
                 let mut sz_c = vec![0.0; l];
                 let mut q_cell = vec![0.0; n_cells * q];
                 let mut v_b = vec![0.0; q * q];
@@ -768,10 +875,10 @@ fn run_wre_clustered(
                 let mut p_u1 = vec![0.0; l];
                 let mut p_u2 = vec![0.0; l * m];
 
-                let base = ci * CHUNK;
+                let base = ci * dc;
                 for (j, tb) in tc.iter_mut().enumerate() {
                     let b = base + j;
-                    let vb = &v_mat[b * g_boot..(b + 1) * g_boot];
+                    let vb = draws.row(b, &mut vrow);
                     zw_u1.fill(0.0);
                     zw_u2.fill(0.0);
                     for g in 0..g_boot {
@@ -786,52 +893,7 @@ fn run_wre_clustered(
                         }
                     }
 
-                    // pi_b = pi_tilde + zz_inv * zw_u2 (`L * m`)
-                    pi_b.copy_from_slice(pi_tilde);
-                    for d in 0..l {
-                        let zrow = &zz_inv_glob[d * l..(d + 1) * l];
-                        for r in 0..m {
-                            let mut s = 0.0;
-                            for dd in 0..l {
-                                s += zrow[dd] * zw_u2[dd * m + r];
-                            }
-                            pi_b[d * m + r] += s;
-                        }
-                    }
-
-                    wre_solve_2sls(
-                        &pi_b,
-                        &a_zz,
-                        &zw_u1,
-                        &input.hyp.r_mat,
-                        m,
-                        k1,
-                        l2,
-                        q,
-                        &mut j_mat,
-                        &mut a_zz_j,
-                        &mut h_in,
-                        &mut rhs,
-                        &mut delta_b,
-                        &mut hj,
-                        &mut c_b,
-                    );
-
-                    // Notice for UCU (impose_null == false), test H0*b: R*beta* = R*beta_hat => num*b = R * delta_b!
-                    // For UCR (impose_null == true), test H0*b: R*beta* = r => num*b = R * delta_b!
-                    matvec(&input.hyp.r_mat, &delta_b, q, k, &mut num_b);
-
-                    // eta_b = Pi_tilde * delta_2 + [0_{l2}; delta_1]
-                    for d in 0..l {
-                        let mut s = 0.0;
-                        for r in 0..m {
-                            s += pi_tilde[d * m + r] * delta_b[r];
-                        }
-                        if d >= l2 {
-                            s += delta_b[m + (d - l2)];
-                        }
-                        eta_b[d] = s;
-                    }
+                    solve_draw(&zw_u1, &zw_u2, &mut pi_b, &mut j_mat, &mut a_zz_j, &mut h_in, &mut rhs, &mut delta_b, &mut hj, &mut c_b, &mut num_b, &mut eta_b);
 
                     if let NnWre::Path1 { m_nn, .. } = &nn_wre {
                         gamma_fe.fill(0.0);

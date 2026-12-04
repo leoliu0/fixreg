@@ -9,6 +9,7 @@ use super::input::{factor_missing, interaction_kept_codes};
 use super::vcov::{self as fvcov, Extra};
 use super::{Flavor, Model, VcovData, VcovKind};
 use crate::api::Ctx;
+use crate::bootstrap::BootProblem;
 use crate::crv3::{self, JkModel, JkProblem};
 use crate::error::RfError;
 use crate::factor::Codes;
@@ -21,6 +22,7 @@ pub(crate) struct VcovInputs {
     pub time: Option<Codes>,
     pub panel: Option<Codes>,
     pub coords: Option<(Vec<f64>, Vec<f64>)>,
+    pub strata: Option<Codes>,
 }
 
 impl VcovInputs {
@@ -62,6 +64,16 @@ impl VcovInputs {
                     out.coords = Some((read(lat, "latitude")?, read(lon, "longitude")?));
                 }
             }
+            VcovKind::Bootstrap { .. } => {
+                if !data.strata.is_empty() {
+                    for &s in data.strata {
+                        if pool.install(|| rows.par_iter().any(|&i| factor_missing(&data.factors[s], i as usize))) {
+                            return Err(missing(&data.factor_names[s], "strata"));
+                        }
+                    }
+                    out.strata = Some(interaction_kept_codes(data.factors, data.strata, rows, pool)?);
+                }
+            }
             _ => {}
         }
         Ok(out)
@@ -73,6 +85,7 @@ impl VcovInputs {
             time: self.time.as_ref().map(|c| (c.codes.as_slice(), c.n as usize)),
             panel: self.panel.as_ref().map(|c| (c.codes.as_slice(), c.n as usize)),
             coords: self.coords.as_ref().map(|(a, b)| (a.as_slice(), b.as_slice())),
+            strata: self.strata.as_ref().map(|c| (c.codes.as_slice(), c.n as usize)),
             has_fe,
             intercept,
             ..Default::default()
@@ -166,6 +179,29 @@ impl<'a> JkData<'a> {
             glm_tol: spec.glm_tol,
             glm_maxiter: spec.glm_maxiter,
             collin_tol: spec.collin_tol,
+        }
+    }
+
+    pub(crate) fn boot_problem<'b>(&'b self, model: JkModel, intercept: bool, spec: &super::FitSpec) -> BootProblem<'b> {
+        BootProblem {
+            model,
+            flavor: spec.flavor,
+            n: self.y.len(),
+            y: &self.y,
+            x: self.x.iter().map(Vec::as_slice).collect(),
+            endog: self.endog.iter().map(Vec::as_slice).collect(),
+            inst: self.inst.iter().map(Vec::as_slice).collect(),
+            intercept,
+            weights: self.weights.as_deref(),
+            offset: self.offset.as_deref(),
+            fe: self.fe.iter().map(|f| FeCols { codes: f.codes, g: f.g, intercept: f.intercept, slopes: f.slopes.clone() }).collect(),
+            fixef_tol: spec.fixef_tol,
+            fixef_maxiter: spec.fixef_maxiter,
+            glm_tol: spec.glm_tol,
+            glm_maxiter: spec.glm_maxiter,
+            collin_tol: spec.collin_tol,
+            separation: spec.separation,
+            append_fe_cons: false,
         }
     }
 }

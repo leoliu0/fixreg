@@ -24,6 +24,9 @@ program fereg_estat, rclass
 		syntax [, *]
 		estat_default ic, df(`=e(df_m) + 1') `options'
 	}
+	else if (`"`key'"' == "bs" | (`lkey' >= 4 & `"`key'"' == substr("bootstrap", 1, `lkey'))) {
+		_bs_display `rest'
+	}
 	else {
 		di as error `"invalid subcommand `key'"'
 		exit 321

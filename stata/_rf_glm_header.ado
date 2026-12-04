@@ -71,8 +71,8 @@ Number of clusters (#)    = ######
 
 	local N_clustervars = e(N_clustervars)
 	if (`N_clustervars' == .) local N_clustervars 0
-	* fereg: the second title line of dkraay/conley and the kernel lines (ivreghdfe's)
-	local extra = (`"`e(title4)'"' != "" | "`e(kernel)'" != "" | "`e(vce)'" == "dkraay" | "`e(vce)'" == "conley")
+	* fereg: the second title line of dkraay/conley, kernel lines, and bootstrap replications/strata
+	local extra = (`"`e(title4)'"' != "" | "`e(kernel)'" != "" | inlist("`e(vce)'", "dkraay", "conley", "bootstrap"))
 	if (`N_clustervars' > 0 | `extra') di as text ""
 	if (`"`e(title4)'"' != "") di as text `"`e(title4)'"'
 	forval i = 1/`N_clustervars' {
@@ -80,6 +80,15 @@ Number of clusters (#)    = ######
 		local num = "`e(N_clust`i')'"
 		di as text "Number of clusters (" as res "`cluster'" as text ")" _col(29) as text "=" _c
 		di as text _col(31) as res %10.0fc `num'
+	}
+	if ("`e(vce)'" == "bootstrap") {
+		if (!missing(e(N_strata))) {
+			di as text "Number of strata (" as res "`e(strata)'" as text ")" _col(29) as text "=" _c
+			di as text _col(31) as res %10.0fc e(N_strata)
+		}
+		if (!missing(e(N_reps))) {
+			di as text "Replications" _col(29) "=" _col(31) as res %10.0fc e(N_reps)
+		}
 	}
 	if ("`e(vce)'" == "dkraay" & e(dkraay_bw) < .) {
 		di as text "DK Bandwidth" _col(29) "=" _col(31) as res %10.0fc e(dkraay_bw)

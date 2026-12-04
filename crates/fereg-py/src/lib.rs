@@ -73,11 +73,22 @@ fn factor_cols<'a>(arrs: &'a [FactorArr<'_>]) -> PyResult<Vec<FactorCol<'a>>> {
 }
 
 /// A variance request: `kind` (`"iid"`, `"hetero"` = HC1, `"hc2"`, `"hc3"`, `"cluster"` = CRV1,
-/// `"crv3"`, `"nw"`, `"dk"`, `"conley"`) with its options: `lag` (Newey-West / Driscoll-Kraay;
-/// `None` = the flavor's default rule), `cutoff` (Conley, km; `None` = fixest's deduced cutoff),
-/// `pixel` (Conley, km; 0 = no pixel aggregation) and `spherical` (Conley great-circle distance;
-/// `false` = fixest's "triangular" distance). Options of other kinds are ignored.
-fn parse_vcov_kind(s: &str, lag: Option<usize>, cutoff: Option<f64>, pixel: f64, spherical: bool) -> PyResult<VcovKind> {
+/// `"crv3"`, `"nw"`, `"dk"`, `"conley"`, `"bootstrap"`) with its options: `lag` (Newey-West /
+/// Driscoll-Kraay; `None` = the flavor's default rule), `cutoff` (Conley, km; `None` = fixest's
+/// deduced cutoff), `pixel` (Conley, km; 0 = no pixel aggregation), `spherical` (Conley
+/// great-circle distance; `false` = fixest's "triangular" distance), and `bs_reps` / `bs_seed` /
+/// `bs_level` (`"bootstrap"`). Options of other kinds are ignored.
+#[allow(clippy::too_many_arguments)]
+fn parse_vcov_kind(
+    s: &str,
+    lag: Option<usize>,
+    cutoff: Option<f64>,
+    pixel: f64,
+    spherical: bool,
+    bs_reps: usize,
+    bs_seed: u64,
+    bs_level: f64,
+) -> PyResult<VcovKind> {
     match s {
         "iid" => Ok(VcovKind::Iid),
         "hetero" => Ok(VcovKind::Hetero),
@@ -88,6 +99,15 @@ fn parse_vcov_kind(s: &str, lag: Option<usize>, cutoff: Option<f64>, pixel: f64,
         "nw" => Ok(VcovKind::NeweyWest { lag }),
         "dk" => Ok(VcovKind::DriscollKraay { lag }),
         "conley" => Ok(VcovKind::Conley { cutoff, pixel, spherical }),
+        "bootstrap" => {
+            if bs_reps < 2 {
+                return Err(PyValueError::new_err("bootstrap reps must be at least 2"));
+            }
+            if !bs_level.is_finite() || bs_level <= 0.0 || bs_level >= 1.0 {
+                return Err(PyValueError::new_err("bootstrap level must be strictly between 0 and 1"));
+            }
+            Ok(VcovKind::Bootstrap { reps: bs_reps, seed: bs_seed, level: bs_level })
+        }
         _ => Err(PyValueError::new_err(format!("unknown vcov kind '{s}'"))),
     }
 }
@@ -146,6 +166,7 @@ fn kind_name(k: VcovKind) -> &'static str {
         VcovKind::NeweyWest { .. } => "nw",
         VcovKind::DriscollKraay { .. } => "dk",
         VcovKind::Conley { .. } => "conley",
+        VcovKind::Bootstrap { .. } => "bootstrap",
     }
 }
 
@@ -172,8 +193,15 @@ fn test_dict<'py>(py: Python<'py>, t: &TestStat) -> PyResult<Bound<'py, PyDict>>
     Ok(d)
 }
 
-/// `{kind, vcov, df_k, df_t, n_clusters, n_periods, lag, cutoff, ssc_factor, psd_fixed}`: `lag`
-/// (Newey-West / Driscoll-Kraay) and `cutoff` (Conley, km) are the values used, defaults resolved.
+fn ci_to_py<'py>(py: Python<'py>, cis: &[[f64; 2]]) -> PyResult<Bound<'py, numpy::PyArray2<f64>>> {
+    let k = cis.len();
+    let flat: Vec<f64> = cis.iter().flat_map(|c| c.iter().copied()).collect();
+    flat.into_pyarray(py).reshape([k, 2])
+}
+
+/// `{kind, vcov, df_k, df_t, n_clusters, n_periods, lag, cutoff, ssc_factor, psd_fixed,
+/// bootstrap}`: `lag` (Newey-West / Driscoll-Kraay) and `cutoff` (Conley, km) are the values
+/// used, defaults resolved.
 fn vcov_dict<'py>(py: Python<'py>, v: VcovOutput) -> PyResult<Bound<'py, PyDict>> {
     let k = (v.vcov.len() as f64).sqrt().round() as usize;
     let (lag, cutoff) = match v.kind {
@@ -192,6 +220,30 @@ fn vcov_dict<'py>(py: Python<'py>, v: VcovOutput) -> PyResult<Bound<'py, PyDict>
     d.set_item("cutoff", cutoff)?;
     d.set_item("ssc_factor", v.ssc_factor)?;
     d.set_item("psd_fixed", v.psd_fixed)?;
+    let boot_obj: Py<PyAny> = match v.bootstrap {
+        None => py.None(),
+        Some(b) => {
+            let k_b = b.b_mean.len();
+            let bd = PyDict::new(py);
+            bd.set_item("b_mean", b.b_mean.into_pyarray(py))?;
+            bd.set_item("bias", b.bias.into_pyarray(py))?;
+            bd.set_item("se", b.se.into_pyarray(py))?;
+            bd.set_item("z0", b.z0.into_pyarray(py))?;
+            bd.set_item("ci_normal", ci_to_py(py, &b.ci_normal)?)?;
+            bd.set_item("ci_percentile", ci_to_py(py, &b.ci_percentile)?)?;
+            bd.set_item("ci_bc", ci_to_py(py, &b.ci_bc)?)?;
+            bd.set_item("draws", b.draws.into_pyarray(py).reshape([b.reps_completed, k_b])?)?;
+            bd.set_item("reps_requested", b.reps_requested)?;
+            bd.set_item("reps_completed", b.reps_completed)?;
+            bd.set_item("reps_failed", b.reps_failed)?;
+            bd.set_item("seed", b.seed)?;
+            bd.set_item("level", b.level)?;
+            bd.set_item("n_strata", b.n_strata)?;
+            bd.set_item("n_clusters", b.n_clusters)?;
+            bd.into_any().unbind()
+        }
+    };
+    d.set_item("bootstrap", boot_obj)?;
     Ok(d)
 }
 
@@ -260,8 +312,9 @@ impl FitState {
     /// input rows. A missing value on an estimation row is an error. `"crv3"` is an error: it
     /// re-estimates the model, so hosts fit again with `vcov="crv3"`.
     #[pyo3(signature = (
-        kind, ssc=None, factors=None, factor_names=None, cluster=None, *, time=None, panel=None,
-        lat=None, lon=None, lag=None, cutoff=None, pixel=0.0, spherical=false, threads=0
+        kind, ssc=None, factors=None, factor_names=None, cluster=None, *, strata=None, time=None, panel=None,
+        lat=None, lon=None, lag=None, cutoff=None, pixel=0.0, spherical=false,
+        bs_reps=50, bs_seed=0, bs_level=0.95, threads=0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn vcov<'py>(
@@ -272,6 +325,7 @@ impl FitState {
         factors: Option<&Bound<'py, PyList>>,
         factor_names: Option<Vec<String>>,
         cluster: Option<Vec<Vec<usize>>>,
+        strata: Option<Vec<usize>>,
         time: Option<usize>,
         panel: Option<usize>,
         lat: Option<PyReadonlyArray1<'py, f64>>,
@@ -280,9 +334,12 @@ impl FitState {
         cutoff: Option<f64>,
         pixel: f64,
         spherical: bool,
+        bs_reps: usize,
+        bs_seed: u64,
+        bs_level: f64,
         threads: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let kind = parse_vcov_kind(kind, lag, cutoff, pixel, spherical)?;
+        let kind = parse_vcov_kind(kind, lag, cutoff, pixel, spherical, bs_reps, bs_seed, bs_level)?;
         let ssc = parse_ssc(ssc)?;
         let arrs = match factors {
             Some(f) => extract_factors(f)?,
@@ -291,10 +348,12 @@ impl FitState {
         let cols = factor_cols(&arrs)?;
         let names = factor_names.unwrap_or_default();
         let cluster = cluster.unwrap_or_default();
+        let strata = strata.unwrap_or_default();
         let data = cf::VcovData {
             factors: &cols,
             factor_names: &names,
             cluster: &cluster,
+            strata: &strata,
             time,
             panel,
             lat: lat.as_ref().map(|c| slice(c, "lat")).transpose()?,
@@ -504,9 +563,9 @@ macro_rules! model_fn {
         #[pyfunction]
         #[pyo3(signature = (
             y, x, endog, inst, factors, factor_names, fe, slopes, weights=None, offset=None,
-            cluster=Vec::new(), drop=None, *, time=None, panel=None, lat=None, lon=None, model="ols",
+            cluster=Vec::new(), drop=None, *, strata=None, time=None, panel=None, lat=None, lon=None, model="ols",
             flavor="pyfixest", intercept=true, vcov="iid", lag=None, cutoff=None, pixel=0.0,
-            spherical=false, ssc=None, weights_type="aweights", fixef_rm="singleton", relu=false, mu=false,
+            spherical=false, bs_reps=50, bs_seed=0, bs_level=0.95, ssc=None, weights_type="aweights", fixef_rm="singleton", relu=false, mu=false,
             gaussian_glm=false,
             collin_tol=1e-9, fixef_tol=1e-8, fixef_maxiter=16000, glm_tol=1e-8, glm_maxiter=25,
             keep_resid=true, keep_fixef=true, fixef_norm="minnorm", keep_state=true, threads=0, verbose=0
@@ -527,6 +586,7 @@ macro_rules! model_fn {
             offset: Option<PyReadonlyArray1<'py, f64>>,
             cluster: Vec<Vec<usize>>,
             drop: Option<PyReadonlyArray1<'py, bool>>,
+            strata: Option<Vec<usize>>,
             time: Option<usize>,
             panel: Option<usize>,
             lat: Option<PyReadonlyArray1<'py, f64>>,
@@ -539,6 +599,9 @@ macro_rules! model_fn {
             cutoff: Option<f64>,
             pixel: f64,
             spherical: bool,
+            bs_reps: usize,
+            bs_seed: u64,
+            bs_level: f64,
             ssc: Option<&Bound<'py, PyDict>>,
             weights_type: &str,
             fixef_rm: &str,
@@ -571,7 +634,14 @@ macro_rules! model_fn {
                 keep_resid,
                 keep_fixef,
                 keep_state,
-                ..parse_spec(model, flavor, parse_vcov_kind(vcov, lag, cutoff, pixel, spherical)?, weights_type, fixef_rm, fixef_norm)?
+                ..parse_spec(
+                    model,
+                    flavor,
+                    parse_vcov_kind(vcov, lag, cutoff, pixel, spherical, bs_reps, bs_seed, bs_level)?,
+                    weights_type,
+                    fixef_rm,
+                    fixef_norm,
+                )?
             };
             let farrs = extract_factors(factors)?;
             let y = slice(&y, "y")?;
@@ -588,6 +658,7 @@ macro_rules! model_fn {
                 weights: weights.as_ref().map(|w| slice(w, "weights")).transpose()?,
                 offset: offset.as_ref().map(|o| slice(o, "offset")).transpose()?,
                 cluster,
+                strata: strata.unwrap_or_default(),
                 drop: drop.as_ref().map(|d| slice(d, "drop")).transpose()?,
                 time,
                 panel,
@@ -955,6 +1026,38 @@ dist_fn!(qt, cf::dist::qt, (df), "Student t quantile (elementwise).");
 dist_fn!(pf_upper, cf::dist::pf_upper, (df1, df2), "F upper tail P(F > f) (elementwise).");
 dist_fn!(pchisq_upper, cf::dist::pchisq_upper, (df), "Chi-squared upper tail P(X > x) (elementwise).");
 
+#[pyfunction]
+fn bootstrap_ci<'py>(
+    py: Python<'py>,
+    b_hat: PyReadonlyArray1<'py, f64>,
+    draws: PyReadonlyArray2<'py, f64>,
+    level: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let beta = slice(&b_hat, "b_hat")?;
+    let arr = draws.as_array();
+    let (n_reps, k) = arr.dim();
+    if n_reps < 2 {
+        return Err(PyValueError::new_err("bootstrap_ci requires at least 2 draws"));
+    }
+    if k != beta.len() {
+        return Err(PyValueError::new_err("draws columns must match b_hat length"));
+    }
+    if !level.is_finite() || level <= 0.0 || level >= 1.0 {
+        return Err(PyValueError::new_err("level must be strictly between 0 and 1"));
+    }
+    let draws_vec: Vec<f64> = match draws.as_slice() {
+        Ok(s) => s.to_vec(),
+        Err(_) => arr.iter().copied().collect(),
+    };
+    let (_, s) = fereg_core::bootstrap::summarize_draws(draws_vec, n_reps, 0, 0, level, None, None, beta);
+    let d = PyDict::new(py);
+    d.set_item("z0", s.z0.into_pyarray(py))?;
+    d.set_item("ci_normal", ci_to_py(py, &s.ci_normal)?)?;
+    d.set_item("ci_percentile", ci_to_py(py, &s.ci_percentile)?)?;
+    d.set_item("ci_bc", ci_to_py(py, &s.ci_bc)?)?;
+    Ok(d)
+}
+
 #[pymodule]
 mod _core {
     #[pymodule_export]
@@ -962,5 +1065,8 @@ mod _core {
     const __version__: &str = fereg_core::VERSION;
 
     #[pymodule_export]
-    use super::{FitResult, FitState, apes, bias_corr, bias_dims, fit, pchisq_upper, pf_upper, pnorm, pt, qnorm, qt, wildboot};
+    use super::{
+        FitResult, FitState, apes, bias_corr, bias_dims, bootstrap_ci, fit, pchisq_upper, pf_upper, pnorm, pt, qnorm,
+        qt, wildboot,
+    };
 }

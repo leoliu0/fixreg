@@ -8,14 +8,16 @@
 #' @param object A `fereg` object.
 #' @param vcov,ssc,cluster,se Post-hoc variance (same forms as in [feols()], including the
 #'   request objects of [vcov_requests]); computed from the retained estimation state without
-#'   re-estimating, except CRV3, whose leave-one-cluster-out refits re-estimate the model on the
+#'   re-estimating, except CRV3 and bootstrap, which re-estimate the model on the
 #'   estimation data (found again from the call). `NULL` keeps the estimation's variance.
 #' @param stage IV only: `1` first stage(s), `2` second stage (default), `1:2` both.
 #' @param attr Add the attributes `type`, `df.K`, `df.t` (and `G`) to the matrix.
 #' @param parm Coefficients (names or indices); all by default.
-#' @param level Confidence level.
-#' @param type `resid()`: `"response"`, `"deviance"`, `"pearson"` or `"working"`;
-#'   `fitted()` / `predict()`: `"response"` or `"link"`.
+#' @param level Confidence level in `(0, 1)` (default `0.95`; `NULL` uses the level stored at
+#'   estimation in `bootstrap_summary()`).
+#' @param type `confint()`: `"normal"` (default), `"percentile"`, or `"bc"` (bias-corrected; the
+#'   latter two require bootstrap inference); `resid()`: `"response"`, `"deviance"`, `"pearson"` or
+#'   `"working"`; `fitted()` / `predict()`: `"response"` or `"link"`.
 #' @param na.rm `FALSE` returns one value per row of the estimation data (NA for removed rows).
 #' @param newdata A data frame for predictions; fixed-effect levels absent at estimation give NA.
 #' @param k AIC penalty per parameter.
@@ -23,7 +25,8 @@
 #' @return `summary()`: the `fereg` object with the requested variance (coefficient table in
 #'   `$coeftable`); for IV with `stage = 1` or `1:2`, the requested stages (a `fereg_multi` when
 #'   there are several). `coef()`: named vector of coefficients. `vcov()`: variance matrix.
-#'   `confint()`: data frame of lower and upper bounds, one row per coefficient. `nobs()`: number
+#'   `confint()`: data frame of lower and upper bounds, one row per coefficient. `bootstrap_summary()`:
+#'   data frame of bootstrap means, bias, SEs, and normal, percentile, and BC intervals. `nobs()`: number
 #'   of observations. `resid()`, `fitted()`, `predict()`: numeric vectors. `logLik()`: object of
 #'   class `logLik`. `AIC()`, `BIC()`, `deviance()`, `sigma()`: numbers.
 #' @examples
@@ -64,8 +67,11 @@ update_vcov <- function(object, vcov = NULL, ssc = NULL, cluster = NULL, se = NU
     stop("fereg: post-hoc variances are not available for IV first stages; re-estimate with `vcov`", call. = FALSE)
   }
   if (!is.null(ssc) && !inherits(ssc, "ssc.type")) stop("fereg: `ssc` must be created with ssc()", call. = FALSE)
+  if (is.null(vcov) && is.null(cluster) && is.null(se) && identical(object$vcov_info$type, "bootstrap")) {
+    return(object)
+  }
   v <- if (is.null(vcov) && is.null(cluster) && is.null(se)) object$vcov_info$request else parse_vcov(vcov, cluster, se)
-  if (v$type == "crv3") return(refit_vcov(object, v, ssc))
+  if (v$type %in% c("crv3", "bootstrap")) return(refit_vcov(object, v, ssc))
   if (is.null(object$state)) {
     stop("fereg: the estimation state was not kept (lean = TRUE); re-estimate with `vcov`", call. = FALSE)
   }
@@ -97,14 +103,19 @@ check_coord_na <- function(object, values, expr, label) {
   invisible()
 }
 
-# CRV3 after estimation: the jackknife refits need the data, so the model is estimated again on
-# the same rows with vcov = CRV3 (only its variance is used).
+# CRV3 / bootstrap after estimation: refits need the data, so the model is estimated again on the
+# same rows with the requested vcov (only its variance and bootstrap summary are used).
 refit_vcov <- function(object, v, ssc) {
-  if (inherits(object, "fereg_biascorr")) stop("CRV3 is not available after bias correction", call. = FALSE)
+  what <- if (v$type == "bootstrap") "bootstrap" else "CRV3"
+  if (inherits(object, "fereg_biascorr")) stop(what, " is not available after bias correction", call. = FALSE)
   s <- refit_setup(object, list(vcov = v, ssc = ssc, lean = TRUE, notes = FALSE))
   new <- build_result(fereg_fit(s$input, s$spec, s$info$args$nthreads), s$info)
-  if (!identical(names(new$coefficients), names(object$coefficients))) {
-    stop("fereg: the re-estimation for CRV3 does not reproduce the model; is the estimation data unchanged?", call. = FALSE)
+  coef_ok <- identical(names(new$coefficients), names(object$coefficients)) &&
+    identical(new$nobs, object$nobs) &&
+    (length(new$coefficients) == 0L ||
+      max(abs(new$coefficients - object$coefficients)) <= 1e-10 * (1 + max(abs(object$coefficients))))
+  if (!coef_ok) {
+    stop("fereg: the re-estimation for ", what, " does not reproduce the model; is the estimation data unchanged?", call. = FALSE)
   }
   apply_vcov(object, new$cov.scaled, new$vcov_info)
 }
@@ -128,7 +139,7 @@ refit_setup <- function(object, modify = list(), data = fetch_data(object)) {
 fetch_data <- function(object, why = NULL) {
   data <- tryCatch(eval(object$call$data, object$call_env), error = function(e) NULL)
   if (is.null(data) || !is.list(data) || data_nrow(data) != object$nobs_origin) {
-    why <- why %||% "clustered, Newey-West, Driscoll-Kraay, Conley and CRV3 variances after estimation need it"
+    why <- why %||% "clustered, Newey-West, Driscoll-Kraay, Conley, CRV3 and bootstrap variances after estimation need it"
     stop("fereg: the estimation data (`", deparse1l(object$call$data), "`) cannot be found or has changed; ", why, call. = FALSE)
   }
   data
@@ -194,15 +205,75 @@ pvalue.fereg <- function(object, ...) coeftable_column(object, 4, ...)
 
 #' @rdname fereg-methods
 #' @export
-confint.fereg <- function(object, parm, level = 0.95, vcov = NULL, ssc = NULL, cluster = NULL, se = NULL, ...) {
+confint.fereg <- function(object, parm, level = 0.95, vcov = NULL, ssc = NULL, cluster = NULL, se = NULL,
+                          type = c("normal", "percentile", "bc"), ...) {
+  type <- match.arg(type)
+  if (!is.numeric(level) || length(level) != 1L || !is.finite(level) || level <= 0 || level >= 1) {
+    stop("fereg: `level` must lie strictly between 0 and 1", call. = FALSE)
+  }
   s <- update_vcov(object, vcov, ssc, cluster, se)
-  ct <- s$coeftable
-  if (!missing(parm)) ct <- ct[parm, , drop = FALSE]
+  if (type != "normal" && is.null(s$bootstrap)) {
+    stop("fereg: `type = \"", type, "\"` requires bootstrap inference (vcov = \"bootstrap\" or bootstrap())", call. = FALSE)
+  }
   a <- (1 - level) / 2
-  q <- if (isTRUE(s$vcov_info$t_dist)) stats::qt(1 - a, s$vcov_info$df_t) else stats::qnorm(1 - a)
-  out <- data.frame(ct[, 1] - q * ct[, 2], ct[, 1] + q * ct[, 2], row.names = rownames(ct))
+  if (!is.null(s$bootstrap)) {
+    bs <- s$bootstrap
+    mat <- if (abs(level - bs$level) < 1e-12) {
+      bs[[paste0("ci_", type)]]
+    } else {
+      fereg_bootstrap_ci(as.double(s$coefficients), bs$draws, level)[[paste0("ci_", type)]]
+    }
+    rownames(mat) <- names(s$coefficients)
+    if (!missing(parm)) mat <- mat[parm, , drop = FALSE]
+    out <- data.frame(mat[, 1], mat[, 2], row.names = rownames(mat))
+  } else {
+    ct <- s$coeftable
+    if (!missing(parm)) ct <- ct[parm, , drop = FALSE]
+    q <- if (isTRUE(s$vcov_info$t_dist)) stats::qt(1 - a, s$vcov_info$df_t) else stats::qnorm(1 - a)
+    out <- data.frame(ct[, 1] - q * ct[, 2], ct[, 1] + q * ct[, 2], row.names = rownames(ct))
+  }
   names(out) <- paste(format(100 * c(a, 1 - a), trim = TRUE, scientific = FALSE, digits = 3), "%")
   out
+}
+
+#' @rdname fereg-methods
+#' @export
+bootstrap_summary <- function(object, level = NULL, ...) UseMethod("bootstrap_summary")
+
+#' @rdname fereg-methods
+#' @export
+bootstrap_summary.fereg <- function(object, level = NULL, ...) {
+  bs <- object$bootstrap
+  if (is.null(bs)) {
+    stop("fereg: bootstrap_summary() requires a model fitted with vcov = \"bootstrap\"", call. = FALSE)
+  }
+  lvl <- if (is.null(level)) bs$level else level
+  if (!is.numeric(lvl) || length(lvl) != 1L || !is.finite(lvl) || lvl <= 0 || lvl >= 1) {
+    stop("fereg: `level` must lie strictly between 0 and 1", call. = FALSE)
+  }
+  if (abs(lvl - bs$level) < 1e-12) {
+    ci_n <- bs$ci_normal
+    ci_p <- bs$ci_percentile
+    ci_b <- bs$ci_bc
+  } else {
+    ci <- fereg_bootstrap_ci(as.double(object$coefficients), bs$draws, lvl)
+    ci_n <- ci$ci_normal
+    ci_p <- ci$ci_percentile
+    ci_b <- ci$ci_bc
+  }
+  data.frame(
+    observed = unname(object$coefficients),
+    boot_mean = unname(bs$b_mean),
+    bias = unname(bs$bias),
+    se = unname(bs$se),
+    ci_normal_lo = ci_n[, 1],
+    ci_normal_hi = ci_n[, 2],
+    ci_pct_lo = ci_p[, 1],
+    ci_pct_hi = ci_p[, 2],
+    ci_bc_lo = ci_b[, 1],
+    ci_bc_hi = ci_b[, 2],
+    row.names = names(object$coefficients)
+  )
 }
 
 #' @rdname fereg-methods

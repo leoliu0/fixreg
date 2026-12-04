@@ -3,7 +3,7 @@
 
 use rayon::prelude::*;
 
-use super::{Dropped, FactorCol, FitInput, FitSpec, FixefRm, Flavor, Model, NaCounts, VcovKind};
+use super::{Dropped, FactorCol, FitInput, FitSpec, FixefRm, Flavor, Model, NaCounts, VcovKind, WeightsType};
 use crate::api::{AbsorbTerm, Ctx, Family, Vce, WeightKind};
 use crate::error::RfError;
 use crate::factor::{self, Codes};
@@ -86,6 +86,17 @@ pub(crate) fn validate(input: &FitInput, spec: &FitSpec) -> Result<(), RfError> 
     }
     if input.cluster.len() > 4 {
         return bad("at most four cluster dimensions are supported".into());
+    }
+    if input.strata.iter().any(|&f| f >= input.factors.len()) {
+        return bad("a strata variable references an invalid factor".into());
+    }
+    if matches!(spec.vcov, VcovKind::Bootstrap { .. }) {
+        if input.cluster.len() > 1 {
+            return bad("bootstrap supports at most one cluster dimension".into());
+        }
+        if input.cluster.is_empty() && spec.weights_type == WeightsType::Fweights && input.weights.is_some() {
+            return bad("frequency weights are not supported with unclustered bootstrap".into());
+        }
     }
     if input.time.is_some_and(|f| f >= input.factors.len()) || input.panel.is_some_and(|f| f >= input.factors.len()) {
         return bad("the time or panel variable references an invalid factor".into());
@@ -183,6 +194,11 @@ fn vcov_vars<'a>(input: &FitInput<'a>, spec: &FitSpec) -> VcovVars<'a> {
         VcovKind::Conley { .. } => {
             coords.extend(input.lat.map(|c| (c, "latitude")));
             coords.extend(input.lon.map(|c| (c, "longitude")));
+        }
+        VcovKind::Bootstrap { .. } => {
+            for &s in &input.strata {
+                factors.push((s, "strata"));
+            }
         }
         _ => {}
     }

@@ -9,7 +9,7 @@
 //! `P#` receives its first-stage coefficients (1x(ninst+nx)), VCE ((ninst+nx)^2) and
 //! (rmse, df_r, df_m, N) (1x4). Stock-Yogo critical values come back as locals `_rf_sy_<table>`.
 
-use fereg_core::{EstResult, IvOptions, Layout, RfError};
+use fereg_core::{EstResult, IvOptions, Layout, RfError, Vce};
 
 use crate::args::Args;
 use crate::{Phases, check_nvars, est, io, wb, with_ctx};
@@ -33,6 +33,9 @@ pub fn iv(a: &Args) -> Result<(), RfError> {
     let r = lay.ncols();
     check_nvars(r + 1 + k.nout)?;
     let mut stored = est::take_session(&k)?;
+    if wb_req.is_some() && matches!(stored.session.vce(), Vce::Bootstrap(_)) {
+        return Err(RfError::Code(198, "wildboot() cannot be combined with vce(bootstrap)".into()));
+    }
     let vars: Vec<i32> = (1..=r as i32).collect();
 
     with_ctx(&k.common, |ctx| {
