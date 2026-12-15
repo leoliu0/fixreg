@@ -96,8 +96,10 @@ fn run(argv: &[String]) -> Result<(), RfError> {
         "selftest" => cmd_misc::selftest(&args),
         "prepare" => cmd_prepare::prepare(&args),
         "ols" => cmd_ols::ols(&args),
+        "ols_direct" => cmd_ols::ols_direct(&args),
         "iv" => cmd_iv::iv(&args),
         "glm" => cmd_glm::glm(&args),
+        "glm_direct" => cmd_glm::glm_direct(&args),
         c => Err(RfError::InvalidInput(format!("fixreg plugin: unknown command `{c}`"))),
     }
 }

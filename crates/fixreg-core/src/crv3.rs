@@ -394,7 +394,7 @@ pub(crate) fn fe_terms_of(fe: &[FeCols]) -> Vec<Term> {
             s0 += f.slopes.len();
             Term {
                 factors: vec![q],
-                codes,
+                codes: codes.into(),
                 g,
                 intercept: f.intercept,
                 slopes: f.slopes.iter().map(|s| s.to_vec()).collect(),
@@ -622,6 +622,9 @@ fn refits(p: &JkProblem, cluster: &[u32], g_count: usize, ctx: &Ctx, pool: &Pool
         par::with_pool(par::threads_for(t, n), |wpool| {
             let mut done = Vec::new();
             loop {
+                if poll() {
+                    return done;
+                }
                 let g = next.fetch_add(1, Ordering::Relaxed);
                 if g >= g_count || g > failed.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
                     return done;

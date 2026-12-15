@@ -55,7 +55,7 @@ struct KeptCols {
 fn kept_cols(csv: &Csv, rows: &[usize], s: &Session, x: &[&str], absorb: &[&str]) -> KeptCols {
     let at = |c: &str| s.kept_index().iter().map(|&i| csv.col(c)[rows[i as usize]]).collect::<Vec<f64>>();
     let q = absorb.iter().position(|a| *a == "id").unwrap();
-    let id = s.terms()[q].codes.clone();
+    let id = (*s.terms()[q].codes).clone();
     KeptCols { y: at("y"), x: x.iter().map(|c| at(c)).collect(), n_id: s.terms()[q].g, id, period: at("t").iter().map(|&v| v as i64).collect() }
 }
 
@@ -81,7 +81,7 @@ fn dynamic_lags1_with(absorb: &[&str], designate: bool, ctx: &Ctx) -> (Vec<f64>,
     let n_full = pre.len();
     let (mut s, parts) = stata_fit(&csv, &pre, &xs, absorb, ctx).unwrap();
     let kc = kept_cols(&csv, &pre, &s, &xs, absorb);
-    let fe: Vec<(Vec<u32>, usize)> = s.terms().iter().map(|t| (t.codes.clone(), t.g)).collect();
+    let fe: Vec<(Vec<u32>, usize)> = s.terms().iter().map(|t| ((*t.codes).clone(), t.g)).collect();
     let d = LogitData { y: &kc.y, weights: None, offset: None, x: kc.x.iter().map(Vec::as_slice).collect(), fe: fe.iter().map(|(c, g)| FeCodes { codes: c, g: *g }).collect(), n_full };
     let lag_term = if designate { absorb.iter().position(|a| *a == "id") } else { None };
     let panel = LogitfePanel { individual: &kc.id, n_individuals: kc.n_id, period: &kc.period, individual_effects: true, time_effects: true };
@@ -125,7 +125,7 @@ fn stata_path_matches_logitfe() {
     let (mut s, parts) = stata_fit(&csv, &all, &xs, &absorb, &ctx).unwrap();
     let coef: Vec<f64> = parts.coef.clone();
     let kc = kept_cols(&csv, &all, &s, &xs, &absorb);
-    let fe: Vec<(Vec<u32>, usize)> = s.terms().iter().map(|t| (t.codes.clone(), t.g)).collect();
+    let fe: Vec<(Vec<u32>, usize)> = s.terms().iter().map(|t| ((*t.codes).clone(), t.g)).collect();
     let d = LogitData {
         y: &kc.y,
         weights: None,

@@ -529,7 +529,7 @@ pub(crate) fn crv3_meat(
         let (codes, g): (&[u32], usize) = if let [d] = subset[..] {
             (&dims[d].codes, dims[d].g)
         } else {
-            let owned: Vec<Codes> = subset.iter().map(|&d| Codes { codes: dims[d].codes.clone(), n: dims[d].g as u32 }).collect();
+            let owned: Vec<Codes> = subset.iter().map(|&d| Codes { codes: dims[d].codes.to_vec(), n: dims[d].g as u32 }).collect();
             combined = factor::combine(&owned.iter().collect::<Vec<_>>(), pool)?;
             (&combined.codes, combined.n as usize)
         };

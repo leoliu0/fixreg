@@ -143,7 +143,7 @@ fn build_fit_clusters(
                 let refs: Vec<&Codes> = codes_list.iter().collect();
                 factor::combine(&refs, pool)?
             };
-            let wb_dim = ClusterDim { factors: Vec::new(), codes: comb.codes, g: comb.n as usize };
+            let wb_dim = ClusterDim { factors: Vec::new(), codes: std::sync::Arc::new(comb.codes), g: comb.n as usize };
             OwnedClusterSetup::from_dims(err_clusters, Some(&wb_dim), row_order, ssc_factor, per_subset_g_adj, pool)
         }
         None => OwnedClusterSetup::from_dims(err_clusters, None, row_order, ssc_factor, per_subset_g_adj, pool),
@@ -400,7 +400,7 @@ fn wildboot_linear(
     let cl_cfg: Option<ClusterConfig<'_>> = cl_setup.as_ref().map(OwnedClusterSetup::as_config);
 
     // Build residualized design columns and residuals in solver row order.
-    let mut abs = session.absorber;
+    let abs = &mut session.absorber;
     let w_rows_owned = abs.weights().map(<[f64]>::to_vec);
     let w_slice = w_rows_owned.as_deref();
 
@@ -587,7 +587,7 @@ fn wildboot_glm(
     pool: &Pool,
 ) -> Result<WildBootOutput, RfError> {
     let est = glm::estimate(input, spec, sample, ctx, pool)?;
-    let glm::Estimated { session, levels_before_separation, excluded, parts, family, has_fe, intercept, ones, nsent, .. } = est;
+    let glm::Estimated { mut session, levels_before_separation, excluded, parts, family, has_fe, intercept, ones, nsent, .. } = est;
     let source = |j: usize| if ones && j == 0 { CoefSource::Intercept } else { CoefSource::X(j - usize::from(ones)) };
     let mut coef_source = Vec::new();
     let mut coef = Vec::new();
@@ -720,7 +720,7 @@ fn wildboot_glm(
     let (gram, _) = stats::gram(&x_tilde_u, k, Some(&w_irls_u), pool);
     let bread_u = sym_pinv(&gram, k, 1e-12);
 
-    let mut abs = session.absorber;
+    let abs = &mut session.absorber;
     let result = wb_score::glm_score(
         wb_score::GlmScoreInput {
             family,

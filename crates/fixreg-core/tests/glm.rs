@@ -1256,3 +1256,199 @@ fn separation_check_without_fe_rule_finds_all_zero_groups() {
         }
     }
 }
+
+#[test]
+fn poisson_loewner_bypass_matches_dense_across_full_rank_collinear_boundary_and_positive_y() {
+    let p = sep_panel();
+    let n = p.y.len();
+    let opts = GlmOptions {
+        family: Family::Poisson,
+        tol: 1e-10,
+        maxiter: 10_000,
+        itol: 1e-12,
+        separation: Separation { relu: true, mu: false },
+        guess: Guess::Simple,
+        log: false,
+        collinear: GlmCollinear::Ppmlhdfe,
+    };
+    let mut rng = fixreg_core::rng::SplitMix64::new(0x1234_5678);
+    let mut x1_fr = Vec::with_capacity(n);
+    let mut x2_fr = Vec::with_capacity(n);
+    let mut y_fr = Vec::with_capacity(n);
+    for row in 0..n {
+        let f1v = p.firm[row] as usize;
+        let f2v = p.indyr[row] as usize;
+        let x1v = (rng.next_f64() - 0.5) * 1.4;
+        let x2v = (rng.next_f64() - 0.5) * 1.2 + 0.1 * ((row % 3) as f64);
+        let yv = if row % 5 == 0 { 0.0 } else { (1 + ((f1v + f2v + row) % 4)) as f64 };
+        x1_fr.push(x1v);
+        x2_fr.push(x2v);
+        y_fr.push(yv);
+    }
+
+    let x1_abs: Vec<f64> = p.firm.iter().map(|&f| f * 0.5 + 1.0).collect();
+    let x2_col: Vec<f64> = x1_fr.iter().map(|&v| 2.0 * v - 1.0).collect();
+    let x2_bnd: Vec<f64> = y_fr.iter().zip(&x2_fr).map(|(&y, &x)| if y > 0.0 { 0.0 } else { x }).collect();
+    let y_pos: Vec<f64> = y_fr.iter().map(|&y| if y > 0.0 { y } else { 1.0 }).collect();
+
+    let cases: [(&str, &[f64], &[f64], &[f64]); 5] = [
+        ("full_rank", &y_fr, &x1_fr, &x2_fr),
+        ("absorbed", &y_fr, &x1_abs, &x2_fr),
+        ("collinear", &y_fr, &x1_fr, &x2_col),
+        ("boundary_only", &y_fr, &x1_fr, &x2_bnd),
+        ("positive_y", &y_pos, &x1_fr, &x2_col),
+    ];
+
+    for (name, y, x1, x2) in cases {
+        let run_case = |kind: AbsorberKind, threads: usize| -> EstResult {
+            let ctx = Ctx::quiet(threads);
+            let prep = Prep {
+                n,
+                factors: vec![FactorValues::Num(&p.firm), FactorValues::Num(&p.indyr)],
+                absorb: vec![
+                    AbsorbTerm { factors: vec![0], intercept: true, slopes: Vec::new(), save: false },
+                    AbsorbTerm { factors: vec![1], intercept: true, slopes: Vec::new(), save: false },
+                ],
+                slope_vars: Vec::new(),
+                weights: None,
+                weight_kind: WeightKind::None,
+                vce: Vce::Robust,
+                drop_singletons: true,
+                family: Family::Poisson,
+                y_for_sep: Some(y),
+                sep_fe: true,
+            };
+            let mut session = Session::prepare_with(prep, &ctx, kind).unwrap();
+            let kept: Vec<usize> = session.kept_index().iter().map(|&i| i as usize).collect();
+            let cols: Vec<Vec<f64>> = [y, x1, x2].iter().map(|v| kept.iter().map(|&i| v[i]).collect()).collect();
+            let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+            let rows = session.gather(&refs, &ctx).unwrap();
+            session.glm(rows, &Layout::ols(2), None, &Spec::default(), &opts, &ctx).unwrap()
+        };
+        let ref_res = run_case(AbsorberKind::Dense, 1);
+        let fast_1 = run_case(AbsorberKind::Fast, 1);
+        let fast_4 = run_case(AbsorberKind::Fast, 4);
+        assert_eq!(fast_1.status, ref_res.status, "{name}: status mismatch");
+        assert_eq!(scalar(&fast_1, "N"), scalar(&ref_res, "N"), "{name}: N mismatch");
+        assert_eq!(scalar(&fast_1, "num_separated"), scalar(&ref_res, "num_separated"), "{name}: N_sep mismatch");
+        for (idx, (a, b)) in mat(&fast_1, "b").iter().zip(mat(&ref_res, "b")).enumerate() {
+            assert!((a - b).abs() <= 1e-8 * (1.0 + b.abs()), "{name}: b[{idx}] {a} vs {b}");
+        }
+        for (idx, (a, b)) in mat(&fast_1, "V").iter().zip(mat(&ref_res, "V")).enumerate() {
+            assert!((a - b).abs() <= 1e-7 * (1.0 + b.abs()), "{name}: V[{idx}] {a} vs {b}");
+        }
+        assert!(mat(&fast_1, "b").iter().zip(mat(&fast_4, "b")).all(|(a, b)| a.to_bits() == b.to_bits()), "{name}: b det");
+        assert!(mat(&fast_1, "V").iter().zip(mat(&fast_4, "V")).all(|(a, b)| a.to_bits() == b.to_bits()), "{name}: V det");
+    }
+}
+
+#[test]
+fn poisson_sinkhorn_newton_matches_dense_multi_fe_and_deterministic() {
+    let g1 = 36usize;
+    let per = 12usize;
+    let n = g1 * per;
+    let mut rng = fixreg_core::rng::SplitMix64::new(0x5eed_cafe_1234);
+    let mut f1 = Vec::with_capacity(n);
+    let mut f2 = Vec::with_capacity(n);
+    let mut f3 = Vec::with_capacity(n);
+    let mut f4 = Vec::with_capacity(n);
+    let mut x1 = Vec::with_capacity(n);
+    let mut x2 = Vec::with_capacity(n);
+    let mut x3 = Vec::with_capacity(n);
+    let mut y_heavy = Vec::with_capacity(n);
+    let mut y_pos = Vec::with_capacity(n);
+    for i in 0..g1 {
+        let a1 = 0.25 * (((i % 7) as f64) - 3.0) / 3.0;
+        for t in 0..per {
+            let v1 = (i + 1) as f64;
+            let v2 = ((i * 5 + t) % 18 + 1) as f64;
+            let v3 = ((i * 3 + t * 7) % 15 + 1) as f64;
+            let v4 = ((i * 7 + t * 11) % 11 + 1) as f64;
+            f1.push(v1);
+            f2.push(v2);
+            f3.push(v3);
+            f4.push(v4);
+            let xv1 = (rng.next_f64() - 0.5) * 1.6;
+            let xv2 = (rng.next_f64() - 0.5) * 1.4;
+            let xv3 = (rng.next_f64() - 0.5) * 1.2 + 0.15 * xv1;
+            x1.push(xv1);
+            x2.push(xv2);
+            x3.push(xv3);
+            let lp = 0.4 + a1 + 0.12 * (v2 / 18.0 - 0.5) - 0.1 * (v3 / 15.0 - 0.5) + 0.25 * xv1 - 0.18 * xv2 + 0.1 * xv3;
+            let u = rng.next_f64();
+            let heavy = if u < 0.60 {
+                0.0
+            } else {
+                let tail = rng.next_f64();
+                (lp.exp() * (1.0 + 18.0 * tail * tail * tail)).round().max(1.0)
+            };
+            let pos = (lp.exp() + 2.0 * rng.next_f64()).round().max(1.0);
+            y_heavy.push(heavy);
+            y_pos.push(pos);
+        }
+    }
+
+    let opts = GlmOptions {
+        family: Family::Poisson,
+        tol: 1e-13,
+        maxiter: 10_000,
+        itol: 1e-13,
+        separation: Separation { relu: true, mu: false },
+        guess: Guess::Simple,
+        log: false,
+        collinear: GlmCollinear::Ppmlhdfe,
+    };
+
+    for nfe in [2usize, 3usize, 4usize] {
+        let factors: Vec<FactorValues<'_>> = [&f1, &f2, &f3, &f4][..nfe].iter().map(|v| FactorValues::Num(v)).collect();
+        let absorb: Vec<AbsorbTerm> =
+            (0..nfe).map(|q| AbsorbTerm { factors: vec![q], intercept: true, slopes: Vec::new(), save: false }).collect();
+        for (label, y) in [("heavy_zero60", &y_heavy), ("positive", &y_pos)] {
+            let run = |kind: AbsorberKind, threads: usize| -> EstResult {
+                let ctx = Ctx::quiet(threads);
+                let prep = Prep {
+                    n,
+                    factors: factors.clone(),
+                    absorb: absorb.clone(),
+                    slope_vars: Vec::new(),
+                    weights: None,
+                    weight_kind: WeightKind::None,
+                    vce: Vce::Robust,
+                    drop_singletons: true,
+                    family: Family::Poisson,
+                    y_for_sep: Some(y),
+                    sep_fe: true,
+                };
+                let mut session = Session::prepare_with(prep, &ctx, kind).unwrap();
+                let kept: Vec<usize> = session.kept_index().iter().map(|&i| i as usize).collect();
+                let cols: Vec<Vec<f64>> = [y.as_slice(), &x1, &x2, &x3].iter().map(|v| kept.iter().map(|&i| v[i]).collect()).collect();
+                let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+                let rows = session.gather(&refs, &ctx).unwrap();
+                session.glm(rows, &Layout::ols(3), None, &Spec::default(), &opts, &ctx).unwrap()
+            };
+            let dense = run(AbsorberKind::Dense, 1);
+            let f1_res = run(AbsorberKind::Fast, 1);
+            let f4_res = run(AbsorberKind::Fast, 4);
+            let f8_res = run(AbsorberKind::Fast, 8);
+            assert_eq!(scalar(&f1_res, "converged"), 1.0, "{nfe}FE {label}: converged");
+            assert_eq!(scalar(&f1_res, "N"), scalar(&dense, "N"), "{nfe}FE {label}: N");
+            let dc = mat(&f1_res, "b")
+                .iter()
+                .zip(mat(&dense, "b"))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f64::max);
+            let ds = (scalar(&f1_res, "deviance") - scalar(&dense, "deviance")).abs();
+            assert!(dc < 1e-11, "{nfe}FE {label}: dc={dc:e}");
+            assert!(ds < 1e-10, "{nfe}FE {label}: ds={ds:e}");
+            for (va, vb) in mat(&f1_res, "V").iter().zip(mat(&dense, "V")) {
+                assert!((va - vb).abs() <= 1e-7 * (1.0 + vb.abs()), "{nfe}FE {label}: V {va} vs {vb}");
+            }
+            for other in [&f4_res, &f8_res] {
+                assert_eq!(scalar(&f1_res, "deviance").to_bits(), scalar(other, "deviance").to_bits(), "{nfe}FE {label}: dev det");
+                assert_eq!(scalar(&f1_res, "ll").to_bits(), scalar(other, "ll").to_bits(), "{nfe}FE {label}: ll det");
+                assert!(mat(&f1_res, "b").iter().zip(mat(other, "b")).all(|(a, b)| a.to_bits() == b.to_bits()), "{nfe}FE {label}: b det");
+                assert!(mat(&f1_res, "V").iter().zip(mat(other, "V")).all(|(a, b)| a.to_bits() == b.to_bits()), "{nfe}FE {label}: V det");
+            }
+        }
+    }
+}

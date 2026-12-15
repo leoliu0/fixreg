@@ -1,8 +1,8 @@
 [target.x86_64-unknown-linux-gnu]
-rustflags = ["-C", "target-cpu=x86-64-v2"]
+rustflags = ["-C", "target-cpu=x86-64", "-C", "target-feature=+cmpxchg16b,+popcnt,+sse3,+sse4.1,+sse4.2,+ssse3"]
 
 [target.x86_64-apple-darwin]
-rustflags = ["-C", "target-cpu=x86-64-v2"]
+rustflags = ["-C", "target-cpu=x86-64", "-C", "target-feature=+cmpxchg16b,+popcnt,+sse3,+sse4.1,+sse4.2,+ssse3"]
 
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-cpu=x86-64-v2", "-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-cpu=x86-64", "-C", "target-feature=+cmpxchg16b,+popcnt,+sse3,+sse4.1,+sse4.2,+ssse3,+crt-static"]

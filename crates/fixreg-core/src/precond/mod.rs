@@ -5,7 +5,10 @@
 //! replaces the block-Jacobi preconditioner entirely.
 
 pub mod approx_chol;
+pub mod band_chol;
+pub mod coupled;
 pub mod dense;
+pub mod eisenstat;
 pub mod jacobi;
 pub mod sparse_chol;
 
@@ -38,8 +41,10 @@ pub enum BlockPrecond {
     Jacobi,
     /// `rebuild`: estimated cost of assembling and factoring the block again for new weights
     /// (single-thread seconds of the solver's deterministic cost model).
-    SparseChol { keep: Vec<u32>, f: Box<sparse_chol::SparseChol>, rebuild: f64 },
-    ApproxChol { keep: Vec<u32>, f: Box<approx_chol::ApproxChol> },
+    SparseChol { keep: Vec<u32>, f: Box<sparse_chol::SparseChol>, rebuild: f64, row_nnz: Vec<u32> },
+    /// Exact banded + border `L D L^T` factor of block 1 (`bw <= 32, border <= 32`).
+    BandChol { keep: Vec<u32>, f: Box<band_chol::BandBorderChol>, rebuild: f64 },
+    ApproxChol { keep: Vec<u32>, f: Box<approx_chol::ApproxChol>, rebuild: f64 },
 }
 
 impl BlockPrecond {
@@ -47,6 +52,7 @@ impl BlockPrecond {
         match self {
             BlockPrecond::Jacobi => "jacobi",
             BlockPrecond::SparseChol { .. } => "sparse-chol",
+            BlockPrecond::BandChol { .. } => "band-chol",
             BlockPrecond::ApproxChol { .. } => "approx-chol",
         }
     }
@@ -67,6 +73,12 @@ pub struct Precond {
     pub large: Vec<BlockPrecond>,
     /// When set, M = the joint factor (the block preconditioners are unused).
     pub joint: Option<Joint>,
+    /// Coupled cross-block preconditioner (Woodbury or symmetric block Gauss-Seidel).
+    pub coupled: Option<coupled::CoupledPrecond>,
+    /// Explicit CSR / block representation of S when assembled fresh within budgets.
+    pub explicit_op: Option<coupled::ExplicitOp>,
+    /// Diagonally unit-scaled Eisenstat SSOR preconditioner / solver for expander graphs.
+    pub eisenstat: Option<eisenstat::EisenstatSsor>,
 }
 
 impl Precond {
@@ -74,6 +86,14 @@ impl Precond {
     pub fn apply(&self, st: &Structure, r: &[f64], z: &mut [f64], w: usize, pool: &Pool) {
         if let Some(j) = &self.joint {
             apply_joint(j, r, z, w, pool);
+            return;
+        }
+        if let Some(es) = &self.eisenstat {
+            es.apply(st.m, r, z, w, pool);
+            return;
+        }
+        if let Some(cp) = &self.coupled {
+            cp.apply(st, self, r, z, w, pool);
             return;
         }
         let has_jacobi_large = self.large.iter().any(|bp| matches!(bp, BlockPrecond::Jacobi));
@@ -87,14 +107,80 @@ impl Precond {
             jacobi::apply(&self.inv_diag, r, z, w, pool);
         }
         let ns = st.blocks.iter().filter(|b| b.small).count();
+        if self.large.len() == 1 {
+            if let BlockPrecond::BandChol { keep, f, .. } = &self.large[0] {
+                let blk = &st.blocks[ns];
+                if keep.len() < blk.g {
+                    z[blk.off * w..(blk.off + blk.g) * w].fill(0.0);
+                }
+                f.solve_strided(keep, r, blk.off, w, z, blk.off, w, w, pool);
+                return;
+            }
+        }
         // The factored blocks are independent: every (block, column group) is solved
         // sequentially in its own task, and the tasks run concurrently.
         let tasks = solve_tasks(&self.large, w, |bp| match bp {
             BlockPrecond::Jacobi => None,
-            BlockPrecond::SparseChol { .. } => Some(SOLVE_COLS),
+            BlockPrecond::SparseChol { .. } | BlockPrecond::BandChol { .. } => Some(SOLVE_COLS),
             BlockPrecond::ApproxChol { .. } => Some(1),
         });
         if tasks.is_empty() {
+            return;
+        }
+        for (b, bp) in self.large.iter().enumerate() {
+            let (BlockPrecond::SparseChol { keep, .. }
+            | BlockPrecond::BandChol { keep, .. }
+            | BlockPrecond::ApproxChol { keep, .. }) = bp
+            else {
+                continue;
+            };
+            let blk = &st.blocks[ns + b];
+            if keep.len() < blk.g {
+                z[blk.off * w..(blk.off + blk.g) * w].fill(0.0);
+            }
+        }
+        if tasks.len() <= 1 || pool.threads() <= 1 {
+            let mut rhs_col = Vec::new();
+            for (b, cols) in &tasks {
+                let off = st.blocks[ns + *b].off;
+                match &self.large[*b] {
+                    BlockPrecond::SparseChol { keep, f, .. } => {
+                        let mut rhs =
+                            Mat::<f64>::from_fn(keep.len(), cols.len(), |i, j| r[(off + keep[i] as usize) * w + cols.start + j]);
+                        f.solve(&mut rhs);
+                        for (j, c) in cols.clone().enumerate() {
+                            let col = rhs.col_as_slice(j);
+                            for (&k, &v) in keep.iter().zip(col) {
+                                z[(off + k as usize) * w + c] = v;
+                            }
+                        }
+                    }
+                    BlockPrecond::BandChol { keep, f, .. } => {
+                        let mut rhs =
+                            Mat::<f64>::from_fn(keep.len(), cols.len(), |i, j| r[(off + keep[i] as usize) * w + cols.start + j]);
+                        f.solve_mat(&mut rhs, pool);
+                        for (j, c) in cols.clone().enumerate() {
+                            let col = rhs.col_as_slice(j);
+                            for (&k, &v) in keep.iter().zip(col) {
+                                z[(off + k as usize) * w + c] = v;
+                            }
+                        }
+                    }
+                    BlockPrecond::ApproxChol { keep, f, .. } => {
+                        rhs_col.resize(keep.len(), 0.0);
+                        let c = cols.start;
+                        for (d, &k) in rhs_col.iter_mut().zip(keep.iter()) {
+                            *d = r[(off + k as usize) * w + c];
+                        }
+                        let work = f.solve_into_pooled(&rhs_col[..keep.len()]);
+                        for (&k, &v) in keep.iter().zip(&work[..keep.len()]) {
+                            z[(off + k as usize) * w + c] = v;
+                        }
+                        f.push_buf(work);
+                    }
+                    BlockPrecond::Jacobi => unreachable!("Jacobi blocks have no solve task"),
+                }
+            }
             return;
         }
         enum TaskSol {
@@ -110,47 +196,45 @@ impl Precond {
                     f.solve(&mut rhs);
                     TaskSol::Mat(rhs)
                 }
-                BlockPrecond::ApproxChol { keep, f } => {
-                    let mut col: Vec<f64> = keep.iter().map(|&k| r[(off + k as usize) * w + cols.start]).collect();
-                    f.solve_col(&mut col);
-                    TaskSol::Col(col)
+                BlockPrecond::BandChol { keep, f, .. } => {
+                    let mut rhs =
+                        Mat::<f64>::from_fn(keep.len(), cols.len(), |i, j| r[(off + keep[i] as usize) * w + cols.start + j]);
+                    f.solve_mat(&mut rhs, pool);
+                    TaskSol::Mat(rhs)
+                }
+                BlockPrecond::ApproxChol { keep, f, .. } => {
+                    let mut col = f.pop_buf(keep.len());
+                    let c = cols.start;
+                    for (d, &k) in col.iter_mut().zip(keep.iter()) {
+                        *d = r[(off + k as usize) * w + c];
+                    }
+                    let work = f.solve_into_pooled(&col);
+                    f.push_buf(col);
+                    TaskSol::Col(work)
                 }
                 BlockPrecond::Jacobi => unreachable!("Jacobi blocks have no solve task"),
             }
         };
-        let sols: Vec<TaskSol> = if tasks.len() <= 1 || pool.threads() <= 1 {
-            tasks.iter().map(solve_one).collect()
-        } else {
-            pool.install(|| tasks.par_iter().map(solve_one).collect())
-        };
-        for (b, bp) in self.large.iter().enumerate() {
-            let (BlockPrecond::SparseChol { keep, .. } | BlockPrecond::ApproxChol { keep, .. }) = bp else { continue };
-            let blk = &st.blocks[ns + b];
-            if keep.len() < blk.g {
-                z[blk.off * w..(blk.off + blk.g) * w].fill(0.0);
-            }
-        }
-        for ((b, cols), sol) in tasks.iter().zip(&sols) {
-            let keep = match &self.large[*b] {
-                BlockPrecond::SparseChol { keep, .. } | BlockPrecond::ApproxChol { keep, .. } => keep,
-                BlockPrecond::Jacobi => unreachable!("Jacobi blocks have no solve task"),
-            };
+        let sols: Vec<TaskSol> = pool.install(|| tasks.par_iter().map(solve_one).collect());
+        for ((b, cols), sol) in tasks.into_iter().zip(sols) {
             let off = st.blocks[ns + b].off;
-            match sol {
-                TaskSol::Mat(rhs) => {
-                    for (j, c) in cols.clone().enumerate() {
+            match (&self.large[b], sol) {
+                (BlockPrecond::SparseChol { keep, .. } | BlockPrecond::BandChol { keep, .. }, TaskSol::Mat(rhs)) => {
+                    for (j, c) in cols.enumerate() {
                         let col = rhs.col_as_slice(j);
                         for (&k, &v) in keep.iter().zip(col) {
                             z[(off + k as usize) * w + c] = v;
                         }
                     }
                 }
-                TaskSol::Col(col) => {
+                (BlockPrecond::ApproxChol { keep, f, .. }, TaskSol::Col(work)) => {
                     let c = cols.start;
-                    for (&k, &v) in keep.iter().zip(col) {
+                    for (&k, &v) in keep.iter().zip(&work[..keep.len()]) {
                         z[(off + k as usize) * w + c] = v;
                     }
+                    f.push_buf(work);
                 }
+                _ => unreachable!("mismatched task solution"),
             }
         }
     }

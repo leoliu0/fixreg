@@ -952,3 +952,719 @@ fn b_reghdfe_ground_truth() {
         }
     }
 }
+
+#[test]
+fn ols_fe1_cluster_algebraic_fusion_matches_multiway_and_determinism() {
+    let mut rng = SplitMix64::new(99_111);
+    let n = 2_000usize;
+    let f0: Vec<f64> = (0..n).map(|i| (i / 10) as f64).collect();
+    let f1: Vec<f64> = (0..n).map(|_| (rng.next_u64() % 8) as f64).collect();
+    let f2: Vec<f64> = (0..n).map(|_| (rng.next_u64() % 40) as f64).collect();
+    let x1: Vec<f64> = (0..n).map(|i| (i as f64 * 0.013).sin() + 0.3 * (f2[i] % 11.0)).collect();
+    let x2: Vec<f64> = (0..n).map(|_| rng.next_f64() - 0.5).collect();
+    let x3_col: Vec<f64> = (0..n).map(|i| 2.0 * x1[i] - x2[i]).collect();
+    let w_cont: Vec<f64> = (0..n).map(|_| 0.4 + 2.0 * rng.next_f64()).collect();
+    let w_freq: Vec<f64> = (0..n).map(|_| (1 + (rng.next_u64() % 4)) as f64).collect();
+
+    let y_normal: Vec<f64> = (0..n)
+        .map(|i| 0.02 * f0[i] + 0.5 * f1[i] - 0.1 * f2[i] + 1.7 * x1[i] - 0.9 * x2[i] + 2.5 * (rng.next_f64() - 0.5))
+        .collect();
+    let y_exact: Vec<f64> = (0..n)
+        .map(|i| 0.02 * f0[i] + 0.5 * f1[i] - 0.1 * f2[i] + 1.7 * x1[i] - 0.9 * x2[i] + 1e-4 * (rng.next_f64() - 0.5))
+        .collect();
+
+    let cases: Vec<(&str, &[f64], Option<(&[f64], WeightKind)>, bool)> = vec![
+        ("unw_cons", &y_normal, None, false),
+        ("unw_nocons", &y_normal, None, true),
+        ("aw_cons", &y_normal, Some((&w_cont, WeightKind::Aweight)), false),
+        ("pw_nocons", &y_normal, Some((&w_cont, WeightKind::Pweight)), true),
+        ("fw_cons", &y_normal, Some((&w_freq, WeightKind::Fweight)), false),
+        ("near_exact_fallback", &y_exact, None, false),
+    ];
+
+    for (name, y, weights, noconstant) in cases {
+        let m = Model {
+            factors: vec![&f0, &f1, &f2],
+            slope_vars: Vec::new(),
+            absorb: vec![term(&[0], true, &[], false), term(&[1], true, &[], false), term(&[2], true, &[], false)],
+            y,
+            x: vec![&x1, &x2, &x3_col],
+            weights,
+            vce: Vce::Cluster(vec![vec![0]]),
+            singletons: true,
+            spec: Spec {
+                tol: 1e-12,
+                noconstant,
+                ..Spec::default()
+            },
+        };
+        let (_, res_dense) = run(&m, AbsorberKind::Dense, 1);
+        let (_, res_t1) = run(&m, AbsorberKind::Fast, 1);
+        let (_, res_t4) = run(&m, AbsorberKind::Fast, 4);
+
+        let (b_d, b_1, b_4) = (mat(&res_dense, "b"), mat(&res_t1, "b"), mat(&res_t4, "b"));
+        let (v_d, v_1, v_4) = (mat(&res_dense, "V"), mat(&res_t1, "V"), mat(&res_t4, "V"));
+        assert!(b_1.iter().zip(b_4).all(|(a, b)| a.to_bits() == b.to_bits()), "{name}: b determinism");
+        assert!(v_1.iter().zip(v_4).all(|(a, b)| a.to_bits() == b.to_bits()), "{name}: V determinism");
+        assert_vec(&format!("{name} b"), b_1, b_d, 1e-9);
+        assert_vec(&format!("{name} V"), v_1, v_d, 1e-8);
+    }
+}
+
+#[test]
+fn schur_gram_ols_shortcut_matches_exact_fallback_and_determinism() {
+    let mut rng = SplitMix64::new(0x5EED_2028);
+    let n = 16_000usize;
+    let f0: Vec<f64> = (0..n).map(|i| (i / 4) as f64).collect();
+    let f1: Vec<f64> = (0..n).map(|_| (rng.next_u64() % 4_200) as f64).collect();
+    let f2: Vec<f64> = (0..n).map(|_| (rng.next_u64() % 8) as f64).collect();
+    let f3: Vec<f64> = (0..n).map(|_| (rng.next_u64() % 500) as f64).collect();
+
+    // Include shifted levels (±1e4), absorbed column, and collinear column.
+    let x1: Vec<f64> = (0..n).map(|i| 1.0e4 + (i as f64 * 0.017).sin() + rng.next_f64()).collect();
+    let x2: Vec<f64> = (0..n).map(|_| -1.0e4 + rng.next_f64() * 2.0).collect();
+    let x3: Vec<f64> = (0..n).map(|i| 0.3 * f1[i].sin() + (rng.next_f64() - 0.5)).collect();
+    let x4: Vec<f64> = (0..n).map(|_| rng.next_f64() - 0.5).collect();
+    let x_abs: Vec<f64> = f1.iter().map(|&v| v * 0.25 + 3.0).collect();
+    let x_col: Vec<f64> = (0..n).map(|i| 1.5 * x1[i] - 0.7 * x2[i] + 5.0).collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| 1.0e4 + 0.01 * f0[i] + 0.2 * f1[i].cos() - 0.4 * f2[i] + 1.8 * x1[i] - 1.1 * x2[i] + 0.9 * x3[i] + (rng.next_f64() - 0.5))
+        .collect();
+
+    let fe_configs: Vec<(&str, Vec<&[f64]>, Vec<AbsorbTerm>)> = vec![
+        ("1fe", vec![&f0], vec![term(&[0], true, &[], false)]),
+        ("2fe", vec![&f0, &f2], vec![term(&[0], true, &[], false), term(&[1], true, &[], false)]),
+        (
+            "3fe_jacobi",
+            vec![&f0, &f3, &f2],
+            vec![term(&[0], true, &[], false), term(&[1], true, &[], false), term(&[2], true, &[], false)],
+        ),
+        (
+            "3fe_large",
+            vec![&f0, &f1, &f2],
+            vec![term(&[0], true, &[], false), term(&[1], true, &[], false), term(&[2], true, &[], false)],
+        ),
+        (
+            "4fe_multiblock",
+            vec![&f0, &f1, &f2, &f3],
+            vec![
+                term(&[0], true, &[], false),
+                term(&[1], true, &[], false),
+                term(&[2], true, &[], false),
+                term(&[3], true, &[], false),
+            ],
+        ),
+    ];
+
+    let x_sets: Vec<(&str, Vec<&[f64]>)> = vec![
+        ("k0_r1", Vec::new()),
+        ("k1_r2", vec![&x1]),
+        ("k2_r3_pad", vec![&x1, &x2]),
+        ("k4_r5_pad", vec![&x1, &x2, &x3, &x4]),
+        ("absorbed_fallback", vec![&x1, &x_abs]),
+        ("collinear_fallback", vec![&x1, &x2, &x_col]),
+    ];
+
+    for (fe_name, factors, absorb) in fe_configs {
+        for (x_name, x) in &x_sets {
+            let ref_spec = Spec { tol: 1e-10, want_resid: true, ..Spec::default() };
+            let schur_spec = Spec { tol: 1e-10, want_resid: false, ..Spec::default() };
+            let m_ref = Model {
+                factors: factors.clone(),
+                slope_vars: Vec::new(),
+                absorb: absorb.clone(),
+                y: &y,
+                x: x.clone(),
+                weights: None,
+                vce: Vce::Unadjusted,
+                singletons: true,
+                spec: ref_spec,
+            };
+            let (_, res_ref) = run(&m_ref, AbsorberKind::Fast, 1);
+            let (b_ref, v_ref) = (mat(&res_ref, "b"), mat(&res_ref, "V"));
+            if matches!(*x_name, "k1_r2" | "k2_r3_pad" | "k4_r5_pad") {
+                assert!(res_ref.status.iter().all(|&st| st == 0), "{fe_name}/{x_name}: expected STATUS_OK for all regressors, got {:?}", res_ref.status);
+                assert!(b_ref[0].abs() > 0.1, "{fe_name}/{x_name}: expected non-absorbed b[0], got {b_ref:?}");
+                assert!(v_ref[0] > 0.0 && v_ref[0].is_finite(), "{fe_name}/{x_name}: expected positive finite V[0]");
+            }
+
+            let mut det_b = Vec::new();
+            let mut det_v = Vec::new();
+            for &th in &[1usize, 4, 8, 16] {
+                let m_schur = Model {
+                    factors: factors.clone(),
+                    slope_vars: Vec::new(),
+                    absorb: absorb.clone(),
+                    y: &y,
+                    x: x.clone(),
+                    weights: None,
+                    vce: Vce::Unadjusted,
+                    singletons: true,
+                    spec: schur_spec.clone(),
+                };
+                let (_, res) = run(&m_schur, AbsorberKind::Fast, th);
+                let (b_s, v_s) = (mat(&res, "b"), mat(&res, "V"));
+                assert_vec(&format!("{fe_name}/{x_name} T={th} b"), b_s, b_ref, 1e-9);
+                assert_vec(&format!("{fe_name}/{x_name} T={th} V"), v_s, v_ref, 1e-8);
+                det_b.push(b_s.to_vec());
+                det_v.push(v_s.to_vec());
+            }
+            for t in 1..det_b.len() {
+                assert!(
+                    det_b[0].iter().zip(&det_b[t]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{fe_name}/{x_name}: b determinism at idx={t}"
+                );
+                assert!(
+                    det_v[0].iter().zip(&det_v[t]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{fe_name}/{x_name}: V determinism at idx={t}"
+                );
+            }
+        }
+    }
+
+    // Extreme-shift (1e7) band-graph PCG breakdown regression: Schur path must safely fall back and
+    // match `want_resid: true` bit-for-bit.
+    let mut rng_ext = SplitMix64::new(0x5EED_2028);
+    let n_ext = 8_000usize;
+    let f0_ext: Vec<f64> = (0..n_ext).map(|i| (i / 4) as f64).collect();
+    let f1_ext: Vec<f64> = (0..n_ext).map(|i| ((i * 7 + (rng_ext.next_u64() as usize % 5)) % 2_100) as f64).collect();
+    let f2_ext: Vec<f64> = (0..n_ext).map(|_| (rng_ext.next_u64() % 10) as f64).collect();
+    let y_ext: Vec<f64> = (0..n_ext).map(|i| 3.9e7 + 0.01 * f0_ext[i] + 0.2 * f1_ext[i].cos() - 0.4 * f2_ext[i] + (rng_ext.next_f64() - 0.5)).collect();
+    let absorb_ext = vec![term(&[0], true, &[], false), term(&[1], true, &[], false), term(&[2], true, &[], false)];
+    let m_ext_ref = Model {
+        factors: vec![&f0_ext, &f1_ext, &f2_ext],
+        slope_vars: Vec::new(),
+        absorb: absorb_ext.clone(),
+        y: &y_ext,
+        x: Vec::new(),
+        weights: None,
+        vce: Vce::Unadjusted,
+        singletons: true,
+        spec: Spec { tol: 1e-10, want_resid: true, ..Spec::default() },
+    };
+    let (_, ext_ref) = run(&m_ext_ref, AbsorberKind::Fast, 1);
+    let m_ext_schur = Model {
+        factors: vec![&f0_ext, &f1_ext, &f2_ext],
+        slope_vars: Vec::new(),
+        absorb: absorb_ext,
+        y: &y_ext,
+        x: Vec::new(),
+        weights: None,
+        vce: Vce::Unadjusted,
+        singletons: true,
+        spec: Spec { tol: 1e-10, want_resid: false, ..Spec::default() },
+    };
+    let (_, ext_schur) = run(&m_ext_schur, AbsorberKind::Fast, 1);
+    assert_eq!(mat(&ext_schur, "b").iter().map(|v| v.to_bits()).collect::<Vec<_>>(), mat(&ext_ref, "b").iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    assert_eq!(mat(&ext_schur, "V").iter().map(|v| v.to_bits()).collect::<Vec<_>>(), mat(&ext_ref, "V").iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+}
+
+#[test]
+fn ols_uncompacted_matches_compacted_and_deterministic() {
+    let mut rng = SplitMix64::new(0x5EED_3902);
+    let n_groups = 120usize;
+    let mut f0 = Vec::new();
+    let mut f1 = Vec::new();
+    let mut f2 = Vec::new();
+    let mut x1 = Vec::new();
+    let mut x2 = Vec::new();
+    let mut y_noisy = Vec::new();
+    let mut y_exact = Vec::new();
+
+    for g in 0..n_groups {
+        // Every 6th group is a singleton in f0 so `!session.all_kept()`.
+        let len = if g % 6 == 0 { 1 } else { 4 };
+        for r_idx in 0..len {
+            let a = g as f64;
+            let b = (r_idx * 3 + (g % 5)) as f64; // <= 13, distinct within segment g
+            let c = ((g * 7 + r_idx * 11) % 37) as f64;
+            f0.push(a);
+            f1.push(b);
+            f2.push(c);
+            let xv1 = (rng.next_f64() - 0.5) * 3.0 + 0.05 * b;
+            let xv2 = (rng.next_f64() - 0.5) * 2.0 + 0.03 * c;
+            let fe_part = 0.25 * a - 0.1 * b + 0.05 * c;
+            x1.push(xv1);
+            x2.push(xv2);
+            y_exact.push(2.0 * xv1 - 0.5 * xv2 + fe_part);
+            y_noisy.push(2.0 * xv1 - 0.5 * xv2 + fe_part + (rng.next_f64() - 0.5) * 0.8);
+        }
+    }
+    // Add one singleton specifically in f2 as well to test iterative singleton peel.
+    f0.push((n_groups / 2) as f64);
+    f1.push(14.0);
+    f2.push(999.0);
+    x1.push(1.25);
+    x2.push(-0.75);
+    let fe_extra = 0.25 * ((n_groups / 2) as f64) - 0.1 * 14.0 + 0.05 * 999.0;
+    y_exact.push(2.0 * 1.25 - 0.5 * (-0.75) + fe_extra);
+    y_noisy.push(2.0 * 1.25 - 0.5 * (-0.75) + fe_extra + 0.1);
+
+    let n = y_noisy.len();
+    let r = 3usize;
+    let absorb = vec![term(&[0], true, &[], false), term(&[1], true, &[], false), term(&[2], true, &[], false)];
+    let spec = Spec { tol: 1e-10, want_resid: false, ..Spec::default() };
+    let lay = Layout::ols(2);
+
+    for (label, y) in [("noisy", &y_noisy), ("exact_fit", &y_exact)] {
+        let mut full_rows = Vec::with_capacity(n * r);
+        for i in 0..n {
+            full_rows.push(y[i]);
+            full_rows.push(x1[i]);
+            full_rows.push(x2[i]);
+        }
+
+        let mut base_res: Option<EstResult> = None;
+        for &th in &[1usize, 4, 8] {
+            let ctx = Ctx::quiet(th);
+            let prep_c = Prep {
+                n,
+                factors: vec![FactorValues::Num(&f0), FactorValues::Num(&f1), FactorValues::Num(&f2)],
+                absorb: absorb.clone(),
+                slope_vars: Vec::new(),
+                weights: None,
+                weight_kind: WeightKind::None,
+                vce: Vce::Unadjusted,
+                drop_singletons: true,
+                family: Family::Gaussian,
+                y_for_sep: None,
+                sep_fe: false,
+            };
+            let prep_u = Prep {
+                n,
+                factors: vec![FactorValues::Num(&f0), FactorValues::Num(&f1), FactorValues::Num(&f2)],
+                absorb: absorb.clone(),
+                slope_vars: Vec::new(),
+                weights: None,
+                weight_kind: WeightKind::None,
+                vce: Vce::Unadjusted,
+                drop_singletons: true,
+                family: Family::Gaussian,
+                y_for_sep: None,
+                sep_fe: false,
+            };
+
+            let res_comp = fixreg_core::par::with_pool(th, |pool| -> Result<EstResult, fixreg_core::RfError> {
+                let mut sc = Session::prepare_with_in_pool(prep_c, &ctx, AbsorberKind::Fast, pool)?;
+                assert!(!sc.all_kept(), "{label}: expected dropped singletons");
+                let kept: Vec<usize> = sc.kept_index().iter().map(|&i| i as usize).collect();
+                let pick = |v: &[f64]| -> Vec<f64> { kept.iter().map(|&i| v[i]).collect() };
+                let py = pick(y);
+                let px1 = pick(&x1);
+                let px2 = pick(&x2);
+                let rows_c = sc.gather(&[&py, &px1, &px2], &ctx)?;
+                sc.ols_in_pool(rows_c, &lay, &spec, &ctx, pool)
+            })
+            .unwrap()
+            .unwrap();
+
+            let res_uncomp = fixreg_core::par::with_pool(th, |pool| -> Result<EstResult, fixreg_core::RfError> {
+                let mut su = Session::prepare_with_in_pool(prep_u, &ctx, AbsorberKind::Fast, pool)?;
+                assert!(su.can_ols_uncompacted(2, &spec), "{label} T={th}: expected can_ols_uncompacted == true");
+                su.ols_in_pool_uncompacted(full_rows.clone(), &lay, &spec, &ctx, pool)
+            })
+            .unwrap()
+            .unwrap();
+
+            for mname in ["b", "V"] {
+                assert_eq!(
+                    mat(&res_uncomp, mname).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    mat(&res_comp, mname).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{label} T={th} {mname} bit mismatch vs compacted"
+                );
+            }
+            for sname in ["rss", "tss", "r2", "df_a", "ic"] {
+                assert_eq!(
+                    scalar(&res_uncomp, sname).to_bits(),
+                    scalar(&res_comp, sname).to_bits(),
+                    "{label} T={th} {sname} bit mismatch vs compacted"
+                );
+            }
+            if let Some(prev) = &base_res {
+                for mname in ["b", "V"] {
+                    assert_eq!(
+                        mat(&res_uncomp, mname).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        mat(prev, mname).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "{label} T={th} {mname} bit mismatch vs T=1"
+                    );
+                }
+                for sname in ["rss", "tss", "r2", "df_a", "ic"] {
+                    assert_eq!(
+                        scalar(&res_uncomp, sname).to_bits(),
+                        scalar(prev, sname).to_bits(),
+                        "{label} T={th} {sname} bit mismatch vs T=1"
+                    );
+                }
+            } else {
+                base_res = Some(res_uncomp);
+            }
+        }
+    }
+}
+
+#[test]
+fn stream_pass_a_fe1_cluster_matches_ols_and_determinism() {
+    use fixreg_core::factor::{Codes, renumber_sorted_u32_in_place};
+    use fixreg_core::stats::ColStats;
+    use fixreg_core::{Pass1State, PreencodedFactor};
+
+    let n = 1_600usize;
+    let g0 = 200usize;
+    let gs = 7usize;
+    let gl = 40usize;
+    let mut rng = SplitMix64::new(987654);
+
+    let mut f0 = Vec::with_capacity(n);
+    let mut fs = Vec::with_capacity(n);
+    let mut fl = Vec::with_capacity(n);
+    for seg in 0..g0 {
+        for j in 0..8 {
+            f0.push(seg as u32);
+            // Reverse/shuffle within segment so `pi_is_identity` is false (`row order local`).
+            fs.push(((seg * 3 + (7 - j)) % gs) as u32);
+            fl.push(((seg * 5 + (j * 7) % 13) % gl) as u32);
+        }
+    }
+    let f0_f: Vec<f64> = f0.iter().map(|&v| v as f64).collect();
+    let fs_f: Vec<f64> = fs.iter().map(|&v| v as f64).collect();
+    let fl_f: Vec<f64> = fl.iter().map(|&v| v as f64).collect();
+    let a0: Vec<f64> = (0..g0).map(|_| rng.next_f64() - 0.5).collect();
+    let as_: Vec<f64> = (0..gs).map(|_| rng.next_f64() - 0.5).collect();
+    let al: Vec<f64> = (0..gl).map(|_| rng.next_f64() - 0.5).collect();
+
+    let mut y = Vec::with_capacity(n);
+    let mut x1 = Vec::with_capacity(n);
+    let mut x2 = Vec::with_capacity(n);
+    let mut x3 = Vec::with_capacity(n);
+    for i in 0..n {
+        let v1 = -50.0 + (rng.next_f64() - 0.5) * 3.0;
+        let v2 = 25.0 + (rng.next_f64() - 0.5) * 2.0;
+        let v3 = 12.0 + 0.3 * v1 + (rng.next_f64() - 0.5);
+        let err = (rng.next_f64() - 0.5) * 1.5;
+        let yi = 100.0 + a0[f0[i] as usize] + as_[fs[i] as usize] + al[fl[i] as usize] + 1.4 * v1 - 0.7 * v2 + 0.5 * v3 + err;
+        y.push(yi);
+        x1.push(v1);
+        x2.push(v2);
+        x3.push(v3);
+    }
+
+    let r = 4usize;
+    let lay = Layout::ols(3);
+    let spec = Spec { tol: 1e-10, maxiter: 500, ..Spec::default() };
+    let absorb = vec![term(&[0], true, &[], false), term(&[1], true, &[], false), term(&[2], true, &[], false)];
+    let vce = Vce::Cluster(vec![vec![0]]);
+
+    let mut raw_rows = Vec::with_capacity(n * r);
+    for i in 0..n {
+        raw_rows.extend_from_slice(&[y[i], x1[i], x2[i], x3[i]]);
+    }
+    let c0 = [raw_rows[0], raw_rows[1], raw_rows[2], raw_rows[3]];
+
+    let ctx1 = Ctx::quiet(1);
+    let prep_ref = Prep {
+        n,
+        factors: vec![FactorValues::Num(&f0_f), FactorValues::Num(&fs_f), FactorValues::Num(&fl_f)],
+        absorb: absorb.clone(),
+        slope_vars: Vec::new(),
+        weights: None,
+        weight_kind: WeightKind::None,
+        vce: vce.clone(),
+        drop_singletons: true,
+        family: Family::Gaussian,
+        y_for_sep: None,
+        sep_fe: false,
+    };
+    let res_ref = fixreg_core::par::with_pool(1, |pool| -> Result<EstResult, fixreg_core::RfError> {
+        let mut sess = Session::prepare_with_in_pool(prep_ref, &ctx1, AbsorberKind::Fast, pool)?;
+        assert!(sess.all_kept());
+        let order = sess.row_order().to_vec();
+        let mut ord_rows = vec![0.0; n * r];
+        for (dst, &src) in order.iter().enumerate() {
+            ord_rows[dst * r..(dst + 1) * r].copy_from_slice(&raw_rows[src as usize * r..(src as usize + 1) * r]);
+        }
+        sess.ols_in_pool(ord_rows, &lay, &spec, &ctx1, pool)
+    })
+    .unwrap()
+    .unwrap();
+
+    // Compute exact streaming Pass-A aggregates (`c0`-centered).
+    let mut sum_d = [0.0f64; 4];
+    let mut sum_d2 = [0.0f64; 4];
+    let mut sum_raw2 = [0.0f64; 4];
+    let mut wsum = [0.0f64; 4];
+    let mut b1sq = [0.0f64; 4];
+    let mut rhs = vec![0.0f64; (gs + gl) * r];
+    let mut shifted_rows = Vec::with_capacity(n * r);
+    for i in 0..n {
+        for j in 0..r {
+            let z = raw_rows[i * r + j];
+            let d = z - c0[j];
+            shifted_rows.push(d);
+            sum_d[j] += d;
+            sum_d2[j] += d * d;
+            sum_raw2[j] += z * z;
+            wsum[j] += z;
+        }
+    }
+    for s in 0..g0 {
+        let off = s * 8;
+        let mut seg_sum = [0.0f64; 4];
+        for p in 0..8 {
+            for j in 0..r {
+                seg_sum[j] += shifted_rows[(off + p) * r + j];
+            }
+        }
+        let seg_mean: [f64; 4] = std::array::from_fn(|j| seg_sum[j] / 8.0);
+        for j in 0..r {
+            let rb1 = seg_sum[j] + 8.0 * c0[j];
+            b1sq[j] += (rb1 * rb1) / 8.0;
+        }
+        for p in 0..8 {
+            let cs_i = fs[off + p] as usize;
+            let cl_i = gs + fl[off + p] as usize;
+            for j in 0..r {
+                let dz = shifted_rows[(off + p) * r + j] - seg_mean[j];
+                rhs[cs_i * r + j] += dz;
+                rhs[cl_i * r + j] += dz;
+            }
+        }
+    }
+    let nf = n as f64;
+    let wmean: Vec<f64> = (0..r).map(|j| c0[j] + sum_d[j] / nf).collect();
+    let wss: Vec<f64> = (0..r)
+        .map(|j| {
+            let delta = sum_d[j] / nf;
+            sum_d2[j] - nf * delta * delta
+        })
+        .collect();
+    let sd: Vec<f64> = wss.iter().map(|&m2| (m2 / (nf - 1.0)).sqrt().max(1e-3)).collect();
+    let cs = ColStats { sumsq: sum_raw2.to_vec(), sd, wmean, wss, wss_unc: sum_raw2.to_vec() };
+
+    let mut det = Vec::new();
+    for th in [1usize, 4] {
+        let ctx = Ctx::quiet(th);
+        let res = fixreg_core::par::with_pool(th, |pool| -> Result<EstResult, fixreg_core::RfError> {
+            let mut f0_c = f0.clone();
+            let g0_actual = renumber_sorted_u32_in_place(&mut f0_c, pool);
+            let pre = vec![
+                PreencodedFactor { codes: Codes { codes: f0_c, n: g0_actual }, is_sorted: true, pass1: Some(Pass1State::Clean) },
+                PreencodedFactor { codes: Codes { codes: fs.clone(), n: gs as u32 }, is_sorted: false, pass1: Some(Pass1State::Clean) },
+                PreencodedFactor { codes: Codes { codes: fl.clone(), n: gl as u32 }, is_sorted: false, pass1: Some(Pass1State::Clean) },
+            ];
+            let mut sess = Session::prepare_preencoded_in_pool(
+                n,
+                pre,
+                &absorb,
+                &[],
+                None,
+                WeightKind::None,
+                vce.clone(),
+                true,
+                Family::Gaussian,
+                None,
+                false,
+                &ctx,
+                AbsorberKind::Fast,
+                pool,
+            )?;
+            let ord_rows = if sess.row_order_is_identity() {
+                shifted_rows.clone()
+            } else {
+                let order = sess.row_order().to_vec();
+                let mut out = vec![0.0; n * r];
+                for (dst, &src) in order.iter().enumerate() {
+                    out[dst * r..(dst + 1) * r].copy_from_slice(&shifted_rows[src as usize * r..(src as usize + 1) * r]);
+                }
+                out
+            };
+            Ok(sess
+                .ols_in_pool_from_pass_a_fe1_cluster(rhs.clone(), sum_raw2.to_vec(), wsum.to_vec(), b1sq.to_vec(), ord_rows, cs.clone(), &lay, &spec, &ctx, pool)?
+                .expect("stream pass a fe1_cluster should succeed"))
+        })
+        .unwrap()
+        .unwrap();
+
+        for mname in ["b", "V"] {
+            let err = mat(&res, mname)
+                .iter()
+                .zip(mat(&res_ref, mname))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(err < 1e-11, "T={th} {mname} err={err}");
+        }
+        for sname in ["rss", "tss", "r2", "df_a", "df_r", "F"] {
+            let r_val = scalar(&res_ref, sname);
+            let err = (scalar(&res, sname) - r_val).abs();
+            let tol = 1e-11 * r_val.abs().max(1.0);
+            assert!(err <= tol, "T={th} {sname} err={err} ref={r_val}");
+        }
+        det.push(res);
+    }
+    for mname in ["b", "V"] {
+        assert_eq!(
+            mat(&det[0], mname).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            mat(&det[1], mname).iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+    for sname in ["rss", "tss", "r2", "df_a", "df_r", "F", "ic"] {
+        assert_eq!(scalar(&det[0], sname).to_bits(), scalar(&det[1], sname).to_bits());
+    }
+}
+
+#[test]
+fn ols_panel_eisenstat_large_expander_parity_and_determinism() {
+    let n_workers = 4_500usize;
+    let g_firm = 2_400usize;
+    let g_year = 8usize;
+    let g_occ = 24usize;
+    let r = 2usize;
+    let mut rng = SplitMix64::new(0xFA11_E15E_0420_0001);
+
+    let mut fu0 = Vec::with_capacity(n_workers * 6);
+    let mut fu_s = Vec::with_capacity(n_workers * 6);
+    let mut fu_l1 = Vec::with_capacity(n_workers * 6);
+    let mut fu_l2 = Vec::with_capacity(n_workers * 6);
+    let mut model = Vec::with_capacity(n_workers * 6 * r);
+    for w in 0..n_workers {
+        let len = if w < 3 { 1 } else { 4 + (w % 3) };
+        let is_stayer = w >= 3 && (w % 3 == 0);
+        let sf = (w % g_firm) as u32;
+        let so = (w % g_occ) as u32;
+        let (f1, f2, f3) = (
+            (rng.next_u64() as usize % (g_firm - 3)) as u32,
+            (rng.next_u64() as usize % (g_firm - 3)) as u32,
+            (rng.next_u64() as usize % (g_firm - 3)) as u32,
+        );
+        let (o1, o2) = (
+            (rng.next_u64() as usize % g_occ) as u32,
+            (rng.next_u64() as usize % g_occ) as u32,
+        );
+        let split = 1 + (w % (len - 1).max(1));
+        for t in 0..len {
+            fu0.push(w as u32);
+            let yr = ((w + t) % g_year) as u8;
+            fu_s.push(yr);
+            let firm = if w < 3 {
+                (g_firm - 1 - w) as u32
+            } else if is_stayer {
+                sf
+            } else if w % 5 == 0 && t + 1 == len {
+                f3
+            } else if t < split {
+                f1
+            } else {
+                f2
+            };
+            let occ = if is_stayer {
+                so
+            } else if t < split {
+                o1
+            } else {
+                o2
+            };
+            fu_l1.push(firm);
+            fu_l2.push(occ);
+            let x1 = ((rng.next_u64() % 1000) as f64) * 0.01 + 0.2 * (yr as f64);
+            let eps = ((rng.next_u64() % 1000) as f64 - 499.5) * 0.005;
+            let y = 0.5 + 0.01 * (w as f64) + 0.02 * (firm as f64) + 0.1 * (yr as f64) + 0.05 * (occ as f64) + 1.25 * x1 + eps;
+            model.push(y);
+            model.push(x1);
+        }
+    }
+    let n = fu0.len();
+    let f0_f64: Vec<f64> = fu0.iter().map(|&v| v as f64).collect();
+    let fs_f64: Vec<f64> = fu_s.iter().map(|&v| v as f64).collect();
+    let fl1_f64: Vec<f64> = fu_l1.iter().map(|&v| v as f64).collect();
+    let fl2_f64: Vec<f64> = fu_l2.iter().map(|&v| v as f64).collect();
+
+    let mut cnt_s = vec![0u32; g_year];
+    for &c in &fu_s { cnt_s[c as usize] += 1; }
+    let mut cnt_l1 = vec![0u32; g_firm];
+    for &c in &fu_l1 { cnt_l1[c as usize] += 1; }
+    let mut cnt_l2 = vec![0u32; g_occ];
+    for &c in &fu_l2 { cnt_l2[c as usize] += 1; }
+
+    let mut seg_off = Vec::new();
+    if n > 0 {
+        seg_off.push(0u32);
+        for i in 1..n {
+            if fu0[i] != fu0[i - 1] {
+                seg_off.push(i as u32);
+            }
+        }
+        seg_off.push(n as u32);
+    }
+
+    let spec = Spec { tol: 1e-10, maxiter: 500, ..Spec::default() };
+    let absorb = vec![
+        AbsorbTerm { factors: vec![0], intercept: true, slopes: vec![], save: false },
+        AbsorbTerm { factors: vec![1], intercept: true, slopes: vec![], save: false },
+        AbsorbTerm { factors: vec![2], intercept: true, slopes: vec![], save: false },
+        AbsorbTerm { factors: vec![3], intercept: true, slopes: vec![], save: false },
+    ];
+    let prep = Prep {
+        n,
+        factors: vec![FactorValues::Num(&f0_f64), FactorValues::Num(&fl1_f64), FactorValues::Num(&fs_f64), FactorValues::Num(&fl2_f64)],
+        absorb,
+        slope_vars: Vec::new(),
+        weights: None,
+        weight_kind: WeightKind::None,
+        vce: Vce::Unadjusted,
+        drop_singletons: true,
+        family: Family::Gaussian,
+        y_for_sep: None,
+        sep_fe: false,
+    };
+    let mut sess = Session::prepare_with(prep, &Ctx::quiet(1), AbsorberKind::Fast).unwrap();
+    let kept_idx: Vec<usize> = sess.kept_index().iter().map(|&i| i as usize).collect();
+    let cols_ref: Vec<Vec<f64>> = (0..r).map(|j| kept_idx.iter().map(|&i| model[i * r + j]).collect()).collect();
+    let col_slices: Vec<&[f64]> = cols_ref.iter().map(Vec::as_slice).collect();
+    let kept_rows = sess.gather(&col_slices, &Ctx::quiet(1)).unwrap();
+    let res_ref = sess.ols(kept_rows, &Layout::ols(1), &spec, &Ctx::quiet(1)).unwrap();
+
+    let roles = [
+        fixreg_core::ols_panel::PanelRole::Fe0,
+        fixreg_core::ols_panel::PanelRole::Large1,
+        fixreg_core::ols_panel::PanelRole::Small,
+        fixreg_core::ols_panel::PanelRole::Large2,
+    ];
+    let mut sols = Vec::new();
+    for th in [1usize, 4, 8] {
+        let out = fixreg_core::par::with_pool(th, |pool| {
+            fixreg_core::ols_panel::solve_panel_eisenstat(
+                n,
+                seg_off.clone(),
+                fu_s.clone(),
+                fu_l1.clone(),
+                Some(fu_l2.clone()),
+                cnt_s.clone(),
+                cnt_l1.clone(),
+                Some(cnt_l2.clone()),
+                true,
+                model.clone(),
+                r,
+                &roles,
+                true,
+                &spec,
+                2_000,
+                pool,
+                &Ctx::quiet(th),
+            )
+        })
+        .unwrap()
+        .unwrap()
+        .expect("large 4FE panel solve succeeds");
+        assert_eq!(out.n_kept, sess.n());
+        assert_eq!(out.num_singletons, sess.num_singletons());
+        assert_eq!(mat(&out.res, "dof_table"), mat(&res_ref, "dof_table"));
+        for mname in ["b", "V"] {
+            let err = mat(&out.res, mname).iter().zip(mat(&res_ref, mname)).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+            assert!(err < 1e-10, "T={th} {mname} err={err:e}");
+        }
+        sols.push(out.res);
+    }
+    for t in 1..sols.len() {
+        assert_eq!(mat(&sols[0], "b").iter().map(|v| v.to_bits()).collect::<Vec<_>>(), mat(&sols[t], "b").iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(mat(&sols[0], "V").iter().map(|v| v.to_bits()).collect::<Vec<_>>(), mat(&sols[t], "V").iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+}

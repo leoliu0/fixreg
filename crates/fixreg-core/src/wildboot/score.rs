@@ -805,6 +805,9 @@ fn restricted_glm_fit<'b, 'obj>(
             ml_ltol: None,
             ml_ll_const: 0.0,
             init_mean: false,
+            has_const: false,
+            want_coefs: false,
+            lean_poisson_robust: false,
         };
         let abs = absorber.ok_or_else(|| RfError::Internal("wildboot GLM restricted fit requires absorber when FEs exist".into()))?;
         let out = irls::irls(abs, &d, &mut mu, &mut eta, &cfg, pool, ctx)?;

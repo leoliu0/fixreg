@@ -374,11 +374,15 @@ fn ols_fit_in_pool(sess: &mut Session, rows: &mut [f64], nx: usize, opts: &OlsEn
     let r = 1 + nx;
     let has_terms = !sess.terms.is_empty();
     let has_const = !has_terms && opts.has_constant;
-    let w = Weights::new(sess.weight_kind, sess.weights.as_deref(), sess.absorber.row_order(), pool)?;
+    let w = if sess.weights.is_none() && sess.weight_kind == WeightKind::None {
+        Weights::unit(n)
+    } else {
+        Weights::new(sess.weight_kind, sess.weights.as_deref(), sess.absorber.row_order(), pool)?
+    };
     let big_n = w.n;
 
     let dof = if has_terms {
-        dof::estimate_dof(&sess.terms, &sess.clusters, n, &opts.dof, opts.want_groupvar, false, pool)
+        dof::estimate_dof_with_sorted(&sess.terms, Some(&sess.term_sorted), &sess.clusters, n, &opts.dof, opts.want_groupvar, false, pool)
     } else {
         dof::Dof {
             df_a: 0,

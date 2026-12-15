@@ -229,7 +229,7 @@ fn kept_columns(input: &FitInput, est: &Estimated, pool: &Pool) -> Result<Kept, 
     if est.ones || est.intercept {
         return Err(RfError::Internal("bias correction: unexpected intercept with fixed effects".into()));
     }
-    let kept = &est.session.kept_index;
+    let kept = est.session.kept_index();
     let at = |v: &[f64]| -> Result<Vec<f64>, RfError> { crate::vcov::to_row_order(v, kept, pool) };
     let xj: Vec<usize> = (0..est.nsent).filter(|&j| est.parts.status[j] == 0).collect();
     if xj.is_empty() {
@@ -430,7 +430,7 @@ fn correct(input: &FitInput, spec: &FitSpec, opts: &BiasOptions, which: WhichBia
     let deviance_uncorr = est.parts.deviance;
     let n_full = pre.len();
     let lf = match opts.normalization {
-        Normalization::Logitfe => Some(logitfe_ids(input, opts, &est.session.kept_index, pool)?),
+        Normalization::Logitfe => Some(logitfe_ids(input, opts, est.session.kept_index(), pool)?),
         Normalization::Alpaca => None,
     };
     let mut notes = Vec::new();
@@ -472,7 +472,7 @@ fn correct(input: &FitInput, spec: &FitSpec, opts: &BiasOptions, which: WhichBia
             };
             let jspec = JkSpec { variant: jo.variant, which, partitions: &jo.partitions, bytes_per_fit: fit_bytes(input, coef0.len()) };
             let full = SubFit { coef: coef0.clone(), ape: ape0.clone() };
-            let closure = SubFitter::new(input, spec, &kc.xj, &binary, pre, &est.session.kept_index, &full);
+            let closure = SubFitter::new(input, spec, &kc.xj, &binary, pre, est.session.kept_index(), &full);
             let out = bias::jackknife(&panel, &jspec, &full, |_, keep, fctx| closure.fit(keep, fctx), ctx)?;
             notes.extend(out.notes);
             let d = logit_data(&kc, &est.session.terms, est.session.weights.as_deref(), n_full);
@@ -726,7 +726,7 @@ fn apes_impl(input: &FitInput, spec: &FitSpec, at: ApeAt, opts: &ApeOptions, ret
             Some(m) => (m - n_full as f64) / (m - 1.0),
         };
         // Pre-drop rows: kept index and FE codes (sampling term), time order (logitfe).
-        let kept = &est.session.kept_index;
+        let kept = est.session.kept_index();
         let full_kept: Vec<u32> = if pre.len() <= CHUNK || pool.threads() <= 1 {
             let mut fk = Vec::with_capacity(pre.len());
             let mut p = 0usize;

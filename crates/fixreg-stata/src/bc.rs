@@ -303,7 +303,9 @@ pub fn run(bk: &BcKeys, stored: &mut Stored, res: &mut EstResult, parts: &GlmPar
     let first_bc = nx + 1 + usize::from(call.has_offset);
     let m = first_bc + bk.nbc;
     let vars: Vec<i32> = (1..=m as i32).collect();
-    let blk = io::read_rows(&vars, &stored.obs, ctx.threads, call.parallel)?;
+    let obs_vec = stored.obs.to_vec();
+    let blk = io::read_rows(&vars, &obs_vec, ctx.threads, call.parallel)?;
+    drop(obs_vec);
     if blk.iter().any(|v| v.is_nan()) {
         return Err(RfError::Code(416, "fixreg: missing values in estimation variables of the sample".into()));
     }
@@ -326,7 +328,7 @@ pub fn run(bk: &BcKeys, stored: &mut Stored, res: &mut EstResult, parts: &GlmPar
         pre_kept[r] = k as u32;
     }
     let coef: Vec<f64> = kept_x.iter().map(|&j| parts.coef[j]).collect();
-    let fe_codes: Vec<(Vec<u32>, usize)> = s.terms().iter().map(|t| (t.codes.clone(), t.g)).collect();
+    let fe_codes: Vec<(Vec<u32>, usize)> = s.terms().iter().map(|t| ((*t.codes).clone(), t.g)).collect();
     let d = LogitData {
         y: &y,
         weights: None,

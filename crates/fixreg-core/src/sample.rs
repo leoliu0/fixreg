@@ -22,6 +22,26 @@ pub struct SepRule<'a> {
     pub family: Family,
 }
 
+/// Separation outcome input for [`drop_singletons_with_sep_input`]: either full depvar values or
+/// pre-encoded 1-byte sign flags (`0` zero, `1` positive, `2` negative). Pre-encoded flags require
+/// `fw.is_none()` and no `2` when `family == Family::Poisson`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SepInput<'a> {
+    Values(SepRule<'a>),
+    Flags { flags: &'a [u8], family: Family },
+}
+
+/// Optional summary of term pass 1 computed during fused reading/factorization on all-alive data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pass1State {
+    /// Every observation in pass 1 survives (0 singletons and 0 fe-separated).
+    Clean,
+    /// Precomputed pass-1 per-level verdict (`0` keep, `1` singleton, `2` fe-separated).
+    Verdict(Vec<u8>),
+    /// Pass 1 has drops, and the term must be scanned to attribute exact counts.
+    HasDrop,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DropCounts {
     /// Observations dropped because their FE group had count 1.
@@ -49,26 +69,328 @@ pub fn drop_singletons(
     singletons: bool,
     pool: &Pool,
 ) -> DropCounts {
+    drop_singletons_fast(terms, None, alive, fw, sep, singletons, pool)
+}
+
+/// Faster [`drop_singletons`] accepting optional `sorted_hints` (one bool per term) and packing
+/// nonzero indicators into a compact bitset fused with negative-`y` scanning.
+pub(crate) fn drop_singletons_fast(
+    terms: &[TermCodes],
+    sorted_hints: Option<&[bool]>,
+    alive: &mut [bool],
+    fw: Option<&[f64]>,
+    sep: Option<SepRule>,
+    singletons: bool,
+    pool: &Pool,
+) -> DropCounts {
+    drop_singletons_with_sep_input(terms, sorted_hints, alive, fw, sep.map(SepInput::Values), singletons, pool).0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_flags_nz_avx2(flags: &[u8], out: &mut [u64]) {
+    use std::arch::x86_64::*;
+
+    let n = flags.len();
+    let full = n / 64;
+    debug_assert!(out.len() >= n.div_ceil(64));
+    let fp = flags.as_ptr();
+    let op = out.as_mut_ptr();
+    // SAFETY: `full * 64 <= n == flags.len()` and `out.len() >= n.div_ceil(64)`.
+    unsafe {
+        let z = _mm256_setzero_si256();
+        for wi in 0..full {
+            let p = fp.add(wi * 64);
+            let v0 = _mm256_loadu_si256(p.cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(p.add(32).cast::<__m256i>());
+            let m0 = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, z)) as u32);
+            let m1 = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, z)) as u32);
+            *op.add(wi) = u64::from(m0) | (u64::from(m1) << 32);
+        }
+        let rem = n - full * 64;
+        if rem > 0 {
+            let mut w = 0u64;
+            for b in 0..rem {
+                w |= u64::from(*fp.add(full * 64 + b) != 0) << b;
+            }
+            *op.add(full) = w;
+        }
+    }
+}
+
+fn build_sep_state<'a>(
+    fw: Option<&[f64]>,
+    sep: Option<SepInput<'a>>,
+    pool: &Pool,
+) -> (bool, Option<(Family, Vec<u64>)>, Option<SepRule<'a>>) {
+    match (fw, sep) {
+        (Some(_), Some(SepInput::Flags { .. })) => unreachable!("SepInput::Flags requires fw.is_none()"),
+        (Some(_), Some(SepInput::Values(rule))) => (true, None, Some(rule)),
+        (Some(_), None) => (true, None, None),
+        (None, None) => (false, None, None),
+        (None, Some(SepInput::Flags { flags, family })) => {
+            if family == Family::Poisson {
+                debug_assert!(!flags.contains(&2));
+            }
+            let n = flags.len();
+            let nwords = n.div_ceil(64);
+            let mut y_nz = vec![0u64; nwords];
+            debug_assert_eq!(CHUNK % 64, 0);
+            if n > 0 {
+                #[cfg(target_arch = "x86_64")]
+                let avx2 = crate::par::has_avx2_fma();
+                if n <= CHUNK || pool.threads() <= 1 {
+                    #[cfg(target_arch = "x86_64")]
+                    if avx2 {
+                        // SAFETY: AVX2 verified and `y_nz.len() == n.div_ceil(64)`.
+                        unsafe { pack_flags_nz_avx2(flags, &mut y_nz) };
+                    } else {
+                        for (wi, fc) in flags.chunks(64).enumerate() {
+                            let mut w = 0u64;
+                            for (b, &f) in fc.iter().enumerate() {
+                                w |= u64::from(f != 0) << b;
+                            }
+                            y_nz[wi] = w;
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    for (wi, fc) in flags.chunks(64).enumerate() {
+                        let mut w = 0u64;
+                        for (b, &f) in fc.iter().enumerate() {
+                            w |= u64::from(f != 0) << b;
+                        }
+                        y_nz[wi] = w;
+                    }
+                } else {
+                    let words_per_chunk = CHUNK / 64;
+                    pool.install(|| {
+                        flags
+                            .par_chunks(CHUNK)
+                            .zip(y_nz.par_chunks_mut(words_per_chunk))
+                            .for_each(|(fc, wc)| {
+                                #[cfg(target_arch = "x86_64")]
+                                if avx2 {
+                                    // SAFETY: AVX2 verified and `wc.len() >= fc.len().div_ceil(64)`.
+                                    unsafe { pack_flags_nz_avx2(fc, wc) };
+                                    return;
+                                }
+                                for (wi, sub) in fc.chunks(64).enumerate() {
+                                    let mut w = 0u64;
+                                    for (b, &f) in sub.iter().enumerate() {
+                                        w |= u64::from(f != 0) << b;
+                                    }
+                                    wc[wi] = w;
+                                }
+                            });
+                    });
+                }
+            }
+            (false, Some((family, y_nz)), None)
+        }
+        (None, Some(SepInput::Values(rule))) => {
+            let n = rule.y.len();
+            let nwords = n.div_ceil(64);
+            let mut y_nz = vec![0u64; nwords];
+            debug_assert_eq!(CHUNK % 64, 0);
+            let check_neg = rule.family == Family::Poisson;
+            let any_neg = if n == 0 {
+                false
+            } else if n <= CHUNK || pool.threads() <= 1 {
+                let mut neg = false;
+                for (wi, yc) in rule.y.chunks(64).enumerate() {
+                    let mut w = 0u64;
+                    for (b, &v) in yc.iter().enumerate() {
+                        if check_neg {
+                            neg |= !(v >= 0.0);
+                        }
+                        w |= u64::from(v != 0.0) << b;
+                    }
+                    y_nz[wi] = w;
+                }
+                neg
+            } else {
+                let words_per_chunk = CHUNK / 64;
+                pool.install(|| {
+                    rule.y
+                        .par_chunks(CHUNK)
+                        .zip(y_nz.par_chunks_mut(words_per_chunk))
+                        .map(|(yc, wc)| {
+                            let mut neg = false;
+                            for (wi, sub) in yc.chunks(64).enumerate() {
+                                let mut w = 0u64;
+                                for (b, &v) in sub.iter().enumerate() {
+                                    if check_neg {
+                                        neg |= !(v >= 0.0);
+                                    }
+                                    w |= u64::from(v != 0.0) << b;
+                                }
+                                wc[wi] = w;
+                            }
+                            neg
+                        })
+                        .reduce(|| false, |a, b| a | b)
+                })
+            };
+            if check_neg && any_neg {
+                (true, None, Some(rule))
+            } else {
+                (false, Some((rule.family, y_nz)), None)
+            }
+        }
+    }
+}
+
+/// [`drop_singletons_fast`] generalized over [`SepInput`] so unweighted callers can pass 1-byte
+/// `y_sep` flags directly without materializing an `f64` depvar slice. Also returns
+/// `levels_intact[q] == true` when term `q` was scanned after the final drop and every level
+/// `0..terms[q].g` still has count > 0.
+pub(crate) fn drop_singletons_with_sep_input(
+    terms: &[TermCodes],
+    sorted_hints: Option<&[bool]>,
+    alive: &mut [bool],
+    fw: Option<&[f64]>,
+    sep: Option<SepInput>,
+    singletons: bool,
+    pool: &Pool,
+) -> (DropCounts, Vec<bool>) {
     let mut out = DropCounts::default();
     let nterms = terms.len();
+    let mut levels_intact = vec![false; nterms];
     if nterms == 0 || (!singletons && sep.is_none()) {
-        return out;
+        return (out, levels_intact);
     }
-    // Integer counting is exact unless fweights or a Poisson depvar with negative values make
-    // the group sums genuinely real-valued.
-    let serial = fw.is_some()
-        || sep.is_some_and(|r| r.family == Family::Poisson && r.y.iter().any(|v| !(*v >= 0.0)));
+    let (serial, sep_bits, sep_serial) = build_sep_state(fw, sep, pool);
+    let sorted_flags: Vec<bool> = match sorted_hints {
+        Some(h) => {
+            debug_assert_eq!(h.len(), nterms);
+            for (idx, t) in terms.iter().enumerate() {
+                debug_assert!(!h[idx] || is_non_decreasing(t.codes, pool));
+            }
+            h.to_vec()
+        }
+        None => terms.iter().map(|t| is_non_decreasing(t.codes, pool)).collect(),
+    };
+    let sep_ref = sep_bits.as_ref().map(|(fam, bits)| (*fam, bits.as_slice()));
     let mut remaining = nterms;
     let mut i = 0usize;
     while remaining > 0 {
-        let t = terms[i % nterms];
+        let idx = i % nterms;
+        let t = terms[idx];
         i += 1;
-        let (s, f) = if serial { pass_serial(t, alive, fw, sep, singletons) } else { pass_parallel(t, alive, sep, singletons, pool) };
+        let (s, f, intact) = if serial {
+            let (s, f) = pass_serial(t, alive, fw, sep_serial, singletons);
+            (s, f, false)
+        } else {
+            pass_parallel(t, sorted_flags[idx], alive, sep_ref, singletons, pool)
+        };
         out.singletons += s;
         out.fe_separated += f;
-        remaining = if s + f > 0 { nterms - 1 } else { remaining - 1 };
+        if s + f > 0 {
+            levels_intact.fill(false);
+            remaining = nterms - 1;
+        } else {
+            levels_intact[idx] = intact;
+            remaining -= 1;
+        }
     }
-    out
+    (out, levels_intact)
+}
+
+/// Like [`drop_singletons_with_sep_input`], skipping `alive` allocation when every term's
+/// precomputed pass-1 state is [`Pass1State::Clean`]. Once any term drops observations,
+/// subsequent terms run normal parallel/cascading passes so drop attribution matches `reghdfe`.
+/// Also returns `levels_intact[q] == true` whenever term `q` was verified dense after the last drop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drop_singletons_preencoded(
+    terms: &[TermCodes],
+    sorted_hints: &[bool],
+    pass1: &[Option<Pass1State>],
+    n: usize,
+    fw: Option<&[f64]>,
+    sep: Option<SepInput>,
+    singletons: bool,
+    pool: &Pool,
+) -> (DropCounts, Option<Vec<bool>>, Vec<bool>) {
+    let nterms = terms.len();
+    debug_assert_eq!(sorted_hints.len(), nterms);
+    debug_assert_eq!(pass1.len(), nterms);
+    let mut levels_intact = vec![false; nterms];
+    if nterms == 0 || (!singletons && sep.is_none()) {
+        return (DropCounts::default(), None, levels_intact);
+    }
+    let (serial, sep_bits, sep_serial) = build_sep_state(fw, sep, pool);
+    if serial {
+        let mut alive = vec![true; n];
+        let mut out = DropCounts::default();
+        let mut remaining = nterms;
+        let mut i = 0usize;
+        while remaining > 0 {
+            let idx = i % nterms;
+            let (s, f) = pass_serial(terms[idx], &mut alive, fw, sep_serial, singletons);
+            i += 1;
+            out.singletons += s;
+            out.fe_separated += f;
+            remaining = if s + f > 0 { nterms - 1 } else { remaining - 1 };
+        }
+        let dropped = (out.singletons + out.fe_separated > 0).then_some(alive);
+        return (out, dropped, levels_intact);
+    }
+    for (idx, t) in terms.iter().enumerate() {
+        debug_assert!(!sorted_hints[idx] || is_non_decreasing(t.codes, pool));
+    }
+    let sep_ref = sep_bits.as_ref().map(|(fam, bits)| (*fam, bits.as_slice()));
+    let mut alive_opt: Option<Vec<bool>> = None;
+    let mut out = DropCounts::default();
+    let mut first_drop_at = None;
+    for q in 0..nterms {
+        match &pass1[q] {
+            Some(Pass1State::Clean) => continue,
+            Some(Pass1State::Verdict(verdict)) => {
+                if verdict.iter().all(|&v| v == 0) {
+                    continue;
+                }
+                let al = alive_opt.get_or_insert_with(|| vec![true; n]);
+                let (s, f) = apply_verdict(terms[q].codes, verdict, al, pool);
+                out.singletons += s;
+                out.fe_separated += f;
+                if s + f > 0 {
+                    first_drop_at = Some(q);
+                    break;
+                }
+            }
+            Some(Pass1State::HasDrop) | None => {
+                let al = alive_opt.get_or_insert_with(|| vec![true; n]);
+                let (s, f, _) = pass_parallel(terms[q], sorted_hints[q], al, sep_ref, singletons, pool);
+                out.singletons += s;
+                out.fe_separated += f;
+                if s + f > 0 {
+                    first_drop_at = Some(q);
+                    break;
+                }
+            }
+        }
+    }
+    let Some(q0) = first_drop_at else {
+        return (DropCounts::default(), None, levels_intact);
+    };
+    let mut alive = alive_opt.expect("allocated on first drop");
+    let mut remaining = nterms - 1;
+    let mut i = q0 + 1;
+    while remaining > 0 {
+        let idx = i % nterms;
+        i += 1;
+        let (s, f, intact) = pass_parallel(terms[idx], sorted_hints[idx], &mut alive, sep_ref, singletons, pool);
+        out.singletons += s;
+        out.fe_separated += f;
+        if s + f > 0 {
+            levels_intact.fill(false);
+            remaining = nterms - 1;
+        } else {
+            levels_intact[idx] = intact;
+            remaining -= 1;
+        }
+    }
+    (out, Some(alive), levels_intact)
 }
 
 fn separated(family: Family, ysum: f64, count: f64) -> bool {
@@ -79,103 +401,569 @@ fn separated(family: Family, ysum: f64, count: f64) -> bool {
     }
 }
 
-/// Adds the alive observations of `r` (and, with `sep`, those with a nonzero outcome at
-/// `t.g + level`) into `h`.
-fn count_range(h: &mut [u32], t: TermCodes, alive: &[bool], sep: Option<SepRule>, r: Range<usize>) {
-    let (codes, al) = (&t.codes[r.clone()], &alive[r.clone()]);
-    match sep {
+/// Adds the alive observations of `r` (and, with `sep_bits`, those with a nonzero outcome bitset
+/// at `t.g + level`) into `h`.
+fn count_range(h: &mut [u32], t: TermCodes, alive: &[bool], sep_bits: Option<(Family, &[u64])>, r: Range<usize>) {
+    let r_start = r.start;
+    let codes = &t.codes[r.clone()];
+    let al = &alive[r];
+    let len = codes.len();
+    if len == 0 {
+        return;
+    }
+    let g = t.g;
+    let c_ptr = codes.as_ptr();
+    let al_ptr = al.as_ptr();
+    let h_ptr = h.as_mut_ptr();
+    let do_pref = g >= 16_384;
+    match sep_bits {
         None => {
-            for (&c, &a) in codes.iter().zip(al) {
-                h[c as usize] += u32::from(a);
+            assert!(h.len() >= g);
+            let mut k = 0usize;
+            while k + 64 <= len {
+                // SAFETY: `k + 64 <= len == al.len() == codes.len()`, `bool` is `0u8 | 1u8`.
+                let (all_alive, any_alive) = unsafe {
+                    let ap = al_ptr.add(k).cast::<u64>();
+                    let w0 = ap.read_unaligned();
+                    let w1 = ap.add(1).read_unaligned();
+                    let w2 = ap.add(2).read_unaligned();
+                    let w3 = ap.add(3).read_unaligned();
+                    let w4 = ap.add(4).read_unaligned();
+                    let w5 = ap.add(5).read_unaligned();
+                    let w6 = ap.add(6).read_unaligned();
+                    let w7 = ap.add(7).read_unaligned();
+                    (
+                        (w0 & w1 & w2 & w3 & w4 & w5 & w6 & w7) == 0x0101_0101_0101_0101u64,
+                        (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) != 0,
+                    )
+                };
+                if all_alive {
+                    for b in 0..64 {
+                        let idx = k + b;
+                        #[cfg(target_arch = "x86_64")]
+                        if do_pref && idx + 12 < len {
+                            // SAFETY: `idx + 12 < len`, `cn < g <= h.len()` checked.
+                            unsafe {
+                                let cn = *c_ptr.add(idx + 12) as usize;
+                                if cn < g {
+                                    std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                                        h_ptr.add(cn).cast::<i8>(),
+                                    );
+                                }
+                            }
+                        }
+                        let c = unsafe { *c_ptr.add(idx) as usize };
+                        assert!(c < g);
+                        // SAFETY: `c < g <= h.len()`.
+                        unsafe { *h_ptr.add(c) += 1 };
+                    }
+                } else if any_alive {
+                    for b in 0..64 {
+                        let idx = k + b;
+                        // SAFETY: `idx < len`.
+                        if unsafe { *al_ptr.add(idx) } {
+                            let c = unsafe { *c_ptr.add(idx) as usize };
+                            assert!(c < g);
+                            unsafe { *h_ptr.add(c) += 1 };
+                        }
+                    }
+                }
+                k += 64;
+            }
+            while k < len {
+                if al[k] {
+                    h[codes[k] as usize] += 1;
+                }
+                k += 1;
             }
         }
-        Some(rule) => {
-            for ((&c, &a), &y) in codes.iter().zip(al).zip(&rule.y[r]) {
-                if a {
-                    h[c as usize] += 1;
-                    h[t.g + c as usize] += u32::from(y != 0.0);
+        Some((_, y_nz)) => {
+            // Interleaved `[count_0, pos_0, count_1, pos_1, ...]` so count and pos share one 8-byte slot / cache line.
+            assert!(h.len() >= 2 * g);
+            assert!(((r_start + len - 1) >> 6) < y_nz.len());
+            let y_ptr = y_nz.as_ptr();
+            let mut k = 0usize;
+
+            macro_rules! bump_pair {
+                ($c:expr, $bit:expr) => {{
+                    let cc: usize = $c;
+                    assert!(cc < g);
+                    // SAFETY: `cc < g` => `2 * cc + 1 < 2 * g <= h.len()`.
+                    unsafe {
+                        #[cfg(target_endian = "little")]
+                        {
+                            let p = h_ptr.add(cc * 2).cast::<u64>();
+                            let inc = 1u64 | (($bit as u64) << 32);
+                            p.write_unaligned(p.read_unaligned().wrapping_add(inc));
+                        }
+                        #[cfg(not(target_endian = "little"))]
+                        {
+                            *h_ptr.add(cc * 2) += 1;
+                            *h_ptr.add(cc * 2 + 1) += $bit as u32;
+                        }
+                    }
+                }};
+            }
+
+            // Unaligned head up to the first 64-obs word boundary.
+            let head_rem = (64 - (r_start & 63)) & 63;
+            let head_end = head_rem.min(len);
+            if head_end > 0 {
+                // SAFETY: `(r_start >> 6) < y_nz.len()`.
+                let yw = unsafe { *y_ptr.add(r_start >> 6) };
+                while k < head_end {
+                    if unsafe { *al_ptr.add(k) } {
+                        let c = unsafe { *c_ptr.add(k) as usize };
+                        let bit = (yw >> ((r_start + k) & 63)) & 1;
+                        bump_pair!(c, bit);
+                    }
+                    k += 1;
+                }
+            }
+
+            // Aligned 64-obs words: load `y_nz` once per 64 obs, fast-path all-alive / all-dead chunks.
+            while k + 64 <= len {
+                let w_idx = (r_start + k) >> 6;
+                // SAFETY: `w_idx <= ((r_start + len - 1) >> 6) < y_nz.len()`.
+                let yw = unsafe { *y_ptr.add(w_idx) };
+                let (all_alive, any_alive) = unsafe {
+                    let ap = al_ptr.add(k).cast::<u64>();
+                    let w0 = ap.read_unaligned();
+                    let w1 = ap.add(1).read_unaligned();
+                    let w2 = ap.add(2).read_unaligned();
+                    let w3 = ap.add(3).read_unaligned();
+                    let w4 = ap.add(4).read_unaligned();
+                    let w5 = ap.add(5).read_unaligned();
+                    let w6 = ap.add(6).read_unaligned();
+                    let w7 = ap.add(7).read_unaligned();
+                    (
+                        (w0 & w1 & w2 & w3 & w4 & w5 & w6 & w7) == 0x0101_0101_0101_0101u64,
+                        (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) != 0,
+                    )
+                };
+                if all_alive {
+                    if yw == 0 {
+                        for b in 0..64 {
+                            let idx = k + b;
+                            #[cfg(target_arch = "x86_64")]
+                            if do_pref && idx + 12 < len {
+                                unsafe {
+                                    let cn = *c_ptr.add(idx + 12) as usize;
+                                    if cn < g {
+                                        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                                            h_ptr.add(cn * 2).cast::<i8>(),
+                                        );
+                                    }
+                                }
+                            }
+                            let c = unsafe { *c_ptr.add(idx) as usize };
+                            assert!(c < g);
+                            unsafe { *h_ptr.add(c * 2) += 1 };
+                        }
+                    } else {
+                        let mut bits = yw;
+                        #[cfg(target_arch = "x86_64")]
+                        if do_pref && k + 76 <= len {
+                            let mut b = 0usize;
+                            while b < 64 {
+                                let idx = k + b;
+                                // SAFETY: `idx + 15 < len`, `cn < g <= h.len() / 2` checked before prefetch.
+                                unsafe {
+                                    let p0 = *c_ptr.add(idx + 12) as usize;
+                                    let p1 = *c_ptr.add(idx + 13) as usize;
+                                    let p2 = *c_ptr.add(idx + 14) as usize;
+                                    let p3 = *c_ptr.add(idx + 15) as usize;
+                                    if p0 < g {
+                                        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(h_ptr.add(p0 * 2).cast::<i8>());
+                                    }
+                                    if p1 < g {
+                                        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(h_ptr.add(p1 * 2).cast::<i8>());
+                                    }
+                                    if p2 < g {
+                                        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(h_ptr.add(p2 * 2).cast::<i8>());
+                                    }
+                                    if p3 < g {
+                                        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(h_ptr.add(p3 * 2).cast::<i8>());
+                                    }
+                                }
+                                let c0 = unsafe { *c_ptr.add(idx) as usize };
+                                bump_pair!(c0, bits & 1);
+                                bits >>= 1;
+                                let c1 = unsafe { *c_ptr.add(idx + 1) as usize };
+                                bump_pair!(c1, bits & 1);
+                                bits >>= 1;
+                                let c2 = unsafe { *c_ptr.add(idx + 2) as usize };
+                                bump_pair!(c2, bits & 1);
+                                bits >>= 1;
+                                let c3 = unsafe { *c_ptr.add(idx + 3) as usize };
+                                bump_pair!(c3, bits & 1);
+                                bits >>= 1;
+                                b += 4;
+                            }
+                        } else {
+                            for b in 0..64 {
+                                let idx = k + b;
+                                let c = unsafe { *c_ptr.add(idx) as usize };
+                                bump_pair!(c, bits & 1);
+                                bits >>= 1;
+                            }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        for b in 0..64 {
+                            let idx = k + b;
+                            let c = unsafe { *c_ptr.add(idx) as usize };
+                            bump_pair!(c, bits & 1);
+                            bits >>= 1;
+                        }
+                    }
+                } else if any_alive {
+                    let mut bits = yw;
+                    for b in 0..64 {
+                        let idx = k + b;
+                        if unsafe { *al_ptr.add(idx) } {
+                            let c = unsafe { *c_ptr.add(idx) as usize };
+                            bump_pair!(c, bits & 1);
+                        }
+                        bits >>= 1;
+                    }
+                }
+                k += 64;
+            }
+
+            // Final tail (< 64 obs, all in the last `y_nz` word).
+            if k < len {
+                let yw = unsafe { *y_ptr.add((r_start + k) >> 6) };
+                while k < len {
+                    if unsafe { *al_ptr.add(k) } {
+                        let c = unsafe { *c_ptr.add(k) as usize };
+                        let bit = (yw >> ((r_start + k) & 63)) & 1;
+                        bump_pair!(c, bit);
+                    }
+                    k += 1;
                 }
             }
         }
     }
+}
+
+/// Per-level counts of alive observations and of those with a nonzero outcome. Either a single
+/// flat pooled buffer (`count` in `..g`, optional `pos` in `g..width`) or separate vectors from
+/// the atomic fallback.
+enum HistBuf {
+    Pooled(Vec<u32>),
+    Separate(Vec<u32>, Vec<u32>),
 }
 
 /// Per-level counts of alive observations and of those with a nonzero outcome. The counts are
 /// exact integers, so any split gives the same result: one histogram per part (a part per
 /// thread while the histograms stay within 2n counters), summed; atomic counters when that
 /// would leave most threads idle.
-fn level_counts(t: TermCodes, alive: &[bool], sep: Option<SepRule>, pool: &Pool) -> (Vec<u32>, Vec<u32>) {
+fn level_counts(t: TermCodes, alive: &[bool], sep_bits: Option<(Family, &[u64])>, pool: &Pool) -> HistBuf {
     let n = t.codes.len();
-    let with_y = sep.is_some();
+    let with_y = sep_bits.is_some();
     let width = if with_y { 2 * t.g } else { t.g };
     let nt = pool.threads().min(n.div_ceil(CHUNK)).max(1);
     let parts = nt.min(2 * n / width.max(1)).max(1);
     if 2 * parts >= nt {
-        let mut h = vec![0u32; parts * width];
+        let mut h = match crate::par::take_u32_uninit(parts * width) {
+            Ok(mut raw) => {
+                if parts * width > CHUNK && pool.threads() > 1 {
+                    let ch = crate::par::chunk_for(parts * width, pool.threads(), CHUNK);
+                    pool.install(|| raw.par_chunks_mut(ch).for_each(|c| c.fill(std::mem::MaybeUninit::new(0))));
+                } else {
+                    raw.fill(std::mem::MaybeUninit::new(0));
+                }
+                // SAFETY: every element of `0..parts * width` was zeroed above.
+                unsafe { crate::par::assume_init(raw) }
+            }
+            Err(_) => vec![0u32; parts * width],
+        };
         if parts == 1 {
-            count_range(&mut h, t, alive, sep, 0..n);
+            count_range(&mut h, t, alive, sep_bits, 0..n);
         } else {
             pool.install(|| {
-                h.par_chunks_mut(width).enumerate().for_each(|(j, h)| count_range(h, t, alive, sep, j * n / parts..(j + 1) * n / parts))
+                h.par_chunks_mut(width).enumerate().for_each(|(j, h)| count_range(h, t, alive, sep_bits, j * n / parts..(j + 1) * n / parts))
             });
             let (first, rest) = h.split_at_mut(width);
             const KC: usize = 4096;
-            pool.install(|| {
-                first.par_chunks_mut(KC).enumerate().for_each(|(r, o)| {
-                    for j in 0..parts - 1 {
-                        let src = &rest[j * width + r * KC..][..o.len()];
-                        o.iter_mut().zip(src).for_each(|(x, y)| *x += y);
-                    }
-                })
-            });
+            if width <= KC || pool.threads() <= 1 {
+                for j in 0..parts - 1 {
+                    let src = &rest[j * width..][..width];
+                    first.iter_mut().zip(src).for_each(|(x, y)| *x += y);
+                }
+            } else {
+                let kc = crate::par::chunk_for(width, pool.threads(), KC);
+                pool.install(|| {
+                    first.par_chunks_mut(kc).enumerate().for_each(|(r, o)| {
+                        for j in 0..parts - 1 {
+                            let src = &rest[j * width + r * kc..][..o.len()];
+                            o.iter_mut().zip(src).for_each(|(x, y)| *x += y);
+                        }
+                    })
+                });
+            }
             h.truncate(width);
         }
-        let pos = if with_y { h[t.g..].to_vec() } else { Vec::new() };
-        h.truncate(t.g);
-        return (h, pos);
+        return HistBuf::Pooled(h);
     }
     let count: Vec<AtomicU32> = (0..t.g).map(|_| AtomicU32::new(0)).collect();
     let pos: Vec<AtomicU32> = if with_y { (0..t.g).map(|_| AtomicU32::new(0)).collect() } else { Vec::new() };
+    let y_nz = sep_bits.map_or(&[][..], |(_, bits)| bits);
+    if pool.threads() <= 1 || t.codes.len() <= CHUNK {
+        for (obs, (&c, &a)) in t.codes.iter().zip(alive).enumerate() {
+            if a {
+                count[c as usize].fetch_add(1, Ordering::Relaxed);
+                if with_y && ((y_nz[obs >> 6] >> (obs & 63)) & 1) != 0 {
+                    pos[c as usize].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    } else {
+        let ch = crate::par::chunk_for(t.codes.len(), pool.threads(), CHUNK);
+        pool.install(|| {
+            t.codes.par_chunks(ch).zip(alive.par_chunks(ch)).enumerate().for_each(|(ci, (codes, al))| {
+                let base = ci * ch;
+                for (k, (&c, &a)) in codes.iter().zip(al).enumerate() {
+                    if a {
+                        count[c as usize].fetch_add(1, Ordering::Relaxed);
+                        if with_y {
+                            let obs = base + k;
+                            if ((y_nz[obs >> 6] >> (obs & 63)) & 1) != 0 {
+                                pos[c as usize].fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            })
+        });
+    }
+    HistBuf::Separate(count.into_iter().map(AtomicU32::into_inner).collect(), pos.into_iter().map(AtomicU32::into_inner).collect())
+}
+
+fn is_non_decreasing(codes: &[u32], pool: &Pool) -> bool {
+    if codes.len() <= 1 {
+        return true;
+    }
+    if !codes[..codes.len().min(256)].windows(2).all(|w| w[0] <= w[1]) {
+        return false;
+    }
+    if codes.len() <= CHUNK || pool.threads() <= 1 {
+        return codes[255.min(codes.len() - 1)..].windows(2).all(|w| w[0] <= w[1]);
+    }
+    let ch = crate::par::chunk_for(codes.len(), pool.threads(), CHUNK);
+    let nc = crate::par::n_chunks(codes.len(), ch);
     pool.install(|| {
-        t.codes.par_chunks(CHUNK).zip(alive.par_chunks(CHUNK)).enumerate().for_each(|(ci, (codes, al))| {
-            let base = ci * CHUNK;
-            for (k, (&c, &a)) in codes.iter().zip(al).enumerate() {
-                if a {
-                    count[c as usize].fetch_add(1, Ordering::Relaxed);
-                    if sep.is_some_and(|rule| rule.y[base + k] != 0.0) {
-                        pos[c as usize].fetch_add(1, Ordering::Relaxed);
+        (0..nc).into_par_iter().all(|c| {
+            let r = crate::par::chunk_range(c, codes.len(), ch);
+            (r.start == 0 || codes[r.start - 1] <= codes[r.start]) && codes[r].windows(2).all(|w| w[0] <= w[1])
+        })
+    })
+}
+
+fn split_ranges<'a>(mut s: &'a mut [bool], bounds: &[usize]) -> Vec<(Range<usize>, &'a mut [bool])> {
+    let mut out = Vec::with_capacity(bounds.len().saturating_sub(1));
+    for w in bounds.windows(2) {
+        let (head, tail) = s.split_at_mut(w[1] - w[0]);
+        s = tail;
+        out.push((w[0]..w[1], head));
+    }
+    out
+}
+
+fn pass_parallel(t: TermCodes, is_sorted: bool, alive: &mut [bool], sep_bits: Option<(Family, &[u64])>, singletons: bool, pool: &Pool) -> (u64, u64, bool) {
+    let n = t.codes.len();
+    if n == 0 {
+        return (0, 0, false);
+    }
+    if is_sorted {
+        let p = if n <= CHUNK || pool.threads() <= 1 { 1 } else { pool.threads().min(n.div_ceil(CHUNK)).max(1) };
+        let mut bounds = Vec::with_capacity(p + 1);
+        bounds.push(0usize);
+        for i in 1..p {
+            let prev = *bounds.last().expect("bounds seeded with 0");
+            let mut cut = (i * n / p).max(prev);
+            while cut > 0 && cut < n && t.codes[cut] == t.codes[cut - 1] {
+                cut += 1;
+            }
+            if cut > prev && cut < n {
+                bounds.push(cut);
+            }
+        }
+        if *bounds.last().expect("bounds seeded with 0") < n {
+            bounds.push(n);
+        }
+        let run_chunk = |(r, al): (Range<usize>, &mut [bool])| -> (u64, u64) {
+            let r_start = r.start;
+            let codes = &t.codes[r];
+            let len = codes.len();
+            let mut s_drop = 0u64;
+            let mut f_drop = 0u64;
+            let mut idx = 0usize;
+            match sep_bits {
+                None => {
+                    while idx < len {
+                        let c = codes[idx];
+                        let start = idx;
+                        idx += 1;
+                        while idx < len && codes[idx] == c {
+                            idx += 1;
+                        }
+                        if singletons {
+                            let mut cnt = 0u32;
+                            let mut first_alive = 0usize;
+                            for (k, &a) in al[start..idx].iter().enumerate() {
+                                if a {
+                                    cnt += 1;
+                                    if cnt == 1 {
+                                        first_alive = start + k;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            if cnt == 1 {
+                                al[first_alive] = false;
+                                s_drop += 1;
+                            }
+                        }
+                    }
+                }
+                Some((family, y_nz)) => {
+                    while idx < len {
+                        let c = codes[idx];
+                        let start = idx;
+                        idx += 1;
+                        while idx < len && codes[idx] == c {
+                            idx += 1;
+                        }
+                        let mut cnt = 0u32;
+                        let mut pos = 0u32;
+                        for (m, &a) in (start..idx).zip(&al[start..idx]) {
+                            if a {
+                                cnt += 1;
+                                let obs = r_start + m;
+                                pos += ((y_nz[obs >> 6] >> (obs & 63)) & 1) as u32;
+                            }
+                        }
+                        if cnt > 0 {
+                            if singletons && cnt == 1 {
+                                for a in &mut al[start..idx] {
+                                    if *a {
+                                        *a = false;
+                                        s_drop += 1;
+                                    }
+                                }
+                            } else if separated(family, f64::from(pos), f64::from(cnt)) {
+                                for a in &mut al[start..idx] {
+                                    if *a {
+                                        *a = false;
+                                        f_drop += 1;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
-        })
-    });
-    (count.into_iter().map(AtomicU32::into_inner).collect(), pos.into_iter().map(AtomicU32::into_inner).collect())
+            (s_drop, f_drop)
+        };
+        let pieces = split_ranges(alive, &bounds);
+        let parts: Vec<(u64, u64)> = if bounds.len() <= 2 || pool.threads() <= 1 {
+            pieces.into_iter().map(run_chunk).collect()
+        } else {
+            pool.install(|| pieces.into_par_iter().map(run_chunk).collect())
+        };
+        let (sd, fd) = parts.into_iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        return (sd, fd, false);
+    }
+
+    let hist = level_counts(t, alive, sep_bits, pool);
+    // Verdict per level: 0 keep, 1 singleton, 2 separated. Also track whether all `0..t.g` levels survive.
+    let mut all_present = true;
+    let verdict: Vec<u8> = match &hist {
+        HistBuf::Pooled(h) => {
+            if let Some((family, _)) = sep_bits {
+                (0..t.g)
+                    .map(|g| {
+                        let k = h[g * 2];
+                        if k == 0 {
+                            all_present = false;
+                            0
+                        } else if singletons && k == 1 {
+                            1
+                        } else if separated(family, f64::from(h[g * 2 + 1]), f64::from(k)) {
+                            2
+                        } else {
+                            0
+                        }
+                    })
+                    .collect()
+            } else {
+                (0..t.g)
+                    .map(|g| {
+                        let k = h[g];
+                        if k == 0 {
+                            all_present = false;
+                            0
+                        } else if singletons && k == 1 {
+                            1
+                        } else {
+                            0
+                        }
+                    })
+                    .collect()
+            }
+        }
+        HistBuf::Separate(count, pos) => (0..t.g)
+            .map(|g| {
+                let k = count[g];
+                if k == 0 {
+                    all_present = false;
+                    0
+                } else if singletons && k == 1 {
+                    1
+                } else if sep_bits.is_some_and(|(family, _)| separated(family, f64::from(pos[g]), f64::from(k))) {
+                    2
+                } else {
+                    0
+                }
+            })
+            .collect(),
+    };
+    if let HistBuf::Pooled(h) = hist {
+        crate::par::recycle_u32(h);
+    }
+    if verdict.iter().all(|v| *v == 0) {
+        return (0, 0, all_present);
+    }
+    let (sd, fd) = apply_verdict(t.codes, &verdict, alive, pool);
+    (sd, fd, false)
 }
 
-fn pass_parallel(t: TermCodes, alive: &mut [bool], sep: Option<SepRule>, singletons: bool, pool: &Pool) -> (u64, u64) {
-    let (count, pos) = level_counts(t, alive, sep, pool);
-    // Verdict per level: 0 keep, 1 singleton, 2 separated.
-    let verdict: Vec<u8> = (0..t.g)
-        .map(|g| {
-            let k = count[g];
-            if k == 0 {
-                0
-            } else if singletons && k == 1 {
-                1
-            } else if sep.is_some_and(|rule| separated(rule.family, f64::from(pos[g]), f64::from(k))) {
-                2
-            } else {
-                0
+fn apply_verdict(codes: &[u32], verdict: &[u8], alive: &mut [bool], pool: &Pool) -> (u64, u64) {
+    if alive.len() <= CHUNK || pool.threads() <= 1 {
+        let (mut s, mut f) = (0u64, 0u64);
+        for (a, &c) in alive.iter_mut().zip(codes) {
+            if *a {
+                match verdict[c as usize] {
+                    1 => {
+                        *a = false;
+                        s += 1;
+                    }
+                    2 => {
+                        *a = false;
+                        f += 1;
+                    }
+                    _ => {}
+                }
             }
-        })
-        .collect();
-    if verdict.iter().all(|v| *v == 0) {
-        return (0, 0);
+        }
+        return (s, f);
     }
     let parts: Vec<(u64, u64)> = pool.install(|| {
         alive
             .par_chunks_mut(CHUNK)
-            .zip(t.codes.par_chunks(CHUNK))
+            .zip(codes.par_chunks(CHUNK))
             .map(|(al, codes)| {
                 let (mut s, mut f) = (0u64, 0u64);
                 for (a, &c) in al.iter_mut().zip(codes) {
@@ -262,5 +1050,133 @@ mod tests {
             }
         })
         .unwrap();
+    }
+
+    #[test]
+    fn drop_singletons_fast_sorted_hints_and_ynz_bitset_matches_serial() {
+        let mut rng = SplitMix64::new(0x5A_491E_28);
+        let n = 140_000usize; // > 2 * CHUNK to exercise parallel boundaries
+        let mut sorted_a = Vec::with_capacity(n);
+        let mut g_a = 0u32;
+        while sorted_a.len() < n {
+            let run = (rng.next_u64() % 5) as usize + 1;
+            for _ in 0..run.min(n - sorted_a.len()) {
+                sorted_a.push(g_a);
+            }
+            g_a += 1;
+        }
+        let g_b = 4_000usize;
+        let b: Vec<u32> = (0..n).map(|_| (rng.next_u64() % g_b as u64) as u32).collect();
+        let y_nonneg: Vec<f64> = (0..n).map(|i| if i % 7 == 0 { 0.0 } else { ((rng.next_u64() % 4) + 1) as f64 }).collect();
+        let mut y_neg = y_nonneg.clone();
+        y_neg[n - 101] = -0.5;
+        let ones = vec![1.0; n];
+        let terms = [TermCodes { codes: &sorted_a, g: g_a as usize }, TermCodes { codes: &b, g: g_b }];
+
+        for (y_tag, y_ref) in [("nonneg", &y_nonneg), ("neg", &y_neg)] {
+            for sep_fam in [None, Some(Family::Poisson), Some(Family::Logit)] {
+                for singletons in [true, false] {
+                    let rule = sep_fam.map(|family| SepRule { y: y_ref, family });
+                    let mut al_ser = vec![true; n];
+                    let cnt_ser = with_pool(1, |pool| drop_singletons(&terms, &mut al_ser, Some(&ones), rule, singletons, pool)).unwrap();
+
+                    let mut det_cnt = Vec::new();
+                    let mut det_al = Vec::new();
+                    for th in [1usize, 4, 8, 16] {
+                        let mut al = vec![true; n];
+                        let cnt = with_pool(th, |pool| drop_singletons_fast(&terms, Some(&[true, false]), &mut al, None, rule, singletons, pool)).unwrap();
+                        assert_eq!(cnt, cnt_ser, "{y_tag}/{sep_fam:?}/sing={singletons} T={th} count");
+                        assert_eq!(al, al_ser, "{y_tag}/{sep_fam:?}/sing={singletons} T={th} alive");
+                        det_cnt.push(cnt);
+                        det_al.push(al);
+                    }
+                    assert!(det_cnt.windows(2).all(|w| w[0] == w[1]));
+                    assert!(det_al.windows(2).all(|w| w[0] == w[1]));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn pack_flags_nz_avx2_matches_scalar_all_lengths() {
+        if !crate::par::has_avx2_fma() {
+            return;
+        }
+        let mut rng = SplitMix64::new(0x144_CAFE_BABE);
+        for len in [0usize, 1, 7, 31, 32, 33, 63, 64, 65, 127, 128, 129, 513] {
+            let flags: Vec<u8> = (0..len).map(|_| match rng.next_u64() % 4 { 0 => 0, 1 => 1, 2 => 2, _ => 255 }).collect();
+            let mut got = vec![0u64; len.div_ceil(64)];
+            let mut exp = vec![0u64; len.div_ceil(64)];
+            for (wi, fc) in flags.chunks(64).enumerate() {
+                let mut w = 0u64;
+                for (b, &f) in fc.iter().enumerate() {
+                    w |= u64::from(f != 0) << b;
+                }
+                exp[wi] = w;
+            }
+            unsafe { pack_flags_nz_avx2(&flags, &mut got) };
+            assert_eq!(got, exp, "pack_flags_nz_avx2 mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn p149_levels_intact_and_restrict_known_dense_exact() {
+        let mut rng = SplitMix64::new(0x149_BEEF_CAFE);
+        let n = 20_000usize;
+        let g0 = 2_000usize;
+        let g1 = 10usize;
+        let g2 = 200usize;
+        let c0: Vec<u32> = (0..n).map(|i| (i / 10) as u32).collect();
+        let c1: Vec<u32> = (0..n).map(|i| (i % g1) as u32).collect();
+        let mut c2: Vec<u32> = (0..n).map(|_| (rng.next_u64() % g2 as u64) as u32).collect();
+        let mut y: Vec<f64> = (0..n).map(|i| if i < 100 || i % 9 == 0 { 0.0 } else { 1.0 + (i % 5) as f64 }).collect();
+        for drop_c2_level in [false, true] {
+            if drop_c2_level {
+                for i in 100..n {
+                    if c2[i] == (g2 - 1) as u32 {
+                        c2[i] = 0;
+                    }
+                }
+                c2[0] = (g2 - 1) as u32;
+                y[0] = 0.0;
+            }
+            let terms = [
+                TermCodes { codes: &c0, g: g0 },
+                TermCodes { codes: &c1, g: g1 },
+                TermCodes { codes: &c2, g: g2 },
+            ];
+            for th in [1usize, 4usize] {
+                let mut alive = vec![true; n];
+                let (cnt, intact) = with_pool(th, |pool| {
+                    drop_singletons_with_sep_input(
+                        &terms,
+                        Some(&[true, false, false]),
+                        &mut alive,
+                        None,
+                        Some(SepInput::Values(SepRule { y: &y, family: Family::Poisson })),
+                        true,
+                        pool,
+                    )
+                })
+                .unwrap();
+                assert!(cnt.fe_separated >= 100);
+                assert!(!intact[0], "sorted term 0 dropped levels");
+                assert!(intact[1], "all 10 levels of term 1 survive");
+                assert_eq!(intact[2], !drop_c2_level, "intact[2] drop_c2_level={drop_c2_level}");
+                let kept: Vec<u32> = alive.iter().enumerate().filter_map(|(i, &a)| a.then_some(i as u32)).collect();
+                with_pool(th, |pool| {
+                    let ref_c1 = crate::factor::restrict(&crate::factor::Codes { codes: c1.clone(), n: g1 as u32 }, &kept, pool).unwrap();
+                    let fast_c1 = crate::factor::restrict_known_dense(&crate::factor::Codes { codes: c1.clone(), n: g1 as u32 }, &kept, pool).unwrap();
+                    assert_eq!(fast_c1, ref_c1);
+                    if intact[2] {
+                        let ref_c2 = crate::factor::restrict(&crate::factor::Codes { codes: c2.clone(), n: g2 as u32 }, &kept, pool).unwrap();
+                        let fast_c2 = crate::factor::restrict_known_dense(&crate::factor::Codes { codes: c2.clone(), n: g2 as u32 }, &kept, pool).unwrap();
+                        assert_eq!(fast_c2, ref_c2);
+                    }
+                })
+                .unwrap();
+            }
+        }
     }
 }

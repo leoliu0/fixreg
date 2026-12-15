@@ -2,6 +2,8 @@
 //! LDL^T with AMD ordering, on the unit-diagonal scaled Laplacian, with the same dynamic
 //! regularization (grounding of null directions) as the dense block.
 
+use std::sync::Mutex;
+
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::perm::PermRef;
 use faer::sparse::linalg::amd;
@@ -23,6 +25,9 @@ pub struct SparseChol {
     scale: Vec<f64>,
     symbolic: SymbolicCholesky<u32>,
     values: Vec<f64>,
+    signs: Vec<i8>,
+    factor_buf: Option<(usize, MemBuffer)>,
+    solve_bufs: Mutex<Vec<(usize, MemBuffer)>>,
 }
 
 /// Multiply-adds below which the numeric factorization runs sequentially: faer's parallel
@@ -63,7 +68,7 @@ fn lower_scaled(a: &Csr, pool: &Pool) -> Result<(Vec<u32>, Vec<u32>, Vec<f64>, V
     let total = acc as usize;
     let mut row_idx = alloc_uninit::<u32>(total)?;
     let mut vals = alloc_uninit::<f64>(total)?;
-    if total <= CHUNK || pool.threads() <= 1 || n < 512 {
+    if total <= 100_000 || pool.threads() <= 1 || n < 512 {
         for i in 0..n {
             let (s, a1) = (lo_start[i], a.ptr[i + 1] as usize);
             let dst = col_ptr[i] as usize;
@@ -74,7 +79,7 @@ fn lower_scaled(a: &Csr, pool: &Pool) -> Result<(Vec<u32>, Vec<u32>, Vec<f64>, V
             }
         }
     } else {
-        let step = 512;
+        let step = n.div_ceil(pool.threads()).max(512);
         let chunks: Vec<usize> = (0..=n.div_ceil(step)).map(|c| (c * step).min(n)).collect();
         let bounds: Vec<usize> = chunks.iter().map(|&i| col_ptr[i] as usize).collect();
         let rp = split_bounds(&mut row_idx, &bounds);
@@ -246,7 +251,7 @@ impl SparseChol {
             let base = col_ptr[last];
             let cp: Vec<u32> = col_ptr[last..=n].iter().map(|&p| p - base).collect();
             let tail = &row_idx[base as usize..];
-            let ri: Vec<u32> = if tail.len() <= CHUNK || pool.threads() <= 1 {
+            let ri: Vec<u32> = if tail.len() <= 1_000_000 || pool.threads() <= 1 {
                 tail.iter().map(|&r| r - last as u32).collect()
             } else {
                 pool.install(|| tail.par_iter().with_min_len(CHUNK).map(|&r| r - last as u32).collect())
@@ -283,7 +288,19 @@ impl SparseChol {
             factorize_symbolic_cholesky(sym, Side::Lower, ordering, CholeskySymbolicParams::default())
         };
         let Ok(symbolic) = symbolic else { return AnalyzeResult::Failed };
-        AnalyzeResult::Ok(SparseChol { col_ptr, row_idx, scale, symbolic, values: Vec::new() }, vals)
+        AnalyzeResult::Ok(
+            SparseChol {
+                col_ptr,
+                row_idx,
+                scale,
+                symbolic,
+                values: Vec::new(),
+                signs: Vec::new(),
+                factor_buf: None,
+                solve_bufs: Mutex::new(Vec::new()),
+            },
+            vals,
+        )
     }
 
     /// Numeric factorization of the analyzed pattern with the values from [`SparseChol::analyze`].
@@ -314,6 +331,11 @@ impl SparseChol {
         }
     }
 
+    /// Lower-triangle pattern `(col_ptr, row_idx)` of the scaled factorization.
+    pub fn pattern(&self) -> (&[u32], &[u32]) {
+        (&self.col_ptr, &self.row_idx)
+    }
+
     /// Numeric refactorization for a matrix with the same pattern (GLM weight updates).
     /// Returns `false` when the pattern differs (caller rebuilds).
     pub fn refactor(&mut self, a: &Csr, pool: &Pool) -> Result<bool, RfError> {
@@ -325,30 +347,45 @@ impl SparseChol {
         self.numeric(&vals, pool)
     }
 
+    /// Numeric refactorization directly from pre-scaled lower-triangle values matching [`Self::pattern`].
+    pub fn refactor_scaled(&mut self, scale: Vec<f64>, vals: &[f64], pool: &Pool) -> Result<bool, RfError> {
+        if scale.len() != self.scale.len() || vals.len() != self.row_idx.len() {
+            return Ok(false);
+        }
+        self.scale = scale;
+        self.numeric(vals, pool)
+    }
+
     fn numeric(&mut self, vals: &[f64], pool: &Pool) -> Result<bool, RfError> {
         let n = self.scale.len();
         let len_val = self.symbolic.len_val();
         let p = par(pool, self.flops());
         if self.values.len() != len_val {
-            self.values = crate::par::alloc_par(len_val, 0.0, pool)?;
+            self.values = if matches!(p, Par::Seq) {
+                crate::par::alloc_vec(len_val, 0.0)?
+            } else {
+                crate::par::alloc_par(len_val, 0.0, pool)?
+            };
         }
-        let values = &mut self.values;
-        let signs = vec![1i8; n];
-        let reg = regularization(&signs);
-        let ok = if matches!(p, Par::Seq) {
-            let sym = SymbolicSparseColMatRef::<u32>::new_checked(n, n, &self.col_ptr, None, &self.row_idx);
-            let a = SparseColMatRef::new(sym, vals);
-            let mut buf = MemBuffer::try_new(self.symbolic.factorize_numeric_ldlt_scratch::<f64>(p, Default::default())).map_err(|_| RfError::OutOfMemory)?;
-            self.symbolic.factorize_numeric_ldlt(values, a, Side::Lower, reg, p, MemStack::new(&mut buf), Default::default()).is_ok()
-        } else {
-            let scratch = self.symbolic.factorize_numeric_ldlt_scratch::<f64>(p, Default::default());
-            let mut buf = MemBuffer::try_new(scratch).map_err(|_| RfError::OutOfMemory)?;
-            pool.install(|| {
-                let sym = SymbolicSparseColMatRef::<u32>::new_checked(n, n, &self.col_ptr, None, &self.row_idx);
-                let a = SparseColMatRef::new(sym, vals);
-                self.symbolic.factorize_numeric_ldlt(values, a, Side::Lower, reg, p, MemStack::new(&mut buf), Default::default()).is_ok()
-            })
+        if self.signs.len() != n {
+            self.signs = vec![1i8; n];
+        }
+        let reg = regularization(&self.signs);
+        let p_threads = if matches!(p, Par::Seq) { 1 } else { pool.threads() };
+        let mut buf = match self.factor_buf.take() {
+            Some((nt, buf)) if nt == p_threads => buf,
+            _ => MemBuffer::try_new(self.symbolic.factorize_numeric_ldlt_scratch::<f64>(p, Default::default())).map_err(|_| RfError::OutOfMemory)?,
         };
+        let sym = SymbolicSparseColMatRef::<u32>::new_checked(n, n, &self.col_ptr, None, &self.row_idx);
+        let a = SparseColMatRef::new(sym, vals);
+        let ok = if matches!(p, Par::Seq) {
+            self.symbolic.factorize_numeric_ldlt(&mut self.values, a, Side::Lower, reg, p, MemStack::new(&mut buf), Default::default()).is_ok()
+        } else {
+            let symbolic = &self.symbolic;
+            let values = &mut self.values;
+            pool.install(|| symbolic.factorize_numeric_ldlt(values, a, Side::Lower, reg, p, MemStack::new(&mut buf), Default::default()).is_ok())
+        };
+        self.factor_buf = Some((p_threads, buf));
         Ok(ok)
     }
 
@@ -363,8 +400,15 @@ impl SparseChol {
                 *v *= s;
             }
         }
-        let mut buf = MemBuffer::new(self.symbolic.solve_in_place_scratch::<f64>(w, Par::Seq));
+        let mut buf = {
+            let mut bufs = self.solve_bufs.lock().expect("sparse-chol solve buffer mutex");
+            bufs.iter()
+                .position(|(bw, _)| *bw == w)
+                .map(|pos| bufs.swap_remove(pos).1)
+        }
+        .unwrap_or_else(|| MemBuffer::new(self.symbolic.solve_in_place_scratch::<f64>(w, Par::Seq)));
         LdltRef::new(&self.symbolic, &self.values).solve_in_place_with_conj(Conj::No, rhs.as_mut(), Par::Seq, MemStack::new(&mut buf));
+        self.solve_bufs.lock().expect("sparse-chol solve buffer mutex").push((w, buf));
         for j in 0..w {
             for (v, &s) in rhs.col_as_slice_mut(j).iter_mut().zip(&self.scale) {
                 *v *= s;

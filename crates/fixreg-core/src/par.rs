@@ -10,11 +10,12 @@
 //! - On Linux, a pool with one worker per physical core keeps each worker on its own core
 //!   (the `cores` module).
 
-use std::mem::MaybeUninit;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ops::Range;
 #[cfg(target_arch = "x86_64")]
 use std::sync::atomic::AtomicU8;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use rayon::prelude::*;
 
@@ -23,24 +24,46 @@ use crate::error::RfError;
 /// Fixed reduction/scatter chunk size (rows or cells).
 pub const CHUNK: usize = 16_384;
 
-/// A live scoped worker pool. Every worker is joined when [`with_pool`] returns.
-pub struct Pool<'a> {
-    pool: &'a rayon::ThreadPool,
+enum PoolInner<'a> {
+    Serial,
+    /// Single-thread scoped rayon pool: `threads() == 1` and `rayon() == None`, while `install`
+    /// still runs inside a 1-worker pool so any unguarded `par_iter` never wakes rayon's global pool.
+    SerialPool(&'a rayon::ThreadPool),
+    Rayon(&'a rayon::ThreadPool),
 }
 
-impl Pool<'_> {
+/// A live scoped worker pool. Every worker is joined when [`with_pool`] returns.
+pub struct Pool<'a>(PoolInner<'a>);
+
+impl<'a> Pool<'a> {
+    /// A single-thread pool for sequential sub-tasks inside outer parallel loops.
+    pub fn serial() -> Pool<'static> {
+        Pool(PoolInner::Serial)
+    }
+
     pub fn threads(&self) -> usize {
-        self.pool.current_num_threads()
+        match self.0 {
+            PoolInner::Serial | PoolInner::SerialPool(_) => 1,
+            PoolInner::Rayon(pool) => pool.current_num_threads(),
+        }
     }
 
     /// Runs `f` inside the pool (rayon parallel iterators inside `f` use these workers).
+    /// Runs inside a 1-thread scoped pool when `with_pool(1, ...)` is active so rayon's global
+    /// pool is never started.
     pub fn install<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
-        self.pool.install(f)
+        match self.0 {
+            PoolInner::Serial => f(),
+            PoolInner::SerialPool(pool) | PoolInner::Rayon(pool) => pool.install(f),
+        }
     }
 
-    /// The underlying rayon pool, for APIs that need it (e.g. `faer::Par::rayon`).
-    pub fn rayon(&self) -> &rayon::ThreadPool {
-        self.pool
+    /// The underlying rayon pool when `threads > 1`, for APIs that need it (e.g. `faer::Par::rayon`).
+    pub fn rayon(&self) -> Option<&'a rayon::ThreadPool> {
+        match self.0 {
+            PoolInner::Serial | PoolInner::SerialPool(_) => None,
+            PoolInner::Rayon(pool) => Some(pool),
+        }
     }
 }
 
@@ -60,6 +83,11 @@ pub fn threads_for(requested: usize, work: usize) -> usize {
     resolve_threads(requested).min(work.div_ceil(CHUNK)).max(1)
 }
 
+#[inline]
+pub(crate) fn chunk_for(n: usize, nt: usize, min_chunk: usize) -> usize {
+    n.div_ceil(nt.max(1)).max(min_chunk)
+}
+
 /// Threads for a call that also runs `reps` independent replications in parallel (bootstrap
 /// draws or refits, jackknife refits): the row cap of [`threads_for`] alone would leave them to a
 /// few workers on small samples. Results do not depend on the thread count either way.
@@ -67,29 +95,58 @@ pub fn threads_for_reps(requested: usize, work: usize, reps: usize) -> usize {
     resolve_threads(requested).min(work.div_ceil(CHUNK).max(reps)).max(1)
 }
 
-/// Runs `body` on the calling thread with a scoped pool of `threads` workers (0 = all CPUs).
-/// No worker outlives this call. Workers take the calling thread's [`FpEnv`] and, on Linux, one
-/// physical core each when there are as many workers as cores (the `cores` module).
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+type PoolKey = (usize, FpEnv, Option<crate::cores::CpuSet>);
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+type PoolKey = (usize, FpEnv);
+
+static POOL_CACHE: Mutex<Vec<(PoolKey, rayon::ThreadPool)>> = Mutex::new(Vec::new());
+
+/// Runs `body` on the calling thread with a pool of `threads` workers (0 = all CPUs), reusing a
+/// matching cached pool across calls so thread creation/teardown does not sit on every call.
+/// Workers take the calling thread's [`FpEnv`] and, on Linux, one physical core each when there are
+/// as many workers as cores (the `cores` module).
 pub fn with_pool<R>(threads: usize, body: impl FnOnce(&Pool) -> R) -> Result<R, RfError> {
+    let threads = resolve_threads(threads).max(1);
     let env = FpEnv::current();
-    let threads = resolve_threads(threads);
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    let cores = crate::cores::worker_sets(threads);
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .thread_name(|i| format!("fixreg-{i}"))
-        .build_scoped(
-            move |thread| {
-                env.apply();
-                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-                if let Some(sets) = &cores {
-                    sets[thread.index()].bind();
-                }
-                thread.run()
-            },
-            |pool| body(&Pool { pool }),
-        )
-        .map_err(|e| RfError::Internal(format!("cannot start thread pool: {e}")))
+    let key: PoolKey = (threads, env, if threads > 1 { crate::cores::CpuSet::allowed() } else { None });
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    let key: PoolKey = (threads, env);
+
+    let cached = {
+        let mut cache = POOL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.iter().position(|(k, _)| *k == key).map(|i| cache.swap_remove(i).1)
+    };
+    let pool = match cached {
+        Some(pool) => pool,
+        None => {
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            let cores = if threads > 1 { crate::cores::worker_sets(threads) } else { None };
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("fixreg-{i}"))
+                .start_handler(move |idx| {
+                    env.apply();
+                    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+                    if let Some(sets) = &cores {
+                        sets[idx].bind();
+                    }
+                })
+                .build()
+                .map_err(|e| RfError::Internal(format!("cannot start thread pool: {e}")))?
+        }
+    };
+    let handle = if threads <= 1 { Pool(PoolInner::SerialPool(&pool)) } else { Pool(PoolInner::Rayon(&pool)) };
+    let res = body(&handle);
+    let evicted = {
+        let mut cache = POOL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let ev = if cache.len() >= 4 { Some(cache.remove(0)) } else { None };
+        cache.push((key, pool));
+        ev
+    };
+    drop(evicted);
+    Ok(res)
 }
 
 /// Spawns `f` on a new thread of the scope `s`, with the calling thread's [`FpEnv`].
@@ -175,7 +232,203 @@ pub fn map_chunks<T: Send>(
     if nc == 1 || pool.threads() <= 1 {
         return (0..nc).map(|c| f(c, chunk_range(c, n, chunk))).collect();
     }
-    pool.install(|| (0..nc).into_par_iter().map(|c| f(c, chunk_range(c, n, chunk))).collect())
+    par_map_strided(pool, nc, |c| f(c, chunk_range(c, n, chunk)))
+}
+
+/// Runs `f(i)` across `0..n` using `rayon::ThreadPool::broadcast` when available so short
+/// parallel stages avoid `rayon::iter` / `crossbeam_epoch` work-stealing overhead.
+pub fn par_for_strided<F: Fn(usize) + Sync>(pool: &Pool, n: usize, f: F) {
+    if n == 0 {
+        return;
+    }
+    if n == 1 || pool.threads() <= 1 {
+        for i in 0..n {
+            f(i);
+        }
+        return;
+    }
+    if let Some(rp) = pool.rayon().filter(|rp| rp.current_thread_index().is_none()) {
+        let nt = rp.current_num_threads().min(n);
+        if nt <= 1 {
+            for i in 0..n {
+                f(i);
+            }
+            return;
+        }
+        rp.broadcast(|bctx| {
+            let tid = bctx.index();
+            if tid < nt {
+                let mut i = tid;
+                while i < n {
+                    f(i);
+                    i += nt;
+                }
+            }
+        });
+        return;
+    }
+    pool.install(|| (0..n).into_par_iter().for_each(|i| f(i)));
+}
+
+/// Evaluates `f(i)` for `i in 0..n` via [`par_for_strided`] and returns results in index order.
+pub fn par_map_strided<T: Send, F: Fn(usize) -> T + Sync>(pool: &Pool, n: usize, f: F) -> Vec<T> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 || pool.threads() <= 1 {
+        return (0..n).map(f).collect();
+    }
+    #[derive(Clone, Copy)]
+    struct SyncUninitPtr<U>(*mut MaybeUninit<U>);
+    // SAFETY: each index `i in 0..n` is written exclusively by the worker owning `i`.
+    unsafe impl<U> Send for SyncUninitPtr<U> {}
+    // SAFETY: each index `i in 0..n` is written exclusively by the worker owning `i`.
+    unsafe impl<U> Sync for SyncUninitPtr<U> {}
+
+    let mut out: Vec<MaybeUninit<T>> = Vec::with_capacity(n);
+    // SAFETY: capacity is `n` and `MaybeUninit<T>` requires no initialization; if `f` panics,
+    // written slots remain inside `MaybeUninit<T>` without invoking destructors.
+    unsafe { out.set_len(n) };
+    let ptr = SyncUninitPtr(out.as_mut_ptr());
+    par_for_strided(pool, n, |i| {
+        let _ = &ptr;
+        let val = f(i);
+        // SAFETY: `i < n` is unique to this worker and `ptr.0` covers `0..n`.
+        unsafe { (*ptr.0.add(i)).write(val) };
+    });
+    // SAFETY: `par_for_strided` initialized every slot `0..n`.
+    unsafe { assume_init(out) }
+}
+
+/// Evaluates `f(&mut state, i)` for `i in 0..n` via [`Pool`], allocating one `B::default()` per worker thread.
+pub fn par_map_strided_with<B: Default, T: Send, F: Fn(&mut B, usize) -> T + Sync>(pool: &Pool, n: usize, f: F) -> Vec<T> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 || pool.threads() <= 1 {
+        let mut state = B::default();
+        return (0..n).map(|i| f(&mut state, i)).collect();
+    }
+    #[derive(Clone, Copy)]
+    struct SyncUninitPtr<U>(*mut MaybeUninit<U>);
+    // SAFETY: each index `i in 0..n` is written exclusively by the worker owning `i`.
+    unsafe impl<U> Send for SyncUninitPtr<U> {}
+    // SAFETY: each index `i in 0..n` is written exclusively by the worker owning `i`.
+    unsafe impl<U> Sync for SyncUninitPtr<U> {}
+
+    if let Some(rp) = pool.rayon().filter(|rp| rp.current_thread_index().is_none()) {
+        let nt = rp.current_num_threads().min(n);
+        if nt <= 1 {
+            let mut state = B::default();
+            return (0..n).map(|i| f(&mut state, i)).collect();
+        }
+        let mut out: Vec<MaybeUninit<T>> = Vec::with_capacity(n);
+        // SAFETY: capacity is `n` and `MaybeUninit<T>` requires no initialization; if `f` panics,
+        // written slots remain inside `MaybeUninit<T>` without invoking destructors.
+        unsafe { out.set_len(n) };
+        let ptr = SyncUninitPtr(out.as_mut_ptr());
+        rp.broadcast(|bctx| {
+            let _ = &ptr;
+            let tid = bctx.index();
+            if tid < nt {
+                let mut state = B::default();
+                let mut i = tid;
+                while i < n {
+                    let val = f(&mut state, i);
+                    // SAFETY: `i < n` is unique to this worker and `ptr.0` covers `0..n`.
+                    unsafe { (*ptr.0.add(i)).write(val) };
+                    i += nt;
+                }
+            }
+        });
+        // SAFETY: every slot `0..n` was initialized above.
+        return unsafe { assume_init(out) };
+    }
+    pool.install(|| (0..n).into_par_iter().map_init(B::default, |s, i| f(s, i)).collect())
+}
+
+#[derive(Clone, Copy)]
+struct SyncUninitSlicePtr<U>(*mut MaybeUninit<U>);
+// SAFETY: callers assign strictly disjoint ranges of `[0..len)` to each chunk index.
+unsafe impl<U> Send for SyncUninitSlicePtr<U> {}
+// SAFETY: callers assign strictly disjoint ranges of `[0..len)` to each chunk index.
+unsafe impl<U> Sync for SyncUninitSlicePtr<U> {}
+
+#[derive(Clone, Copy)]
+struct SyncConstPtr<U>(*const U);
+// SAFETY: shared immutable buffer pointer valid for the duration of `par_for_strided`.
+unsafe impl<U: Sync> Send for SyncConstPtr<U> {}
+// SAFETY: shared immutable buffer pointer valid for the duration of `par_for_strided`.
+unsafe impl<U: Sync> Sync for SyncConstPtr<U> {}
+
+/// Zero-initializes all bytes of `v` using `par_for_strided` above `min_par`.
+///
+/// # Safety
+/// All-zero bytes must be a valid bit pattern for `T`.
+pub(crate) unsafe fn par_zero_uninit<T>(v: &mut [MaybeUninit<T>], min_par: usize, pool: &Pool) {
+    let len = v.len();
+    if len == 0 {
+        return;
+    }
+    if len <= min_par || pool.threads() <= 1 {
+        // SAFETY: `v` owns `len` contiguous `MaybeUninit<T>` elements and all-zero bytes are valid for `T`.
+        unsafe { std::ptr::write_bytes(v.as_mut_ptr(), 0, len) };
+        return;
+    }
+    let ch = chunk_for(len, pool.threads(), CHUNK);
+    let nc = n_chunks(len, ch);
+    let ptr = SyncUninitSlicePtr(v.as_mut_ptr());
+    par_for_strided(pool, nc, |c| {
+        let _ = &ptr;
+        let r = chunk_range(c, len, ch);
+        // SAFETY: `r` is disjoint per `c in 0..nc` and within `0..len`.
+        unsafe { std::ptr::write_bytes(ptr.0.add(r.start), 0, r.end - r.start) };
+    });
+}
+
+/// Fills `v` with `value` using `par_for_strided` above `min_par`.
+pub(crate) fn par_fill_uninit<T: Copy + Send + Sync>(v: &mut [MaybeUninit<T>], value: T, min_par: usize, pool: &Pool) {
+    let len = v.len();
+    if len == 0 {
+        return;
+    }
+    if len <= min_par || pool.threads() <= 1 {
+        v.fill(MaybeUninit::new(value));
+        return;
+    }
+    let ch = chunk_for(len, pool.threads(), CHUNK);
+    let nc = n_chunks(len, ch);
+    let ptr = SyncUninitSlicePtr(v.as_mut_ptr());
+    par_for_strided(pool, nc, |c| {
+        let _ = &ptr;
+        let r = chunk_range(c, len, ch);
+        // SAFETY: `r` is disjoint per `c in 0..nc` and within `0..len`.
+        let sub = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(r.start), r.end - r.start) };
+        sub.fill(MaybeUninit::new(value));
+    });
+}
+
+/// Copies `src` into uninitialized `dst` using `par_for_strided` above `CHUNK`.
+pub(crate) fn par_copy_uninit<T: Copy + Send + Sync>(dst: &mut [MaybeUninit<T>], src: &[T], pool: &Pool) {
+    let len = dst.len().min(src.len());
+    if len == 0 {
+        return;
+    }
+    if len <= CHUNK || pool.threads() <= 1 {
+        // SAFETY: `dst` and `src` do not overlap and both have at least `len` elements.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<T>(), len) };
+        return;
+    }
+    let ch = chunk_for(len, pool.threads(), CHUNK);
+    let nc = n_chunks(len, ch);
+    let dptr = SyncUninitSlicePtr(dst.as_mut_ptr());
+    let sptr = SyncConstPtr(src.as_ptr());
+    par_for_strided(pool, nc, |c| {
+        let _ = (&dptr, &sptr);
+        let r = chunk_range(c, len, ch);
+        // SAFETY: `r` is disjoint per `c in 0..nc`, within `0..len`, and `dst` cannot alias `src`.
+        unsafe { std::ptr::copy_nonoverlapping(sptr.0.add(r.start), dptr.0.add(r.start).cast::<T>(), r.end - r.start) };
+    });
 }
 
 /// Deterministic sum of a length-`k` accumulator: `f` adds the contribution of a chunk into a
@@ -254,6 +507,94 @@ pub(crate) fn has_avx2_fma() -> bool {
     }
 }
 
+/// Cached runtime check for AVX-512 (`avx512f + avx512dq + avx512vl`) on x86-64 (`false` elsewhere).
+#[inline(always)]
+pub(crate) fn has_avx512() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static FLAG: AtomicU8 = AtomicU8::new(0);
+        match FLAG.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let ok = std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("avx512dq")
+                    && std::arch::is_x86_feature_detected!("avx512vl");
+                FLAG.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                ok
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Cached runtime check for AVX-512CD (`has_avx512() && avx512cd`) on x86-64 (`false` elsewhere).
+#[inline(always)]
+pub(crate) fn has_avx512cd() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static FLAG: AtomicU8 = AtomicU8::new(0);
+        match FLAG.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let ok = has_avx512() && std::arch::is_x86_feature_detected!("avx512cd");
+                FLAG.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                ok
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// 64-byte aligned stack buffer for aligned 512-bit AVX-512 loads and stores.
+#[repr(align(64))]
+pub(crate) struct Align64<const N: usize>(pub [f64; N]);
+
+/// 32-byte aligned stack buffer for aligned 256-bit AVX2 loads and stores.
+#[repr(align(32))]
+pub(crate) struct Align32<const N: usize>(pub [f64; N]);
+
+/// Single 256-bit unaligned load (`vmovupd`), bypassing LLVM's `x86-64-v2` 128-bit lane split.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) unsafe fn loadu_pd256(p: *const f64) -> std::arch::x86_64::__m256d {
+    let out: std::arch::x86_64::__m256d;
+    // SAFETY: caller guarantees `p` is valid for a 32-byte (4 x f64) unaligned read and AVX2 is available.
+    unsafe {
+        std::arch::asm!(
+            "vmovupd {out}, [{p}]",
+            p = in(reg) p,
+            out = out(ymm_reg) out,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+    out
+}
+
+/// Single 256-bit unaligned store (`vmovupd`), bypassing LLVM's `x86-64-v2` 128-bit lane split.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) unsafe fn storeu_pd256(p: *mut f64, v: std::arch::x86_64::__m256d) {
+    // SAFETY: caller guarantees `p` is valid for a 32-byte (4 x f64) unaligned write and AVX2 is available.
+    unsafe {
+        std::arch::asm!(
+            "vmovupd [{p}], {v}",
+            p = in(reg) p,
+            v = in(ymm_reg) v,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
 /// Maximum compile-time column width specialized by [`dispatch_width!`].
 pub(crate) const MAX_DISPATCH_WIDTH: usize = 12;
 
@@ -299,6 +640,476 @@ macro_rules! dispatch_width {
     };
 }
 pub(crate) use dispatch_width;
+/// Minimum element count for pooling large allocations (above typical OS `mmap` thresholds).
+const POOL_MIN_ELEMS: usize = 16_384;
+/// Minimum element count for pooling byte buffers (`>= 64 KiB`).
+const POOL_MIN_U8: usize = 65_536;
+/// Minimum element count for pooling `u16` buffers (`>= 64 KiB`).
+const POOL_MIN_U16: usize = 32_768;
+/// Maximum cached bytes in [`BUF_POOL`].
+#[cfg(test)]
+const POOL_MAX_BYTES: usize = 256_000_000;
+#[cfg(not(test))]
+const POOL_MAX_BYTES: usize = 3_000_000_000;
+
+/// Maximum per-thread L1 buffer cache bytes and single-buffer cap.
+const TLS_MAX_BYTES: usize = 4 << 20;
+const TLS_MAX_SINGLE: usize = 2 << 20;
+
+struct BufPool {
+    bytes: usize,
+    f64s: Vec<Vec<f64>>,
+    u64s: Vec<Vec<u64>>,
+    u32s: Vec<Vec<u32>>,
+    i32s: Vec<Vec<i32>>,
+    u16s: Vec<Vec<u16>>,
+    u8s: Vec<Vec<u8>>,
+    f32s: Vec<Vec<f32>>,
+}
+
+impl BufPool {
+    const fn new() -> Self {
+        Self {
+            bytes: 0,
+            f64s: Vec::new(),
+            u64s: Vec::new(),
+            u32s: Vec::new(),
+            i32s: Vec::new(),
+            u16s: Vec::new(),
+            u8s: Vec::new(),
+            f32s: Vec::new(),
+        }
+    }
+}
+
+static BUF_POOL: Mutex<BufPool> = Mutex::new(BufPool::new());
+
+thread_local! {
+    static TLS_BUF_POOL: std::cell::RefCell<BufPool> = const { std::cell::RefCell::new(BufPool::new()) };
+}
+
+fn clear_buf_pool(p: &mut BufPool) {
+    p.f64s.clear();
+    p.u64s.clear();
+    p.u32s.clear();
+    p.i32s.clear();
+    p.u16s.clear();
+    p.u8s.clear();
+    p.f32s.clear();
+    p.bytes = 0;
+}
+
+fn evict_one(p: &mut BufPool) -> bool {
+    if !p.f64s.is_empty() {
+        let old = p.f64s.remove(0);
+        p.bytes -= old.capacity() * std::mem::size_of::<f64>();
+        true
+    } else if !p.u64s.is_empty() {
+        let old = p.u64s.remove(0);
+        p.bytes -= old.capacity() * std::mem::size_of::<u64>();
+        true
+    } else if !p.u32s.is_empty() {
+        let old = p.u32s.remove(0);
+        p.bytes -= old.capacity() * std::mem::size_of::<u32>();
+        true
+    } else if !p.i32s.is_empty() {
+        let old = p.i32s.remove(0);
+        p.bytes -= old.capacity() * std::mem::size_of::<i32>();
+        true
+    } else if !p.u16s.is_empty() {
+        let old = p.u16s.remove(0);
+        p.bytes -= old.capacity() * std::mem::size_of::<u16>();
+        true
+    } else if !p.u8s.is_empty() {
+        let old = p.u8s.remove(0);
+        p.bytes -= old.capacity() * std::mem::size_of::<u8>();
+        true
+    } else if !p.f32s.is_empty() {
+        let old = p.f32s.remove(0);
+        p.bytes -= old.capacity() * std::mem::size_of::<f32>();
+        true
+    } else {
+        false
+    }
+}
+
+fn vec_to_uninit<T>(mut v: Vec<T>, len: usize) -> Vec<MaybeUninit<T>> {
+    v.clear();
+    let mut m = ManuallyDrop::new(v);
+    // SAFETY: `MaybeUninit<T>` has identical size and alignment to `T`, and `len <= m.capacity()`.
+    unsafe { Vec::from_raw_parts(m.as_mut_ptr().cast::<MaybeUninit<T>>(), len, m.capacity()) }
+}
+
+fn pop_from_pool<T>(
+    p: &mut BufPool,
+    get: fn(&mut BufPool) -> &mut Vec<Vec<T>>,
+    len: usize,
+    max_cap: usize,
+) -> Option<Vec<MaybeUninit<T>>> {
+    let bufs = get(p);
+    let best = bufs
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.capacity() >= len && v.capacity() <= max_cap)
+        .min_by_key(|(_, v)| v.capacity())
+        .map(|(i, _)| i);
+    let idx = best?;
+    let v = bufs.swap_remove(idx);
+    p.bytes -= v.capacity() * std::mem::size_of::<T>();
+    Some(vec_to_uninit(v, len))
+}
+
+fn push_into_pool<T>(
+    p: &mut BufPool,
+    get: fn(&mut BufPool) -> &mut Vec<Vec<T>>,
+    mut v: Vec<T>,
+    add: usize,
+    max_bytes: usize,
+) -> Option<Vec<T>> {
+    while p.bytes + add > max_bytes && evict_one(p) {}
+    if p.bytes + add <= max_bytes {
+        v.clear();
+        p.bytes += add;
+        get(p).push(v);
+        None
+    } else {
+        Some(v)
+    }
+}
+
+fn pop_pooled_min<T>(get: fn(&mut BufPool) -> &mut Vec<Vec<T>>, len: usize, min_elems: usize) -> Result<Vec<MaybeUninit<T>>, RfError> {
+    if len >= min_elems {
+        let max_cap = len.saturating_mul(2).saturating_add(1 << 20);
+        if len.saturating_mul(std::mem::size_of::<T>()) <= TLS_MAX_SINGLE {
+            if let Ok(Some(v)) = TLS_BUF_POOL.try_with(|c| {
+                c.try_borrow_mut().ok().and_then(|mut p| pop_from_pool(&mut p, get, len, max_cap))
+            }) {
+                return Ok(v);
+            }
+        }
+        let mut p = BUF_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = pop_from_pool(&mut p, get, len, max_cap) {
+            return Ok(v);
+        }
+    }
+    match alloc_uninit(len) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            // Reclaim cached pages on OOM before reporting `RfError::OutOfMemory`.
+            let _ = TLS_BUF_POOL.try_with(|c| {
+                if let Ok(mut p) = c.try_borrow_mut() {
+                    clear_buf_pool(&mut p);
+                }
+            });
+            {
+                let mut p = BUF_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                clear_buf_pool(&mut p);
+            }
+            alloc_uninit(len).map_err(|_| e)
+        }
+    }
+}
+
+fn push_pooled_min<T>(get: fn(&mut BufPool) -> &mut Vec<Vec<T>>, v: Vec<T>, min_elems: usize) {
+    let cap = v.capacity();
+    if cap < min_elems {
+        return;
+    }
+    let add = cap.saturating_mul(std::mem::size_of::<T>());
+    if add > (POOL_MAX_BYTES / 4) * 3 {
+        return;
+    }
+    let mut v_opt = Some(v);
+    if add <= TLS_MAX_SINGLE {
+        let _ = TLS_BUF_POOL.try_with(|c| {
+            if let Ok(mut p) = c.try_borrow_mut() {
+                if let Some(v) = v_opt.take() {
+                    v_opt = push_into_pool(&mut p, get, v, add, TLS_MAX_BYTES);
+                }
+            }
+        });
+    }
+    let Some(v) = v_opt else {
+        return;
+    };
+    let mut p = BUF_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = push_into_pool(&mut p, get, v, add, POOL_MAX_BYTES);
+}
+
+fn uninit_to_empty<T>(v: Vec<MaybeUninit<T>>) -> Vec<T> {
+    let mut m = ManuallyDrop::new(v);
+    // SAFETY: `MaybeUninit<T>` has identical size and alignment to `T`, and `len == 0`
+    // exposes no uninitialized elements while preserving the backing capacity.
+    unsafe { Vec::from_raw_parts(m.as_mut_ptr().cast::<T>(), 0, m.capacity()) }
+}
+
+/// Uninitialized buffer of `len` `f64` elements, reusing an already-faulted buffer from the
+/// process pool when one of matching size is available.
+pub fn take_f64_uninit(len: usize) -> Result<Vec<MaybeUninit<f64>>, RfError> {
+    pop_pooled_min(|p| &mut p.f64s, len, POOL_MIN_ELEMS)
+}
+
+/// Empty `f64` buffer with at least `min_cap` capacity, reusing a pooled allocation when available.
+pub fn take_f64_empty(min_cap: usize) -> Result<Vec<f64>, RfError> {
+    pop_pooled_min(|p| &mut p.f64s, min_cap, POOL_MIN_ELEMS).map(uninit_to_empty)
+}
+
+/// Returns a large `f64` buffer to the process pool so future calls avoid `mmap`/page-faults.
+pub fn recycle_f64(v: Vec<f64>) {
+    push_pooled_min(|p| &mut p.f64s, v, POOL_MIN_ELEMS);
+}
+
+/// Returns an uninitialized (or partially initialized) `f64` buffer to the process pool.
+pub fn recycle_f64_uninit(v: Vec<MaybeUninit<f64>>) {
+    let mut v = ManuallyDrop::new(v);
+    // SAFETY: `MaybeUninit<f64>` has identical layout to `f64`, and length 0 requires no
+    // elements to be initialized before returning the capacity to `f64s`.
+    let empty = unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast::<f64>(), 0, v.capacity()) };
+    push_pooled_min(|p| &mut p.f64s, empty, POOL_MIN_ELEMS);
+}
+
+/// Uninitialized buffer of `len` `u32` elements, reusing a pooled allocation when available.
+pub fn take_u32_uninit(len: usize) -> Result<Vec<MaybeUninit<u32>>, RfError> {
+    pop_pooled_min(|p| &mut p.u32s, len, POOL_MIN_ELEMS)
+}
+
+/// Empty `u32` buffer with at least `min_cap` capacity, reusing a pooled allocation when available.
+pub fn take_u32_empty(min_cap: usize) -> Result<Vec<u32>, RfError> {
+    pop_pooled_min(|p| &mut p.u32s, min_cap, POOL_MIN_ELEMS).map(uninit_to_empty)
+}
+
+/// Returns a large `u32` buffer to the process pool.
+pub fn recycle_u32(v: Vec<u32>) {
+    push_pooled_min(|p| &mut p.u32s, v, POOL_MIN_ELEMS);
+}
+
+/// Pops `count` uninitialized `u32` buffers of `len` elements under a single pool lock.
+pub fn take_u32_uninit_batch(count: usize, len: usize) -> Result<Vec<Vec<MaybeUninit<u32>>>, RfError> {
+    let mut out = Vec::with_capacity(count);
+    if len >= POOL_MIN_ELEMS && count > 0 {
+        let max_cap = len.saturating_mul(2).saturating_add(1 << 20);
+        let mut p = BUF_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        while out.len() < count {
+            let best = p
+                .u32s
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.capacity() >= len && v.capacity() <= max_cap)
+                .min_by_key(|(_, v)| v.capacity())
+                .map(|(i, _)| i);
+            let Some(idx) = best else { break };
+            let v = p.u32s.swap_remove(idx);
+            p.bytes -= v.capacity() * std::mem::size_of::<u32>();
+            out.push(vec_to_uninit(v, len));
+        }
+    }
+    while out.len() < count {
+        match alloc_uninit(len) {
+            Ok(v) => out.push(v),
+            Err(e) => {
+                {
+                    let mut p = BUF_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                    clear_buf_pool(&mut p);
+                }
+                out.push(alloc_uninit(len).map_err(|_| e)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Returns multiple `u32` buffers to the process pool under a single lock.
+pub fn recycle_u32_batch(vecs: Vec<Vec<u32>>) {
+    let max_single = (POOL_MAX_BYTES / 4) * 3;
+    let mut p = BUF_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    for mut v in vecs {
+        let cap = v.capacity();
+        if cap < POOL_MIN_ELEMS {
+            continue;
+        }
+        let add = cap.saturating_mul(std::mem::size_of::<u32>());
+        if add > max_single {
+            continue;
+        }
+        while p.bytes + add > POOL_MAX_BYTES && evict_one(&mut p) {}
+        if p.bytes + add <= POOL_MAX_BYTES {
+            v.clear();
+            p.bytes += add;
+            p.u32s.push(v);
+        }
+    }
+}
+
+/// Returns an uninitialized (or partially initialized) `u32` buffer to the process pool.
+pub fn recycle_u32_uninit(v: Vec<MaybeUninit<u32>>) {
+    let mut v = ManuallyDrop::new(v);
+    // SAFETY: `MaybeUninit<u32>` has identical layout to `u32`, and length 0 requires no
+    // elements to be initialized before returning the capacity to `u32s`.
+    let empty = unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast::<u32>(), 0, v.capacity()) };
+    push_pooled_min(|p| &mut p.u32s, empty, POOL_MIN_ELEMS);
+}
+
+/// Uninitialized buffer of `len` `i32` elements, reusing a pooled allocation when available.
+pub fn take_i32_uninit(len: usize) -> Result<Vec<MaybeUninit<i32>>, RfError> {
+    pop_pooled_min(|p| &mut p.i32s, len, POOL_MIN_ELEMS)
+}
+
+/// Returns a large `i32` buffer to the process pool.
+pub fn recycle_i32(v: Vec<i32>) {
+    push_pooled_min(|p| &mut p.i32s, v, POOL_MIN_ELEMS);
+}
+
+/// Uninitialized buffer of `len` `u16` elements, reusing a pooled allocation when available.
+pub fn take_u16_uninit(len: usize) -> Result<Vec<MaybeUninit<u16>>, RfError> {
+    pop_pooled_min(|p| &mut p.u16s, len, POOL_MIN_U16)
+}
+
+/// Returns a large `u16` buffer to the process pool.
+pub fn recycle_u16(v: Vec<u16>) {
+    push_pooled_min(|p| &mut p.u16s, v, POOL_MIN_U16);
+}
+
+/// Uninitialized buffer of `len` `u8` elements, reusing a pooled allocation when available.
+pub fn take_u8_uninit(len: usize) -> Result<Vec<MaybeUninit<u8>>, RfError> {
+    pop_pooled_min(|p| &mut p.u8s, len, POOL_MIN_U8)
+}
+
+/// Returns a large `u8` buffer to the process pool.
+pub fn recycle_u8(v: Vec<u8>) {
+    push_pooled_min(|p| &mut p.u8s, v, POOL_MIN_U8);
+}
+
+/// Returns an uninitialized (or partially initialized) `u8` buffer to the process pool.
+pub fn recycle_u8_uninit(v: Vec<MaybeUninit<u8>>) {
+    let mut v = ManuallyDrop::new(v);
+    // SAFETY: `MaybeUninit<u8>` has identical layout to `u8`, and length 0 requires no
+    // elements to be initialized before returning the capacity to `u8s`.
+    let empty = unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast::<u8>(), 0, v.capacity()) };
+    push_pooled_min(|p| &mut p.u8s, empty, POOL_MIN_U8);
+}
+
+/// Uninitialized buffer of `len` `f32` elements, reusing a pooled allocation when available.
+pub fn take_f32_uninit(len: usize) -> Result<Vec<MaybeUninit<f32>>, RfError> {
+    pop_pooled_min(|p| &mut p.f32s, len, POOL_MIN_ELEMS)
+}
+
+/// Returns a large `f32` buffer to the process pool.
+pub fn recycle_f32(v: Vec<f32>) {
+    push_pooled_min(|p| &mut p.f32s, v, POOL_MIN_ELEMS);
+}
+
+/// Returns an uninitialized (or partially initialized) `f32` buffer to the process pool.
+pub fn recycle_f32_uninit(v: Vec<MaybeUninit<f32>>) {
+    let mut v = ManuallyDrop::new(v);
+    // SAFETY: `MaybeUninit<f32>` has identical layout to `f32`, and length 0 requires no
+    // elements to be initialized before returning the capacity to `f32s`.
+    let empty = unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast::<f32>(), 0, v.capacity()) };
+    push_pooled_min(|p| &mut p.f32s, empty, POOL_MIN_ELEMS);
+}
+
+/// Zero-initialized `u64` buffer of length `len`, reusing a pooled buffer when available.
+pub fn take_u64_zeroed(len: usize, pool: &Pool) -> Result<Vec<u64>, RfError> {
+    let mut v = take_u64_uninit(len)?;
+    // SAFETY: all-zero bytes represent `0u64`.
+    unsafe { par_zero_uninit(&mut v, CHUNK, pool) };
+    // SAFETY: every slot of `0..len` was initialized above.
+    Ok(unsafe { assume_init(v) })
+}
+
+/// Uninitialized buffer of `len` `u64` elements, reusing a pooled allocation when available.
+pub fn take_u64_uninit(len: usize) -> Result<Vec<MaybeUninit<u64>>, RfError> {
+    pop_pooled_min(|p| &mut p.u64s, len, POOL_MIN_ELEMS)
+}
+
+/// Returns a large `u64` buffer to the process pool.
+pub fn recycle_u64(v: Vec<u64>) {
+    push_pooled_min(|p| &mut p.u64s, v, POOL_MIN_ELEMS);
+}
+
+/// Pops `count` uninitialized `u64` buffers of `len` elements under a single pool lock.
+pub fn take_u64_uninit_batch(count: usize, len: usize) -> Result<Vec<Vec<MaybeUninit<u64>>>, RfError> {
+    let mut out = Vec::with_capacity(count);
+    if len >= POOL_MIN_ELEMS && count > 0 {
+        let max_cap = len.saturating_mul(2).saturating_add(1 << 20);
+        let mut p = BUF_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        while out.len() < count {
+            let best = p
+                .u64s
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.capacity() >= len && v.capacity() <= max_cap)
+                .min_by_key(|(_, v)| v.capacity())
+                .map(|(i, _)| i);
+            let Some(idx) = best else { break };
+            let v = p.u64s.swap_remove(idx);
+            p.bytes -= v.capacity() * std::mem::size_of::<u64>();
+            out.push(vec_to_uninit(v, len));
+        }
+    }
+    while out.len() < count {
+        match alloc_uninit(len) {
+            Ok(v) => out.push(v),
+            Err(e) => {
+                {
+                    let mut p = BUF_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                    clear_buf_pool(&mut p);
+                }
+                out.push(alloc_uninit(len).map_err(|_| e)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Returns multiple `u64` buffers to the process pool under a single lock.
+pub fn recycle_u64_batch(vecs: Vec<Vec<u64>>) {
+    let max_single = (POOL_MAX_BYTES / 4) * 3;
+    let mut p = BUF_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    for mut v in vecs {
+        let cap = v.capacity();
+        if cap < POOL_MIN_ELEMS {
+            continue;
+        }
+        let add = cap.saturating_mul(std::mem::size_of::<u64>());
+        if add > max_single {
+            continue;
+        }
+        while p.bytes + add > POOL_MAX_BYTES && evict_one(&mut p) {}
+        if p.bytes + add <= POOL_MAX_BYTES {
+            v.clear();
+            p.bytes += add;
+            p.u64s.push(v);
+        }
+    }
+}
+
+/// Returns an uninitialized (or partially initialized) `u64` buffer to the process pool.
+pub fn recycle_u64_uninit(v: Vec<MaybeUninit<u64>>) {
+    let mut v = ManuallyDrop::new(v);
+    // SAFETY: `MaybeUninit<u64>` has identical layout to `u64`, and length 0 requires no
+    // elements to be initialized before returning the capacity to `u64s`.
+    let empty = unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast::<u64>(), 0, v.capacity()) };
+    push_pooled_min(|p| &mut p.u64s, empty, POOL_MIN_ELEMS);
+}
+
+/// Zero-initialized `u32` buffer of length `len`, reusing a pooled buffer when available.
+pub fn take_u32_zeroed(len: usize, pool: &Pool) -> Result<Vec<u32>, RfError> {
+    let mut v = take_u32_uninit(len)?;
+    // SAFETY: all-zero bytes represent `0u32`.
+    unsafe { par_zero_uninit(&mut v, CHUNK, pool) };
+    // SAFETY: every slot of `0..len` was initialized above.
+    Ok(unsafe { assume_init(v) })
+}
+
+/// Zero-initialized `f64` buffer of length `len`, reusing a pooled buffer when available.
+pub fn take_f64_zeroed(len: usize, pool: &Pool) -> Result<Vec<f64>, RfError> {
+    let mut v = take_f64_uninit(len)?;
+    // SAFETY: all-zero bytes represent `+0.0f64`.
+    unsafe { par_zero_uninit(&mut v, CHUNK, pool) };
+    // SAFETY: every slot of `0..len` was initialized above.
+    Ok(unsafe { assume_init(v) })
+}
+
 /// Fallible buffer of `n` uninitialized values (no zeroing pass): kernels write every element,
 /// typically in parallel (so the first touch of the pages is spread over the workers), then
 /// [`assume_init`] it.
@@ -324,13 +1135,53 @@ pub unsafe fn assume_init<T>(v: Vec<MaybeUninit<T>>) -> Vec<T> {
 /// [`alloc_vec`] filled in parallel chunks instead of serially on the calling thread.
 pub fn alloc_par<T: Copy + Send + Sync>(n: usize, value: T, pool: &Pool) -> Result<Vec<T>, RfError> {
     let mut v = alloc_uninit(n)?;
-    if n <= CHUNK || pool.threads() <= 1 {
-        v.fill(MaybeUninit::new(value));
-    } else {
-        pool.install(|| v.par_chunks_mut(CHUNK).for_each(|c| c.fill(MaybeUninit::new(value))));
-    }
+    par_fill_uninit(&mut v, value, CHUNK, pool);
     // SAFETY: every element was written above.
     Ok(unsafe { assume_init(v) })
+}
+
+/// Zero-initialized `f64` buffer whose data slice starts on a 64-byte cache-line boundary,
+/// backed by the process [`BUF_POOL`] and automatically recycled on drop.
+pub(crate) struct AlignedF64 {
+    buf: Vec<f64>,
+    off: usize,
+    len: usize,
+}
+
+impl AlignedF64 {
+    pub fn zeroed(len: usize, pool: &Pool) -> Result<Self, RfError> {
+        if len == 0 {
+            return Ok(Self { buf: Vec::new(), off: 0, len: 0 });
+        }
+        let need = len + 8;
+        let mut raw = take_f64_uninit(need)?;
+        let off = (8 - (((raw.as_ptr() as usize) / 8) & 7)) & 7;
+        // SAFETY: all-zero bytes represent `+0.0f64`.
+        unsafe { par_zero_uninit(&mut raw, CHUNK, pool) };
+        // SAFETY: every element of `0..need` was initialized above.
+        let buf = unsafe { assume_init(raw) };
+        debug_assert_eq!((buf[off..off + len].as_ptr() as usize) & 63, 0);
+        Ok(Self { buf, off, len })
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[f64] {
+        &self.buf[self.off..self.off + self.len]
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [f64] {
+        &mut self.buf[self.off..self.off + self.len]
+    }
+}
+
+impl Drop for AlignedF64 {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if !buf.is_empty() {
+            recycle_f64(buf);
+        }
+    }
 }
 
 /// `src` copied into `buf` when it has the same length (no allocation, its pages are already
@@ -340,25 +1191,31 @@ pub fn copy_into(buf: Option<Vec<f64>>, src: &[f64], pool: &Pool) -> Result<Vec<
         Some(b) if b.len() == src.len() => b,
         _ => {
             let mut v = alloc_uninit(src.len())?;
-            if src.len() <= CHUNK || pool.threads() <= 1 {
-                for (o, &x) in v.iter_mut().zip(src) {
-                    *o = MaybeUninit::new(x);
-                }
-            } else {
-                pool.install(|| v.par_chunks_mut(CHUNK).zip(src.par_chunks(CHUNK)).for_each(|(o, s)| {
-                    for (o, &x) in o.iter_mut().zip(s) {
-                        *o = MaybeUninit::new(x);
-                    }
-                }));
-            }
-            // SAFETY: the loop/zip covers every element (same length as `src`).
+            par_copy_uninit(&mut v, src, pool);
+            // SAFETY: `par_copy_uninit` copied every element (same length as `src`).
             return Ok(unsafe { assume_init(v) });
         }
     };
-    if src.len() <= CHUNK || pool.threads() <= 1 {
+    let len = src.len();
+    if len <= CHUNK || pool.threads() <= 1 {
         out.copy_from_slice(src);
     } else {
-        pool.install(|| out.par_chunks_mut(CHUNK).zip(src.par_chunks(CHUNK)).for_each(|(o, s)| o.copy_from_slice(s)));
+        #[derive(Clone, Copy)]
+        struct SyncF64Ptr(*mut f64);
+        // SAFETY: disjoint ranges per chunk index.
+        unsafe impl Send for SyncF64Ptr {}
+        // SAFETY: disjoint ranges per chunk index.
+        unsafe impl Sync for SyncF64Ptr {}
+        let ch = chunk_for(len, pool.threads(), CHUNK);
+        let nc = n_chunks(len, ch);
+        let dptr = SyncF64Ptr(out.as_mut_ptr());
+        let sptr = SyncConstPtr(src.as_ptr());
+        par_for_strided(pool, nc, |c| {
+            let _ = (&dptr, &sptr);
+            let r = chunk_range(c, len, ch);
+            // SAFETY: `r` is disjoint per `c in 0..nc`, within `0..len`, and `out` cannot alias `src`.
+            unsafe { std::ptr::copy_nonoverlapping(sptr.0.add(r.start), dptr.0.add(r.start), r.end - r.start) };
+        });
     }
     Ok(out)
 }
@@ -368,7 +1225,8 @@ pub fn all_positive(v: &[f64], pool: &Pool) -> bool {
     if v.len() <= CHUNK || pool.threads() <= 1 {
         return v.iter().all(|x| x.is_finite() && *x > 0.0);
     }
-    pool.install(|| v.par_chunks(CHUNK).all(|c| c.iter().all(|x| x.is_finite() && *x > 0.0)))
+    let ch = chunk_for(v.len(), pool.threads(), CHUNK);
+    pool.install(|| v.par_chunks(ch).all(|c| c.iter().all(|x| x.is_finite() && *x > 0.0)))
 }
 
 /// Root of `a` in a lock-free union-find forest (`parent[x] <= x`; the root of a set is its
@@ -406,6 +1264,57 @@ pub(crate) fn union_atomic(parent: &[AtomicU32], a: u32, b: u32) {
     }
 }
 
+#[inline]
+pub(crate) fn union_atomic_counted(parent: &[AtomicU32], a: u32, b: u32) -> (u32, bool) {
+    let mut ra = find_atomic(parent, a);
+    let mut rb = find_atomic(parent, b);
+    while ra != rb {
+        let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+        if parent[hi as usize].compare_exchange_weak(hi, lo, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            return (lo, true);
+        }
+        ra = find_atomic(parent, lo);
+        rb = find_atomic(parent, hi);
+    }
+    (ra, false)
+}
+
+#[repr(align(64))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+/// Spinning epoch barrier for fixed-size persistent `rayon::ThreadPool::broadcast` waves.
+pub(crate) struct SpinBarrier {
+    n: usize,
+    arrived: CachePadded<AtomicUsize>,
+    epoch: CachePadded<AtomicUsize>,
+}
+
+impl SpinBarrier {
+    pub(crate) fn new(n: usize) -> Self {
+        Self { n, arrived: CachePadded(AtomicUsize::new(0)), epoch: CachePadded(AtomicUsize::new(0)) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn wait(&self) {
+        let g = self.epoch.0.load(Ordering::Acquire);
+        if self.arrived.0.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
+            self.arrived.0.store(0, Ordering::Relaxed);
+            self.epoch.0.fetch_add(1, Ordering::Release);
+        } else {
+            let mut spins = 0u32;
+            while self.epoch.0.load(Ordering::Acquire) == g {
+                spins += 1;
+                if spins < 4096 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                    spins = 0;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,11 +1347,45 @@ mod tests {
         let caller = FpEnv { x87: saved.x87 | 0x0300, ..saved };
         caller.apply();
         let here = FpEnv::current();
-        let workers = with_pool(3, |pool| pool.rayon().broadcast(|_| FpEnv::current())).unwrap();
+        let workers = with_pool(3, |pool| pool.rayon().expect("multi-thread pool").broadcast(|_| FpEnv::current())).unwrap();
         let spawned = std::thread::scope(|s| spawn_scoped(s, FpEnv::current).join().unwrap());
         saved.apply();
         assert_eq!(here, caller);
         assert_eq!(workers, vec![caller; 3]);
         assert_eq!(spawned, caller);
+    }
+
+    #[test]
+    fn with_pool_one_never_uses_global_rayon_pool() {
+        let nt = with_pool(1, |pool| {
+            assert_eq!(pool.threads(), 1);
+            assert!(pool.rayon().is_none());
+            pool.install(rayon::current_num_threads)
+        })
+        .unwrap();
+        assert_eq!(nt, 1);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn loadu_storeu_pd256_match_scalar_across_alignments() {
+        if !has_avx2_fma() {
+            return;
+        }
+        #[target_feature(enable = "avx2")]
+        unsafe fn copy4(src: *const f64, dst: *mut f64) {
+            unsafe { storeu_pd256(dst, loadu_pd256(src)) };
+        }
+        let mut src_buf = Align32([0.0f64; 16]);
+        for (i, v) in src_buf.0.iter_mut().enumerate() {
+            *v = (i as f64) * 1.25 - 3.5;
+        }
+        for off in 0..4usize {
+            let mut dst_buf = Align32([-999.0f64; 16]);
+            unsafe { copy4(src_buf.0.as_ptr().add(off), dst_buf.0.as_mut_ptr().add(off)) };
+            for j in 0..4usize {
+                assert_eq!(dst_buf.0[off + j].to_bits(), src_buf.0[off + j].to_bits(), "off={off} j={j}");
+            }
+        }
     }
 }

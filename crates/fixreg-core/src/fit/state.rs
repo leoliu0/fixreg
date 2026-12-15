@@ -47,7 +47,7 @@ pub(crate) fn state_terms(terms: Vec<Term>, input: &FitInput, g: &[usize]) -> Ve
         .zip(&input.fe)
         .zip(g)
         .map(|((t, ft), &g)| StateFe {
-            codes: t.codes,
+            codes: std::sync::Arc::unwrap_or_clone(t.codes),
             g,
             levels: t.g,
             intercept: t.intercept,

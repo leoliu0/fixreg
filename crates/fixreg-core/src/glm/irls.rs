@@ -25,7 +25,7 @@ use crate::vcov::{chol_collin, chol_collin_certain};
 /// ppmlhdfe `start_inner_tol`.
 pub(crate) const START_INNER_TOL: f64 = 1e-4;
 /// ppmlhdfe `mu_tol`.
-const MU_TOL: f64 = 1e-6;
+pub(crate) const MU_TOL: f64 = 1e-6;
 /// Logit step halving: at most this many halvings per iteration.
 const MAX_HALVINGS: usize = 25;
 /// Safety factor on the error of a residualized column, tol_in * its W-norm (see `cg`), when
@@ -68,6 +68,23 @@ pub(crate) struct IrlsCfg {
     pub ml_ll_const: f64,
     /// Record `dev0` at the initial `mu` before iteration 1 (used by Stata `logit`).
     pub init_mean: bool,
+    pub has_const: bool,
+    pub want_coefs: bool,
+    pub lean_poisson_robust: bool,
+}
+
+/// Fused post-convergence statistics for `Poisson + Robust + ResultOnly` without materializing
+/// `block`, `resid`, or `w` buffers.
+pub(crate) struct RobustStats {
+    pub sumw: f64,
+    pub xbar: Vec<f64>,
+    pub lin_mean: f64,
+    pub ll0mu: f64,
+    pub gxx: Vec<f64>,
+    pub meat: Vec<f64>,
+    pub rss: f64,
+    pub ll: f64,
+    pub ll_0: f64,
 }
 
 pub(crate) struct IrlsOut {
@@ -86,6 +103,8 @@ pub(crate) struct IrlsOut {
     pub resid: Vec<f64>,
     /// FE coefficients of the final residualization (columns [z, X]).
     pub coefs: Option<FeCoefs>,
+    /// Precomputed robust summary when `lean_poisson_robust` succeeded (skips `block`/`w`/`resid` passes).
+    pub robust_stats: Option<RobustStats>,
     /// Observations flagged by the `mu` rule (row order).
     pub separated: Vec<bool>,
     pub n_sep: usize,
@@ -98,13 +117,13 @@ pub(crate) struct IrlsOut {
 }
 
 /// Mata `x :<= lb ... ub` with missing (NaN) bounds treated as +inf (ftools `inrange`).
-fn inrange(x: f64, lb: f64, ub: f64) -> bool {
+pub(crate) fn inrange(x: f64, lb: f64, ub: f64) -> bool {
     !lb.is_nan() && lb <= x && (ub.is_nan() || x <= ub)
 }
 
 /// ppmlhdfe `predict_eps`: stores ln(eps) in the history (size 3) and, once it is full,
 /// extrapolates the next value with the cubic through (i, ln eps_i), i = 1..3 (no constant).
-fn predict_eps(hist: &mut [f64; 3], eps: f64) -> f64 {
+pub(crate) fn predict_eps(hist: &mut [f64; 3], eps: f64) -> f64 {
     let size = hist.len();
     let pos = hist.iter().filter(|v| !v.is_nan()).count();
     let abort = pos + 1 < size;
@@ -199,7 +218,7 @@ pub(crate) fn fmt_e(x: f64, prec: usize) -> String {
 }
 
 /// ppmlhdfe `censor_mu`: mu <- max(mu, 0.05*y, 1e-3).
-fn censor_mu(mu: &mut [f64], y: &[f64]) {
+pub(crate) fn censor_mu(mu: &mut [f64], y: &[f64]) {
     for (m, &yi) in mu.iter_mut().zip(y) {
         let c = (0.05 * yi).max(1e-3);
         if *m < c {
@@ -209,7 +228,7 @@ fn censor_mu(mu: &mut [f64], y: &[f64]) {
 }
 
 /// ppmlhdfe's clean-up of a raw deviance sum (values within macheps of 0) and scaling by 2.
-fn finish_deviance(raw: f64, n: usize) -> f64 {
+pub(crate) fn finish_deviance(raw: f64, n: usize) -> f64 {
     let mut dev = raw;
     if 2.0 * dev / (n as f64) < EPS1 {
         dev = 0.0;
@@ -222,12 +241,12 @@ fn finish_deviance(raw: f64, n: usize) -> f64 {
 }
 
 /// ln y for y > 0 (0 otherwise), the per-observation constant of the Poisson deviance.
-fn ln_y(fam: Family, y: &[f64], pool: &Pool) -> Result<Vec<f64>, RfError> {
+pub(crate) fn ln_y(fam: Family, y: &[f64], pool: &Pool) -> Result<Vec<f64>, RfError> {
     if fam == Family::Logit {
         return Ok(Vec::new());
     }
     let n = y.len();
-    let mut out = par::alloc_uninit::<f64>(n)?;
+    let mut out = par::take_f64_uninit(n)?;
     if n <= CHUNK || pool.threads() <= 1 {
         for (l, &yi) in out.iter_mut().zip(y) {
             l.write(if yi > 0.0 { yi.ln() } else { 0.0 });
@@ -288,24 +307,1157 @@ fn mu_dev_rows(fam: Family, eta: &[f64], y: &[f64], w: Option<&[f64]>, lny: &[f6
             }
         }
         (_, Some(w)) => {
-            let (w, lny) = (&w[..n], &lny[..n]);
-            for j in 0..n {
-                (mu[j], dev[j]) = mu_dev(Family::Poisson, eta[j], y[j], w[j], lny[j]);
+            let w = &w[..n];
+            if lny.is_empty() {
+                for j in 0..n {
+                    let m = family::mean(Family::Poisson, eta[j]);
+                    let yj = y[j];
+                    mu[j] = m;
+                    dev[j] = w[j] * ((m - yj) - if yj > 0.0 { yj * eta[j] } else { 0.0 });
+                }
+            } else {
+                let lny = &lny[..n];
+                for j in 0..n {
+                    (mu[j], dev[j]) = mu_dev(Family::Poisson, eta[j], y[j], w[j], lny[j]);
+                }
             }
         }
         (_, None) => {
-            let lny = &lny[..n];
-            for j in 0..n {
-                (mu[j], dev[j]) = mu_dev(Family::Poisson, eta[j], y[j], 1.0, lny[j]);
+            if lny.is_empty() {
+                for j in 0..n {
+                    let m = family::mean(Family::Poisson, eta[j]);
+                    let yj = y[j];
+                    mu[j] = m;
+                    dev[j] = (m - yj) - if yj > 0.0 { yj * eta[j] } else { 0.0 };
+                }
+            } else {
+                let lny = &lny[..n];
+                for j in 0..n {
+                    (mu[j], dev[j]) = mu_dev(Family::Poisson, eta[j], y[j], 1.0, lny[j]);
+                }
             }
         }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn mu_dev_rows_avx2(fam: Family, eta: &[f64], y: &[f64], w: Option<&[f64]>, lny: &[f64], mu: &mut [f64], dev: &mut [f64]) {
-    mu_dev_rows(fam, eta, y, w, lny, mu, dev)
+    if fam == Family::Logit {
+        mu_dev_rows(fam, eta, y, w, lny, mu, dev);
+        return;
+    }
+    use std::arch::x86_64::*;
+    let n = eta.len();
+    let no_lny = lny.is_empty();
+    let mu_min = _mm256_set1_pd(MU_MIN);
+    let zero = _mm256_setzero_pd();
+    let mut j = 0usize;
+    match (w, no_lny) {
+        (Some(w), false) => {
+            while j + 4 <= n {
+                // SAFETY: `j + 4 <= n` for `eta`, `y`, `w`, `lny`, `mu`, `dev`.
+                unsafe {
+                    let ev = crate::par::loadu_pd256(eta.as_ptr().add(j));
+                    let ee = super::family::exp_pd_avx2(ev);
+                    let m = _mm256_blendv_pd(mu_min, ee, _mm256_cmp_pd::<_CMP_GE_OQ>(ee, mu_min));
+                    crate::par::storeu_pd256(mu.as_mut_ptr().add(j), m);
+                    let yv = crate::par::loadu_pd256(y.as_ptr().add(j));
+                    let wv = crate::par::loadu_pd256(w.as_ptr().add(j));
+                    let lv = crate::par::loadu_pd256(lny.as_ptr().add(j));
+                    let d1 = _mm256_mul_pd(wv, _mm256_sub_pd(m, yv));
+                    let pos = _mm256_cmp_pd::<_CMP_GT_OQ>(yv, zero);
+                    let wy = _mm256_mul_pd(wv, yv);
+                    let d2 = _mm256_and_pd(pos, _mm256_mul_pd(wy, _mm256_sub_pd(lv, ev)));
+                    crate::par::storeu_pd256(dev.as_mut_ptr().add(j), _mm256_add_pd(d1, d2));
+                }
+                j += 4;
+            }
+        }
+        (Some(w), true) => {
+            while j + 4 <= n {
+                // SAFETY: `j + 4 <= n` for `eta`, `y`, `w`, `mu`, `dev`.
+                unsafe {
+                    let ev = crate::par::loadu_pd256(eta.as_ptr().add(j));
+                    let ee = super::family::exp_pd_avx2(ev);
+                    let m = _mm256_blendv_pd(mu_min, ee, _mm256_cmp_pd::<_CMP_GE_OQ>(ee, mu_min));
+                    crate::par::storeu_pd256(mu.as_mut_ptr().add(j), m);
+                    let yv = crate::par::loadu_pd256(y.as_ptr().add(j));
+                    let wv = crate::par::loadu_pd256(w.as_ptr().add(j));
+                    let d1 = _mm256_sub_pd(m, yv);
+                    let pos = _mm256_cmp_pd::<_CMP_GT_OQ>(yv, zero);
+                    let masked_ev = _mm256_and_pd(pos, ev);
+                    let dv = _mm256_mul_pd(wv, _mm256_fnmadd_pd(yv, masked_ev, d1));
+                    crate::par::storeu_pd256(dev.as_mut_ptr().add(j), dv);
+                }
+                j += 4;
+            }
+        }
+        (None, false) => {
+            while j + 4 <= n {
+                // SAFETY: `j + 4 <= n` for `eta`, `y`, `lny`, `mu`, `dev`.
+                unsafe {
+                    let ev = crate::par::loadu_pd256(eta.as_ptr().add(j));
+                    let ee = super::family::exp_pd_avx2(ev);
+                    let m = _mm256_blendv_pd(mu_min, ee, _mm256_cmp_pd::<_CMP_GE_OQ>(ee, mu_min));
+                    crate::par::storeu_pd256(mu.as_mut_ptr().add(j), m);
+                    let yv = crate::par::loadu_pd256(y.as_ptr().add(j));
+                    let d1 = _mm256_sub_pd(m, yv);
+                    let pos = _mm256_cmp_pd::<_CMP_GT_OQ>(yv, zero);
+                    let dv = if _mm256_movemask_pd(pos) != 0 {
+                        let lv = crate::par::loadu_pd256(lny.as_ptr().add(j));
+                        let d2 = _mm256_and_pd(pos, _mm256_mul_pd(yv, _mm256_sub_pd(lv, ev)));
+                        _mm256_add_pd(d1, d2)
+                    } else {
+                        d1
+                    };
+                    crate::par::storeu_pd256(dev.as_mut_ptr().add(j), dv);
+                }
+                j += 4;
+            }
+        }
+        (None, true) => {
+            while j + 4 <= n {
+                // SAFETY: `j + 4 <= n` for `eta`, `y`, `mu`, `dev`.
+                unsafe {
+                    let ev = crate::par::loadu_pd256(eta.as_ptr().add(j));
+                    let ee = super::family::exp_pd_avx2(ev);
+                    let m = _mm256_blendv_pd(mu_min, ee, _mm256_cmp_pd::<_CMP_GE_OQ>(ee, mu_min));
+                    crate::par::storeu_pd256(mu.as_mut_ptr().add(j), m);
+                    let yv = crate::par::loadu_pd256(y.as_ptr().add(j));
+                    let d1 = _mm256_sub_pd(m, yv);
+                    let pos = _mm256_cmp_pd::<_CMP_GT_OQ>(yv, zero);
+                    let masked_ev = _mm256_and_pd(pos, ev);
+                    let dv = _mm256_fnmadd_pd(yv, masked_ev, d1);
+                    crate::par::storeu_pd256(dev.as_mut_ptr().add(j), dv);
+                }
+                j += 4;
+            }
+        }
+    }
+    for i in j..n {
+        let wi = w.map_or(1.0, |wc| wc[i]);
+        if no_lny {
+            let m = family::mean(Family::Poisson, eta[i]);
+            let yi = y[i];
+            mu[i] = m;
+            dev[i] = wi * ((m - yi) - if yi > 0.0 { yi * eta[i] } else { 0.0 });
+        } else {
+            (mu[i], dev[i]) = mu_dev(Family::Poisson, eta[i], y[i], wi, lny[i]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mu_dev_poisson_unweighted_avx2<const NO_LNY: bool>(eta: &[f64], y: &[f64], lny: &[f64], mu: &mut [f64]) -> f64 {
+    use std::arch::x86_64::*;
+    let n = eta.len();
+    let mu_min = _mm256_set1_pd(MU_MIN);
+    let zero = _mm256_setzero_pd();
+    let mut v_acc = zero;
+    let mut j = 0usize;
+    while j + 4 <= n {
+        // SAFETY: `j + 4 <= n` for `eta`, `y`, `mu` (and `lny` when `!NO_LNY`).
+        unsafe {
+            let ev = crate::par::loadu_pd256(eta.as_ptr().add(j));
+            let ee = super::family::exp_pd_avx2(ev);
+            let m = _mm256_blendv_pd(mu_min, ee, _mm256_cmp_pd::<_CMP_GE_OQ>(ee, mu_min));
+            crate::par::storeu_pd256(mu.as_mut_ptr().add(j), m);
+            let yv = crate::par::loadu_pd256(y.as_ptr().add(j));
+            let d1 = _mm256_sub_pd(m, yv);
+            let pos = _mm256_cmp_pd::<_CMP_GT_OQ>(yv, zero);
+            let dv = if NO_LNY {
+                let masked_ev = _mm256_and_pd(pos, ev);
+                _mm256_fnmadd_pd(yv, masked_ev, d1)
+            } else if _mm256_movemask_pd(pos) != 0 {
+                let lv = crate::par::loadu_pd256(lny.as_ptr().add(j));
+                let d2 = _mm256_and_pd(pos, _mm256_mul_pd(yv, _mm256_sub_pd(lv, ev)));
+                _mm256_add_pd(d1, d2)
+            } else {
+                d1
+            };
+            v_acc = _mm256_add_pd(v_acc, dv);
+        }
+        j += 4;
+    }
+    let mut tmp = crate::par::Align32([0.0f64; 4]);
+    // SAFETY: `tmp` holds 4 aligned `f64` elements.
+    unsafe { _mm256_store_pd(tmp.0.as_mut_ptr(), v_acc) };
+    let mut acc = (tmp.0[0] + tmp.0[1]) + (tmp.0[2] + tmp.0[3]);
+    for i in j..n {
+        if NO_LNY {
+            let ev = eta[i];
+            let yi = y[i];
+            let mi = family::mean(Family::Poisson, ev);
+            mu[i] = mi;
+            acc += (mi - yi) - if yi > 0.0 { yi * ev } else { 0.0 };
+        } else {
+            let (mi, di) = mu_dev(Family::Poisson, eta[i], y[i], 1.0, lny[i]);
+            mu[i] = mi;
+            acc += di;
+        }
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn mu_dev_poisson_unweighted_avx512<const NO_LNY: bool>(eta: &[f64], y: &[f64], lny: &[f64], mu: &mut [f64]) -> f64 {
+    use std::arch::x86_64::*;
+    let n = eta.len();
+    let mu_min = _mm512_set1_pd(MU_MIN);
+    let zero = _mm512_setzero_pd();
+    let mut v_acc = zero;
+    let mut j = 0usize;
+    macro_rules! dev8 {
+        ($off:expr, $ev:expr, $ee:expr, $yv:expr) => {{
+            let ge_min = _mm512_cmp_pd_mask::<_CMP_GE_OQ>($ee, mu_min);
+            let m = _mm512_mask_mov_pd(mu_min, ge_min, $ee);
+            _mm512_storeu_pd(mu.as_mut_ptr().add($off), m);
+            let d1 = _mm512_sub_pd(m, $yv);
+            let pos = _mm512_cmp_pd_mask::<_CMP_GT_OQ>($yv, zero);
+            if NO_LNY {
+                let masked_ev = _mm512_maskz_mov_pd(pos, $ev);
+                _mm512_fnmadd_pd($yv, masked_ev, d1)
+            } else if pos != 0 {
+                let lv = _mm512_loadu_pd(lny.as_ptr().add($off));
+                let d2 = _mm512_mul_pd($yv, _mm512_maskz_sub_pd(pos, lv, $ev));
+                _mm512_mask_add_pd(d1, pos, d1, d2)
+            } else {
+                d1
+            }
+        }};
+    }
+    while j + 16 <= n {
+        // SAFETY: `j + 16 <= n` for `eta`, `y`, `mu` (and `lny` when `!NO_LNY`).
+        unsafe {
+            let ev0 = _mm512_loadu_pd(eta.as_ptr().add(j));
+            let ev1 = _mm512_loadu_pd(eta.as_ptr().add(j + 8));
+            let ee0 = super::family::exp_pd_avx512(ev0);
+            let ee1 = super::family::exp_pd_avx512(ev1);
+            let yv0 = _mm512_loadu_pd(y.as_ptr().add(j));
+            let yv1 = _mm512_loadu_pd(y.as_ptr().add(j + 8));
+            let dv0 = dev8!(j, ev0, ee0, yv0);
+            let dv1 = dev8!(j + 8, ev1, ee1, yv1);
+            v_acc = _mm512_add_pd(_mm512_add_pd(v_acc, dv0), dv1);
+        }
+        j += 16;
+    }
+    while j + 8 <= n {
+        // SAFETY: `j + 8 <= n` for `eta`, `y`, `mu` (and `lny` when `!NO_LNY`).
+        unsafe {
+            let ev = _mm512_loadu_pd(eta.as_ptr().add(j));
+            let ee = super::family::exp_pd_avx512(ev);
+            let yv = _mm512_loadu_pd(y.as_ptr().add(j));
+            let dv = dev8!(j, ev, ee, yv);
+            v_acc = _mm512_add_pd(v_acc, dv);
+        }
+        j += 8;
+    }
+    if j + 4 <= n {
+        const K4: __mmask8 = 0x0F;
+        // SAFETY: `j + 4 <= n` and `K4 = 0x0F` restricts memory access to lanes `0..4`.
+        unsafe {
+            let ev = _mm512_maskz_loadu_pd(K4, eta.as_ptr().add(j));
+            let ee = super::family::exp_pd_avx512(ev);
+            let yv = _mm512_maskz_loadu_pd(K4, y.as_ptr().add(j));
+            let ge_min = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(ee, mu_min);
+            let m = _mm512_mask_mov_pd(mu_min, ge_min, ee);
+            _mm512_mask_storeu_pd(mu.as_mut_ptr().add(j), K4, m);
+            let d1 = _mm512_sub_pd(m, yv);
+            let pos = _mm512_mask_cmp_pd_mask::<_CMP_GT_OQ>(K4, yv, zero);
+            let dv = if NO_LNY {
+                let masked_ev = _mm512_maskz_mov_pd(pos, ev);
+                _mm512_fnmadd_pd(yv, masked_ev, d1)
+            } else if pos != 0 {
+                let lv = _mm512_maskz_loadu_pd(K4, lny.as_ptr().add(j));
+                let d2 = _mm512_mul_pd(yv, _mm512_maskz_sub_pd(pos, lv, ev));
+                _mm512_mask_add_pd(d1, pos, d1, d2)
+            } else {
+                d1
+            };
+            v_acc = _mm512_mask_add_pd(v_acc, K4, v_acc, dv);
+        }
+        j += 4;
+    }
+    let mut tmp = crate::par::Align64([0.0f64; 8]);
+    // SAFETY: `tmp` holds 8 aligned `f64` elements.
+    unsafe { _mm512_store_pd(tmp.0.as_mut_ptr(), v_acc) };
+    let mut acc = ((tmp.0[0] + tmp.0[1]) + (tmp.0[2] + tmp.0[3])) + ((tmp.0[4] + tmp.0[5]) + (tmp.0[6] + tmp.0[7]));
+    for i in j..n {
+        if NO_LNY {
+            let ev = eta[i];
+            let yi = y[i];
+            let mi = family::mean(Family::Poisson, ev);
+            mu[i] = mi;
+            acc += (mi - yi) - if yi > 0.0 { yi * ev } else { 0.0 };
+        } else {
+            let (mi, di) = mu_dev(Family::Poisson, eta[i], y[i], 1.0, lny[i]);
+            mu[i] = mi;
+            acc += di;
+        }
+    }
+    acc
+}
+
+/// Result of [`mu_dev_poisson_unweighted_stats_drift`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MuDevDriftStats {
+    pub dev: f64,
+    pub min_pos: f64,
+    pub min_zero: f64,
+    pub min_all: f64,
+    pub all_finite: bool,
+    pub w_ok: bool,
+    pub lo: f64,
+    pub hi: f64,
+    pub l1: f64,
+    pub ws_prev: f64,
+    pub wsq: f64,
+}
+
+/// Fused unweighted Poisson `mu`, deviance sum, `(min_pos, min_zero, min_all)` over `eta`,
+/// `all_finite`, optional weight-drift metrics (`lo`, `hi`, `l1`, `ws_prev`), and `wsq = sum (y - mu)^2 / mu`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(never)]
+unsafe fn mu_dev_poisson_unweighted_stats_drift_avx2_inner<
+    const WITH_PREV: bool,
+    const WANT_RATIO: bool,
+    const WANT_L1: bool,
+    const WANT_WSQ: bool,
+    const NO_LNY: bool,
+>(
+    eta: &[f64],
+    y: &[f64],
+    lny: &[f64],
+    prev_w: Option<&[f64]>,
+    mu: &mut [f64],
+) -> MuDevDriftStats {
+    use std::arch::x86_64::*;
+    let n = eta.len();
+    let prev_ptr = prev_w.map_or(std::ptr::null(), |p| p.as_ptr());
+    let mu_min = _mm256_set1_pd(MU_MIN);
+    let zero = _mm256_setzero_pd();
+    let vinf = _mm256_set1_pd(f64::INFINITY);
+    let sign_bit = _mm256_set1_pd(-0.0);
+    let mut fin_acc = _mm256_castsi256_pd(_mm256_set1_epi64x(-1));
+    let mut w_ok_acc = fin_acc;
+    let mut vmin_pos = vinf;
+    let mut vmin_zero = vinf;
+    let mut vmin_all = vinf;
+    let mut vlo = vinf;
+    let mut vhi = zero;
+    let mut v_acc = zero;
+    let mut v_l1 = zero;
+    let mut v_ws_prev = zero;
+    let mut v_wsq = zero;
+    let mut j = 0usize;
+    const BLK_AVX2: usize = 320;
+    let n_blk = n & !7;
+    while j < n_blk {
+        let blk_end = (j + BLK_AVX2).min(n_blk);
+        // SAFETY: `blk_end <= n` for `eta`, `y`, `mu`, (when `!NO_LNY`) `lny`, and (when `WITH_PREV`) `prev_w`.
+        unsafe {
+            let mut pf0 = j;
+            let pf_init_end = (j + 64).min(blk_end);
+            while pf0 < pf_init_end {
+                _mm_prefetch::<_MM_HINT_T0>(y.as_ptr().add(pf0).cast::<i8>());
+                if WITH_PREV {
+                    _mm_prefetch::<_MM_HINT_T0>(prev_ptr.add(pf0).cast::<i8>());
+                }
+                pf0 += 8;
+            }
+            // Sub-loop A: paired 2x4 exp + clamp into L1-resident `mu[j..blk_end]` with zero stats registers live.
+            let mut blk_all_normal = true;
+            let mut blk_all_f32_safe = true;
+            let vlim80 = _mm256_set1_pd(80.0);
+            let mut a = j;
+            while a < blk_end {
+                if a + 64 < blk_end {
+                    _mm_prefetch::<_MM_HINT_T0>(y.as_ptr().add(a + 64).cast::<i8>());
+                    if WITH_PREV {
+                        _mm_prefetch::<_MM_HINT_T0>(prev_ptr.add(a + 64).cast::<i8>());
+                    }
+                }
+                let ev0 = crate::par::loadu_pd256(eta.as_ptr().add(a));
+                let ev1 = crate::par::loadu_pd256(eta.as_ptr().add(a + 4));
+                let (ee0, ee1, normal) = super::family::exp_pd_avx2_x2_fast(ev0, ev1);
+                let (m0, m1) = if normal {
+                    vmin_all = _mm256_min_pd(vmin_all, _mm256_min_pd(ev0, ev1));
+                    if WANT_WSQ && blk_all_f32_safe {
+                        let emax = _mm256_max_pd(ev0, ev1);
+                        if _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(emax, vlim80)) != 0xF {
+                            blk_all_f32_safe = false;
+                        }
+                    }
+                    (_mm256_max_pd(ee0, mu_min), _mm256_max_pd(ee1, mu_min))
+                } else {
+                    blk_all_normal = false;
+                    blk_all_f32_safe = false;
+                    (
+                        _mm256_blendv_pd(mu_min, ee0, _mm256_cmp_pd::<_CMP_GE_OQ>(ee0, mu_min)),
+                        _mm256_blendv_pd(mu_min, ee1, _mm256_cmp_pd::<_CMP_GE_OQ>(ee1, mu_min)),
+                    )
+                };
+                crate::par::storeu_pd256(mu.as_mut_ptr().add(a), m0);
+                crate::par::storeu_pd256(mu.as_mut_ptr().add(a + 4), m1);
+                a += 8;
+            }
+            // Sub-loop B: deviance + stats + drift from L1-hot `eta`, `mu`, `y`, `prev_w` with zero exp constants live.
+            let vone = _mm256_set1_pd(1.0);
+            macro_rules! stats4 {
+                ($off:expr, $check_fin:expr, $fast_rcp:expr, $b_acc:ident, $b_wsq:ident) => {{
+                    let ev = crate::par::loadu_pd256(eta.as_ptr().add($off));
+                    if $check_fin {
+                        let abs_ev = _mm256_andnot_pd(sign_bit, ev);
+                        fin_acc = _mm256_and_pd(fin_acc, _mm256_cmp_pd::<_CMP_LT_OQ>(abs_ev, vinf));
+                        vmin_all = _mm256_min_pd(ev, vmin_all);
+                    }
+
+                    let yv = crate::par::loadu_pd256(y.as_ptr().add($off));
+                    let pos = _mm256_cmp_pd::<_CMP_GT_OQ>(yv, zero);
+                    let is_zero = _mm256_cmp_pd::<_CMP_EQ_OQ>(yv, zero);
+                    vmin_pos = _mm256_min_pd(_mm256_blendv_pd(vinf, ev, pos), vmin_pos);
+                    vmin_zero = _mm256_min_pd(_mm256_blendv_pd(vinf, ev, is_zero), vmin_zero);
+
+                    let m = crate::par::loadu_pd256(mu.as_ptr().add($off));
+                    if $check_fin {
+                        let m_ok = _mm256_and_pd(_mm256_cmp_pd::<_CMP_GT_OQ>(m, zero), _mm256_cmp_pd::<_CMP_LT_OQ>(m, vinf));
+                        w_ok_acc = _mm256_and_pd(w_ok_acc, m_ok);
+                    }
+
+                    let d1 = _mm256_sub_pd(m, yv);
+                    let dv = if NO_LNY {
+                        _mm256_fnmadd_pd(yv, _mm256_and_pd(pos, ev), d1)
+                    } else if _mm256_movemask_pd(pos) != 0 {
+                        let lv = crate::par::loadu_pd256(lny.as_ptr().add($off));
+                        _mm256_add_pd(d1, _mm256_and_pd(pos, _mm256_mul_pd(yv, _mm256_sub_pd(lv, ev))))
+                    } else {
+                        d1
+                    };
+                    $b_acc = _mm256_add_pd($b_acc, dv);
+
+                    if WANT_WSQ {
+                        if $fast_rcp {
+                            // `m` in `[MU_MIN, exp(80)]` (~[2.2e-14, 5.5e34]): f32 `vrcpps` + 2 NR FMA steps
+                            // achieves ~2e-15 relative accuracy (~4x higher throughput than `vdivpd` on Zen 3).
+                            let r0 = _mm256_cvtps_pd(_mm_rcp_ps(_mm256_cvtpd_ps(m)));
+                            let r1 = _mm256_fmadd_pd(_mm256_fnmadd_pd(m, r0, vone), r0, r0);
+                            let r2 = _mm256_fmadd_pd(_mm256_fnmadd_pd(m, r1, vone), r1, r1);
+                            $b_wsq = _mm256_fmadd_pd(_mm256_mul_pd(d1, r2), d1, $b_wsq);
+                        } else {
+                            let rw = _mm256_sub_pd(yv, m);
+                            $b_wsq = _mm256_fmadd_pd(_mm256_div_pd(rw, m), rw, $b_wsq);
+                        }
+                    }
+                    if WITH_PREV {
+                        let ov = crate::par::loadu_pd256(prev_ptr.add($off));
+                        if WANT_RATIO {
+                            let q = _mm256_div_pd(m, ov);
+                            vlo = _mm256_min_pd(q, vlo);
+                            vhi = _mm256_max_pd(q, vhi);
+                        }
+                        if WANT_L1 {
+                            v_l1 = _mm256_add_pd(v_l1, _mm256_andnot_pd(sign_bit, _mm256_sub_pd(m, ov)));
+                            v_ws_prev = _mm256_add_pd(v_ws_prev, ov);
+                        }
+                    } else if WANT_RATIO {
+                        vlo = _mm256_min_pd(m, vlo);
+                        vhi = _mm256_max_pd(m, vhi);
+                    }
+                }};
+            }
+            let mut b = j;
+            let mut b_acc = v_acc;
+            let mut b_wsq = v_wsq;
+            if blk_all_normal && (!WANT_WSQ || blk_all_f32_safe) {
+                // All `ev` in `j..blk_end` are finite (`|ev| < 700` and `< 80` when `WANT_WSQ`),
+                // `mu` in `[MU_MIN, exp(80)]`, and `vmin_all` was already updated in Sub-loop A.
+                while b < blk_end {
+                    stats4!(b, false, true, b_acc, b_wsq);
+                    stats4!(b + 4, false, true, b_acc, b_wsq);
+                    b += 8;
+                }
+            } else if blk_all_normal {
+                while b < blk_end {
+                    stats4!(b, false, false, b_acc, b_wsq);
+                    stats4!(b + 4, false, false, b_acc, b_wsq);
+                    b += 8;
+                }
+            } else {
+                while b < blk_end {
+                    stats4!(b, true, false, b_acc, b_wsq);
+                    stats4!(b + 4, true, false, b_acc, b_wsq);
+                    b += 8;
+                }
+            }
+            v_acc = b_acc;
+            v_wsq = b_wsq;
+        }
+        j = blk_end;
+    }
+    while j + 4 <= n {
+        // SAFETY: `j + 4 <= n` for `eta`, `y`, `mu`, (when `!NO_LNY`) `lny`, and (when `WITH_PREV`) `prev_w`.
+        unsafe {
+            let ev = crate::par::loadu_pd256(eta.as_ptr().add(j));
+            let abs_ev = _mm256_andnot_pd(sign_bit, ev);
+            let is_fin = _mm256_cmp_pd::<_CMP_LT_OQ>(abs_ev, vinf);
+            fin_acc = _mm256_and_pd(fin_acc, is_fin);
+            vmin_all = _mm256_min_pd(ev, vmin_all);
+
+            let yv = crate::par::loadu_pd256(y.as_ptr().add(j));
+            let pos = _mm256_cmp_pd::<_CMP_GT_OQ>(yv, zero);
+            let is_zero = _mm256_cmp_pd::<_CMP_EQ_OQ>(yv, zero);
+            vmin_pos = _mm256_min_pd(_mm256_blendv_pd(vinf, ev, pos), vmin_pos);
+            vmin_zero = _mm256_min_pd(_mm256_blendv_pd(vinf, ev, is_zero), vmin_zero);
+
+            let ee = super::family::exp_pd_avx2(ev);
+            let m = _mm256_blendv_pd(mu_min, ee, _mm256_cmp_pd::<_CMP_GE_OQ>(ee, mu_min));
+            let m_ok = _mm256_and_pd(_mm256_cmp_pd::<_CMP_GT_OQ>(m, zero), _mm256_cmp_pd::<_CMP_LT_OQ>(m, vinf));
+            w_ok_acc = _mm256_and_pd(w_ok_acc, m_ok);
+            crate::par::storeu_pd256(mu.as_mut_ptr().add(j), m);
+            let d1 = _mm256_sub_pd(m, yv);
+            let dv = if NO_LNY {
+                let masked_ev = _mm256_and_pd(pos, ev);
+                _mm256_fnmadd_pd(yv, masked_ev, d1)
+            } else if _mm256_movemask_pd(pos) != 0 {
+                let lv = crate::par::loadu_pd256(lny.as_ptr().add(j));
+                let d2 = _mm256_and_pd(pos, _mm256_mul_pd(yv, _mm256_sub_pd(lv, ev)));
+                _mm256_add_pd(d1, d2)
+            } else {
+                d1
+            };
+            v_acc = _mm256_add_pd(v_acc, dv);
+            if WANT_WSQ {
+                let rw = _mm256_sub_pd(yv, m);
+                let sq = _mm256_mul_pd(_mm256_div_pd(rw, m), rw);
+                v_wsq = _mm256_add_pd(v_wsq, sq);
+            }
+            if WITH_PREV {
+                let ov = crate::par::loadu_pd256(prev_ptr.add(j));
+                if WANT_RATIO {
+                    let q = _mm256_div_pd(m, ov);
+                    vlo = _mm256_min_pd(q, vlo);
+                    vhi = _mm256_max_pd(q, vhi);
+                }
+                if WANT_L1 {
+                    let diff = _mm256_andnot_pd(sign_bit, _mm256_sub_pd(m, ov));
+                    v_l1 = _mm256_add_pd(v_l1, diff);
+                    v_ws_prev = _mm256_add_pd(v_ws_prev, ov);
+                }
+            } else if WANT_RATIO {
+                vlo = _mm256_min_pd(m, vlo);
+                vhi = _mm256_max_pd(m, vhi);
+            }
+        }
+        j += 4;
+    }
+    let all_finite = _mm256_movemask_pd(fin_acc) == 0xF;
+    let mut w_ok = _mm256_movemask_pd(w_ok_acc) == 0xF;
+    let mut t4 = crate::par::Align32([0.0f64; 4]);
+    // SAFETY: `t4` holds 4 aligned `f64` elements for 256-bit stores.
+    unsafe { _mm256_store_pd(t4.0.as_mut_ptr(), v_acc) };
+    let mut acc = (t4.0[0] + t4.0[1]) + (t4.0[2] + t4.0[3]);
+    let mut acc_wsq = if WANT_WSQ {
+        // SAFETY: `t4` holds 4 aligned `f64` elements.
+        unsafe { _mm256_store_pd(t4.0.as_mut_ptr(), v_wsq) };
+        (t4.0[0] + t4.0[1]) + (t4.0[2] + t4.0[3])
+    } else {
+        0.0
+    };
+    let (mut acc_l1, mut acc_ws_prev) = if WITH_PREV && WANT_L1 {
+        // SAFETY: `t4` holds 4 aligned `f64` elements.
+        unsafe { _mm256_store_pd(t4.0.as_mut_ptr(), v_l1) };
+        let l1 = (t4.0[0] + t4.0[1]) + (t4.0[2] + t4.0[3]);
+        // SAFETY: `t4` holds 4 aligned `f64` elements.
+        unsafe { _mm256_store_pd(t4.0.as_mut_ptr(), v_ws_prev) };
+        let wsp = (t4.0[0] + t4.0[1]) + (t4.0[2] + t4.0[3]);
+        (l1, wsp)
+    } else {
+        (0.0, 0.0)
+    };
+    // SAFETY: `t4` holds 4 aligned `f64` elements for 256-bit stores.
+    unsafe { _mm256_store_pd(t4.0.as_mut_ptr(), vmin_pos) };
+    let mut min_pos = f64::INFINITY;
+    for v in t4.0 {
+        min_pos = min_pos.min(v);
+    }
+    // SAFETY: `t4` holds 4 aligned `f64` elements for 256-bit stores.
+    unsafe { _mm256_store_pd(t4.0.as_mut_ptr(), vmin_zero) };
+    let mut min_zero = f64::INFINITY;
+    for v in t4.0 {
+        min_zero = min_zero.min(v);
+    }
+    // SAFETY: `t4` holds 4 aligned `f64` elements for 256-bit stores.
+    unsafe { _mm256_store_pd(t4.0.as_mut_ptr(), vmin_all) };
+    let mut min_all = f64::INFINITY;
+    for v in t4.0 {
+        min_all = min_all.min(v);
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = 0.0f64;
+    if WANT_RATIO {
+        // SAFETY: `t4` holds 4 aligned `f64` elements for 256-bit stores.
+        unsafe { _mm256_store_pd(t4.0.as_mut_ptr(), vlo) };
+        for v in t4.0 {
+            lo = lo.min(v);
+        }
+        // SAFETY: `t4` holds 4 aligned `f64` elements for 256-bit stores.
+        unsafe { _mm256_store_pd(t4.0.as_mut_ptr(), vhi) };
+        for v in t4.0 {
+            hi = hi.max(v);
+        }
+    }
+    let mut all_finite = all_finite;
+    for i in j..n {
+        let ev = eta[i];
+        let yi = y[i];
+        all_finite &= ev.is_finite();
+        min_all = min_all.min(ev);
+        if yi > 0.0 {
+            min_pos = min_pos.min(ev);
+        } else if yi == 0.0 {
+            min_zero = min_zero.min(ev);
+        }
+        let (mi, di) = if NO_LNY {
+            let mi = family::mean(Family::Poisson, ev);
+            let di = (mi - yi) - if yi > 0.0 { yi * ev } else { 0.0 };
+            (mi, di)
+        } else {
+            mu_dev(Family::Poisson, ev, yi, 1.0, lny[i])
+        };
+        mu[i] = mi;
+        w_ok &= mi.is_finite() && mi > 0.0;
+        acc += di;
+        if WANT_WSQ {
+            let rw = yi - mi;
+            acc_wsq += (rw / mi) * rw;
+        }
+        if WITH_PREV {
+            if let Some(pv) = prev_w {
+                let ov = pv[i];
+                if WANT_RATIO {
+                    let q = mi / ov;
+                    lo = lo.min(q);
+                    hi = hi.max(q);
+                }
+                if WANT_L1 {
+                    acc_l1 += (mi - ov).abs();
+                    acc_ws_prev += ov;
+                }
+            }
+        } else if WANT_RATIO {
+            lo = lo.min(mi);
+            hi = hi.max(mi);
+        }
+    }
+    MuDevDriftStats {
+        dev: acc,
+        min_pos,
+        min_zero,
+        min_all,
+        all_finite,
+        w_ok,
+        lo,
+        hi,
+        l1: acc_l1,
+        ws_prev: acc_ws_prev,
+        wsq: acc_wsq,
+    }
+}
+
+/// Dispatches unweighted Poisson stats + weight-drift accumulation on AVX2/FMA CPUs.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mu_dev_poisson_unweighted_stats_drift_avx2(
+    eta: &[f64],
+    y: &[f64],
+    lny: &[f64],
+    prev_w: Option<&[f64]>,
+    want_ratio: bool,
+    want_l1: bool,
+    want_wsq: bool,
+    mu: &mut [f64],
+) -> MuDevDriftStats {
+    let no_lny = lny.is_empty();
+    macro_rules! go_wsq {
+        ($wp:expr, $wr:expr, $wl:expr, $pw:expr) => {
+            match (want_wsq, no_lny) {
+                (true, true) => unsafe { mu_dev_poisson_unweighted_stats_drift_avx2_inner::<$wp, $wr, $wl, true, true>(eta, y, lny, $pw, mu) },
+                (true, false) => unsafe { mu_dev_poisson_unweighted_stats_drift_avx2_inner::<$wp, $wr, $wl, true, false>(eta, y, lny, $pw, mu) },
+                (false, true) => unsafe { mu_dev_poisson_unweighted_stats_drift_avx2_inner::<$wp, $wr, $wl, false, true>(eta, y, lny, $pw, mu) },
+                (false, false) => unsafe { mu_dev_poisson_unweighted_stats_drift_avx2_inner::<$wp, $wr, $wl, false, false>(eta, y, lny, $pw, mu) },
+            }
+        };
+    }
+    match (prev_w, want_ratio, want_l1) {
+        (_, false, false) | (None, false, _) => go_wsq!(false, false, false, None),
+        (None, true, _) => go_wsq!(false, true, false, None),
+        (Some(pv), true, false) => go_wsq!(true, true, false, Some(pv)),
+        (Some(pv), false, true) => go_wsq!(true, false, true, Some(pv)),
+        (Some(pv), true, true) => go_wsq!(true, true, true, Some(pv)),
+    }
+}
+
+/// AVX-512 unweighted Poisson `mu`, deviance, `(min_pos, min_zero, min_all)`, `all_finite`,
+/// optional weight-drift stats, and optional `wsq = sum (y - mu)^2 / mu` matching
+/// `mu_dev_poisson_unweighted_avx512` bit-for-bit on deviance and `mu`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+unsafe fn mu_dev_poisson_unweighted_stats_drift_avx512_inner<
+    const WITH_PREV: bool,
+    const WANT_RATIO: bool,
+    const WANT_L1: bool,
+    const WANT_WSQ: bool,
+    const NO_LNY: bool,
+>(
+    eta: &[f64],
+    y: &[f64],
+    lny: &[f64],
+    prev_w: Option<&[f64]>,
+    mu: &mut [f64],
+) -> MuDevDriftStats {
+    use std::arch::x86_64::*;
+    let n = eta.len();
+    let mu_min = _mm512_set1_pd(MU_MIN);
+    let zero = _mm512_setzero_pd();
+    let vinf = _mm512_set1_pd(f64::INFINITY);
+
+    let mut v_acc = zero;
+    let mut v_wsq = zero;
+    let mut v_l1 = zero;
+    let mut v_ws_prev = zero;
+    let mut vmin_pos = vinf;
+    let mut vmin_zero = vinf;
+    let mut vmin_all = vinf;
+    let mut vlo = vinf;
+    let mut vhi = zero;
+    let mut nonfin_mask: __mmask8 = 0;
+    let mut w_bad_mask: __mmask8 = 0;
+
+    let pv = if WITH_PREV { prev_w } else { None };
+    let mut j = 0usize;
+    macro_rules! finish8_m {
+        ($off:expr, $ev:expr, $m:expr, $yv:expr) => {{
+            // 0x99 = QNaN (0x01) | +Inf (0x08) | -Inf (0x10) | SNaN (0x80).
+            nonfin_mask |= _mm512_fpclass_pd_mask::<0x99>($ev);
+            vmin_all = _mm512_min_pd($ev, vmin_all);
+            let pos = _mm512_cmp_pd_mask::<_CMP_GT_OQ>($yv, zero);
+            let is_zero = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>($yv, zero);
+            vmin_pos = _mm512_mask_min_pd(vmin_pos, pos, $ev, vmin_pos);
+            vmin_zero = _mm512_mask_min_pd(vmin_zero, is_zero, $ev, vmin_zero);
+
+            // 0xDF = QNaN | +0 | -0 | +Inf | -Inf | FiniteNegative (normal+denormal) | SNaN.
+            w_bad_mask |= _mm512_fpclass_pd_mask::<0xDF>($m);
+
+            let d1 = _mm512_sub_pd($m, $yv);
+            let dv = if NO_LNY {
+                let masked_ev = _mm512_maskz_mov_pd(pos, $ev);
+                _mm512_fnmadd_pd($yv, masked_ev, d1)
+            } else if pos != 0 {
+                let lv = _mm512_loadu_pd(lny.as_ptr().add($off));
+                let d2 = _mm512_mul_pd($yv, _mm512_maskz_sub_pd(pos, lv, $ev));
+                _mm512_mask_add_pd(d1, pos, d1, d2)
+            } else {
+                d1
+            };
+
+            if WANT_WSQ {
+                let rw = _mm512_sub_pd($yv, $m);
+                v_wsq = _mm512_fmadd_pd(_mm512_div_pd(rw, $m), rw, v_wsq);
+            }
+            if WITH_PREV {
+                if let Some(p_slice) = pv {
+                    let ov = _mm512_loadu_pd(p_slice.as_ptr().add($off));
+                    if WANT_RATIO {
+                        let q = _mm512_div_pd($m, ov);
+                        vlo = _mm512_min_pd(q, vlo);
+                        vhi = _mm512_max_pd(q, vhi);
+                    }
+                    if WANT_L1 {
+                        // Exact |m - ov| for all finite/infinite f64s; swapping operand order in min catches NaNs in either input.
+                        let diff = _mm512_sub_pd(_mm512_max_pd($m, ov), _mm512_min_pd(ov, $m));
+                        v_l1 = _mm512_add_pd(v_l1, diff);
+                        v_ws_prev = _mm512_add_pd(v_ws_prev, ov);
+                    }
+                }
+            } else if WANT_RATIO {
+                vlo = _mm512_min_pd($m, vlo);
+                vhi = _mm512_max_pd($m, vhi);
+            }
+            dv
+        }};
+    }
+    const BLK_AVX512: usize = 320;
+    let n_blk = n & !15;
+    while j < n_blk {
+        let blk_end = (j + BLK_AVX512).min(n_blk);
+        // SAFETY: `blk_end <= n` for `eta`, `y`, `mu` (and `lny`/`prev_w` when enabled).
+        unsafe {
+            let mut pf0 = j;
+            let pf_init_end = (j + 64).min(blk_end);
+            while pf0 < pf_init_end {
+                _mm_prefetch::<_MM_HINT_T0>(y.as_ptr().add(pf0).cast::<i8>());
+                if WITH_PREV {
+                    if let Some(p_slice) = pv {
+                        _mm_prefetch::<_MM_HINT_T0>(p_slice.as_ptr().add(pf0).cast::<i8>());
+                    }
+                }
+                pf0 += 8;
+            }
+            // Sub-loop A: 2x8 exp + clamp into L1-resident `mu[j..blk_end]` with zero stats registers live,
+            // overlapping `y` / `prev_w` prefetches with `exp_pd_avx512`.
+            let mut a = j;
+            while a < blk_end {
+                if a + 72 < blk_end {
+                    _mm_prefetch::<_MM_HINT_T0>(y.as_ptr().add(a + 64).cast::<i8>());
+                    _mm_prefetch::<_MM_HINT_T0>(y.as_ptr().add(a + 72).cast::<i8>());
+                    if WITH_PREV {
+                        if let Some(p_slice) = pv {
+                            _mm_prefetch::<_MM_HINT_T0>(p_slice.as_ptr().add(a + 64).cast::<i8>());
+                            _mm_prefetch::<_MM_HINT_T0>(p_slice.as_ptr().add(a + 72).cast::<i8>());
+                        }
+                    }
+                }
+                let ev0 = _mm512_loadu_pd(eta.as_ptr().add(a));
+                let ev1 = _mm512_loadu_pd(eta.as_ptr().add(a + 8));
+                let ee0 = super::family::exp_pd_avx512(ev0);
+                let ee1 = super::family::exp_pd_avx512(ev1);
+                let m0 = _mm512_mask_mov_pd(mu_min, _mm512_cmp_pd_mask::<_CMP_GE_OQ>(ee0, mu_min), ee0);
+                let m1 = _mm512_mask_mov_pd(mu_min, _mm512_cmp_pd_mask::<_CMP_GE_OQ>(ee1, mu_min), ee1);
+                _mm512_storeu_pd(mu.as_mut_ptr().add(a), m0);
+                _mm512_storeu_pd(mu.as_mut_ptr().add(a + 8), m1);
+                a += 16;
+            }
+            // Sub-loop B: deviance + stats + drift from L1-hot `eta`, `mu`, `y`, `prev_w` with zero exp constants live.
+            let mut b = j;
+            while b < blk_end {
+                let ev0 = _mm512_loadu_pd(eta.as_ptr().add(b));
+                let m0 = _mm512_loadu_pd(mu.as_ptr().add(b));
+                let yv0 = _mm512_loadu_pd(y.as_ptr().add(b));
+                let dv0 = finish8_m!(b, ev0, m0, yv0);
+                v_acc = _mm512_add_pd(v_acc, dv0);
+                let ev1 = _mm512_loadu_pd(eta.as_ptr().add(b + 8));
+                let m1 = _mm512_loadu_pd(mu.as_ptr().add(b + 8));
+                let yv1 = _mm512_loadu_pd(y.as_ptr().add(b + 8));
+                let dv1 = finish8_m!(b + 8, ev1, m1, yv1);
+                v_acc = _mm512_add_pd(v_acc, dv1);
+                b += 16;
+            }
+        }
+        j = blk_end;
+    }
+    while j + 8 <= n {
+        // SAFETY: `j + 8 <= n` for `eta`, `y`, `mu` (and `lny`/`prev_w` when enabled).
+        unsafe {
+            let ev = _mm512_loadu_pd(eta.as_ptr().add(j));
+            let ee = super::family::exp_pd_avx512(ev);
+            let m = _mm512_mask_mov_pd(mu_min, _mm512_cmp_pd_mask::<_CMP_GE_OQ>(ee, mu_min), ee);
+            _mm512_storeu_pd(mu.as_mut_ptr().add(j), m);
+            let yv = _mm512_loadu_pd(y.as_ptr().add(j));
+            let dv = finish8_m!(j, ev, m, yv);
+            v_acc = _mm512_add_pd(v_acc, dv);
+        }
+        j += 8;
+    }
+    if j + 4 <= n {
+        const K4: __mmask8 = 0x0F;
+        // SAFETY: `j + 4 <= n` and `K4 = 0x0F` restricts memory access to lanes `0..4`.
+        unsafe {
+            let ev = _mm512_maskz_loadu_pd(K4, eta.as_ptr().add(j));
+            let ee = super::family::exp_pd_avx512(ev);
+            let yv = _mm512_maskz_loadu_pd(K4, y.as_ptr().add(j));
+            nonfin_mask |= _mm512_mask_fpclass_pd_mask::<0x99>(K4, ev);
+            vmin_all = _mm512_mask_min_pd(vmin_all, K4, ev, vmin_all);
+            let pos = _mm512_mask_cmp_pd_mask::<_CMP_GT_OQ>(K4, yv, zero);
+            let is_zero = _mm512_mask_cmp_pd_mask::<_CMP_EQ_OQ>(K4, yv, zero);
+            vmin_pos = _mm512_mask_min_pd(vmin_pos, pos, ev, vmin_pos);
+            vmin_zero = _mm512_mask_min_pd(vmin_zero, is_zero, ev, vmin_zero);
+
+            let ge_min = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(ee, mu_min);
+            let m = _mm512_mask_mov_pd(mu_min, ge_min, ee);
+            _mm512_mask_storeu_pd(mu.as_mut_ptr().add(j), K4, m);
+            w_bad_mask |= _mm512_mask_fpclass_pd_mask::<0xDF>(K4, m);
+
+            let d1 = _mm512_sub_pd(m, yv);
+            let dv = if NO_LNY {
+                let masked_ev = _mm512_maskz_mov_pd(pos, ev);
+                _mm512_fnmadd_pd(yv, masked_ev, d1)
+            } else if pos != 0 {
+                let lv = _mm512_maskz_loadu_pd(K4, lny.as_ptr().add(j));
+                let d2 = _mm512_mul_pd(yv, _mm512_maskz_sub_pd(pos, lv, ev));
+                _mm512_mask_add_pd(d1, pos, d1, d2)
+            } else {
+                d1
+            };
+            v_acc = _mm512_mask_add_pd(v_acc, K4, v_acc, dv);
+
+            if WANT_WSQ {
+                let rw = _mm512_sub_pd(yv, m);
+                v_wsq = _mm512_mask3_fmadd_pd(_mm512_div_pd(rw, m), rw, v_wsq, K4);
+            }
+            if WITH_PREV {
+                if let Some(p_slice) = pv {
+                    let ov = _mm512_mask_loadu_pd(_mm512_set1_pd(1.0), K4, p_slice.as_ptr().add(j));
+                    if WANT_RATIO {
+                        let q = _mm512_div_pd(m, ov);
+                        vlo = _mm512_mask_min_pd(vlo, K4, q, vlo);
+                        vhi = _mm512_mask_max_pd(vhi, K4, q, vhi);
+                    }
+                    if WANT_L1 {
+                        let diff = _mm512_sub_pd(_mm512_max_pd(m, ov), _mm512_min_pd(ov, m));
+                        v_l1 = _mm512_mask_add_pd(v_l1, K4, v_l1, diff);
+                        v_ws_prev = _mm512_mask_add_pd(v_ws_prev, K4, v_ws_prev, ov);
+                    }
+                }
+            } else if WANT_RATIO {
+                vlo = _mm512_mask_min_pd(vlo, K4, m, vlo);
+                vhi = _mm512_mask_max_pd(vhi, K4, m, vhi);
+            }
+        }
+        j += 4;
+    }
+    let mut all_finite = nonfin_mask == 0;
+    let mut w_ok = w_bad_mask == 0;
+    let mut t8 = crate::par::Align64([0.0f64; 8]);
+    let sum8 = |v: __m512d, buf: &mut crate::par::Align64<8>| -> f64 {
+        // SAFETY: `buf` holds 8 aligned `f64` elements.
+        unsafe { _mm512_store_pd(buf.0.as_mut_ptr(), v) };
+        ((buf.0[0] + buf.0[1]) + (buf.0[2] + buf.0[3])) + ((buf.0[4] + buf.0[5]) + (buf.0[6] + buf.0[7]))
+    };
+    let mut acc = sum8(v_acc, &mut t8);
+    let mut acc_wsq = if WANT_WSQ { sum8(v_wsq, &mut t8) } else { 0.0 };
+    let (mut acc_l1, mut acc_ws_prev) = if WITH_PREV && WANT_L1 {
+        (sum8(v_l1, &mut t8), sum8(v_ws_prev, &mut t8))
+    } else {
+        (0.0, 0.0)
+    };
+    // SAFETY: `t8` holds 8 aligned `f64` elements.
+    unsafe { _mm512_store_pd(t8.0.as_mut_ptr(), vmin_pos) };
+    let mut min_pos = f64::INFINITY;
+    for v in t8.0 {
+        min_pos = min_pos.min(v);
+    }
+    // SAFETY: `t8` holds 8 aligned `f64` elements.
+    unsafe { _mm512_store_pd(t8.0.as_mut_ptr(), vmin_zero) };
+    let mut min_zero = f64::INFINITY;
+    for v in t8.0 {
+        min_zero = min_zero.min(v);
+    }
+    // SAFETY: `t8` holds 8 aligned `f64` elements.
+    unsafe { _mm512_store_pd(t8.0.as_mut_ptr(), vmin_all) };
+    let mut min_all = f64::INFINITY;
+    for v in t8.0 {
+        min_all = min_all.min(v);
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = 0.0f64;
+    if WANT_RATIO {
+        // SAFETY: `t8` holds 8 aligned `f64` elements.
+        unsafe { _mm512_store_pd(t8.0.as_mut_ptr(), vlo) };
+        for v in t8.0 {
+            lo = lo.min(v);
+        }
+        // SAFETY: `t8` holds 8 aligned `f64` elements.
+        unsafe { _mm512_store_pd(t8.0.as_mut_ptr(), vhi) };
+        for v in t8.0 {
+            hi = hi.max(v);
+        }
+    }
+    for i in j..n {
+        let ev = eta[i];
+        let yi = y[i];
+        all_finite &= ev.is_finite();
+        min_all = min_all.min(ev);
+        if yi > 0.0 {
+            min_pos = min_pos.min(ev);
+        } else if yi == 0.0 {
+            min_zero = min_zero.min(ev);
+        }
+        let (mi, di) = if NO_LNY {
+            let mi = family::mean(Family::Poisson, ev);
+            let di = (mi - yi) - if yi > 0.0 { yi * ev } else { 0.0 };
+            (mi, di)
+        } else {
+            mu_dev(Family::Poisson, ev, yi, 1.0, lny[i])
+        };
+        mu[i] = mi;
+        w_ok &= mi.is_finite() && mi > 0.0;
+        acc += di;
+        if WANT_WSQ {
+            let rw = yi - mi;
+            acc_wsq += (rw / mi) * rw;
+        }
+        if WITH_PREV {
+            if let Some(pv) = prev_w {
+                let ov = pv[i];
+                if WANT_RATIO {
+                    let q = mi / ov;
+                    lo = lo.min(q);
+                    hi = hi.max(q);
+                }
+                if WANT_L1 {
+                    acc_l1 += (mi - ov).abs();
+                    acc_ws_prev += ov;
+                }
+            }
+        } else if WANT_RATIO {
+            lo = lo.min(mi);
+            hi = hi.max(mi);
+        }
+    }
+    MuDevDriftStats {
+        dev: acc,
+        min_pos,
+        min_zero,
+        min_all,
+        all_finite,
+        w_ok,
+        lo,
+        hi,
+        l1: acc_l1,
+        ws_prev: acc_ws_prev,
+        wsq: acc_wsq,
+    }
+}
+
+/// Dispatches unweighted Poisson stats + weight-drift accumulation on AVX-512F+DQ+VL CPUs.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn mu_dev_poisson_unweighted_stats_drift_avx512(
+    eta: &[f64],
+    y: &[f64],
+    lny: &[f64],
+    prev_w: Option<&[f64]>,
+    want_ratio: bool,
+    want_l1: bool,
+    want_wsq: bool,
+    mu: &mut [f64],
+) -> MuDevDriftStats {
+    let no_lny = lny.is_empty();
+    macro_rules! go_wsq {
+        ($wp:expr, $wr:expr, $wl:expr, $pw:expr) => {
+            match (want_wsq, no_lny) {
+                (true, true) => unsafe { mu_dev_poisson_unweighted_stats_drift_avx512_inner::<$wp, $wr, $wl, true, true>(eta, y, lny, $pw, mu) },
+                (true, false) => unsafe { mu_dev_poisson_unweighted_stats_drift_avx512_inner::<$wp, $wr, $wl, true, false>(eta, y, lny, $pw, mu) },
+                (false, true) => unsafe { mu_dev_poisson_unweighted_stats_drift_avx512_inner::<$wp, $wr, $wl, false, true>(eta, y, lny, $pw, mu) },
+                (false, false) => unsafe { mu_dev_poisson_unweighted_stats_drift_avx512_inner::<$wp, $wr, $wl, false, false>(eta, y, lny, $pw, mu) },
+            }
+        };
+    }
+    match (prev_w, want_ratio, want_l1) {
+        (_, false, false) | (None, false, _) => go_wsq!(false, false, false, None),
+        (None, true, _) => go_wsq!(false, true, false, None),
+        (Some(pv), true, false) => go_wsq!(true, true, false, Some(pv)),
+        (Some(pv), false, true) => go_wsq!(true, false, true, Some(pv)),
+        (Some(pv), true, true) => go_wsq!(true, true, true, Some(pv)),
+    }
+}
+
+/// Fused unweighted Poisson `mu`, deviance sum, `(min_pos, min_zero, min_all)`, `all_finite`,
+/// optional weight-drift statistics, and optional `wsq = sum (y - mu)^2 / mu` for unseparated
+/// unweighted rows with zero offset.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mu_dev_poisson_unweighted_stats_drift(
+    eta: &[f64],
+    y: &[f64],
+    lny: &[f64],
+    prev_w: Option<&[f64]>,
+    want_ratio: bool,
+    want_l1: bool,
+    want_wsq: bool,
+    mu: &mut [f64],
+) -> MuDevDriftStats {
+    let n = eta.len();
+    assert!(
+        y.len() >= n && (lny.is_empty() || lny.len() >= n) && mu.len() >= n && prev_w.is_none_or(|p| p.len() >= n),
+        "mu_dev_poisson_unweighted_stats_drift: slice length mismatch"
+    );
+    #[cfg(target_arch = "x86_64")]
+    if par::has_avx512() {
+        // SAFETY: CPU has AVX-512F+DQ+VL and slice lengths `>= eta.len()` (or empty `lny`) are asserted above.
+        return unsafe { mu_dev_poisson_unweighted_stats_drift_avx512(eta, y, lny, prev_w, want_ratio, want_l1, want_wsq, mu) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if par::has_avx2_fma() {
+        // SAFETY: CPU has AVX2/FMA and slice lengths `>= eta.len()` (or empty `lny`) are asserted above.
+        return unsafe { mu_dev_poisson_unweighted_stats_drift_avx2(eta, y, lny, prev_w, want_ratio, want_l1, want_wsq, mu) };
+    }
+    let no_lny = lny.is_empty();
+    let mut acc = 0.0f64;
+    let mut min_pos = f64::INFINITY;
+    let mut min_zero = f64::INFINITY;
+    let mut min_all = f64::INFINITY;
+    let mut all_finite = true;
+    let mut w_ok = true;
+    let mut lo = f64::INFINITY;
+    let mut hi = 0.0f64;
+    let mut l1 = 0.0f64;
+    let mut ws_prev = 0.0f64;
+    let mut wsq = 0.0f64;
+    for i in 0..n {
+        let ev = eta[i];
+        let yi = y[i];
+        all_finite &= ev.is_finite();
+        min_all = min_all.min(ev);
+        if yi > 0.0 {
+            min_pos = min_pos.min(ev);
+        } else if yi == 0.0 {
+            min_zero = min_zero.min(ev);
+        }
+        let (mi, di) = if no_lny {
+            let mi = family::mean(Family::Poisson, ev);
+            let di = (mi - yi) - if yi > 0.0 { yi * ev } else { 0.0 };
+            (mi, di)
+        } else {
+            mu_dev(Family::Poisson, ev, yi, 1.0, lny[i])
+        };
+        mu[i] = mi;
+        w_ok &= mi.is_finite() && mi > 0.0;
+        acc += di;
+        if want_wsq {
+            let rw = yi - mi;
+            wsq += (rw / mi) * rw;
+        }
+        match prev_w {
+            Some(pv) => {
+                let ov = pv[i];
+                if want_ratio {
+                    let q = mi / ov;
+                    lo = lo.min(q);
+                    hi = hi.max(q);
+                }
+                if want_l1 {
+                    l1 += (mi - ov).abs();
+                    ws_prev += ov;
+                }
+            }
+            None => {
+                if want_ratio {
+                    lo = lo.min(mi);
+                    hi = hi.max(mi);
+                }
+            }
+        }
+    }
+    MuDevDriftStats {
+        dev: acc,
+        min_pos,
+        min_zero,
+        min_all,
+        all_finite,
+        w_ok,
+        lo,
+        hi,
+        l1,
+        ws_prev,
+        wsq,
+    }
 }
 
 /// [`mu_dev_rows`] with the widest vectors of the CPU.
@@ -314,7 +1466,7 @@ fn mu_dev_block(fam: Family, eta: &[f64], y: &[f64], w: Option<&[f64]>, lny: &[f
     #[cfg(target_arch = "x86_64")]
     {
         if par::has_avx2_fma() {
-            // SAFETY: the CPU has AVX2.
+            // SAFETY: the CPU has AVX2 and FMA.
             return unsafe { mu_dev_rows_avx2(fam, eta, y, w, lny, mu, dev) };
         }
     }
@@ -324,21 +1476,62 @@ fn mu_dev_block(fam: Family, eta: &[f64], y: &[f64], w: Option<&[f64]>, lny: &[f
 /// mu of the rows `base..base + eta.len()` from their eta (separated rows pinned to the boundary)
 /// and the sum of the rows' deviance terms, added in row order. Shared by [`update_mu_deviance`]
 /// and the fused pass of [`irls`], so both compute identical values.
-fn mu_dev_chunk(fam: Family, d: &GlmData, base: usize, eta: &[f64], sep: Option<&[bool]>, lny: &[f64], mu: &mut [f64]) -> f64 {
+pub(crate) fn mu_dev_chunk(fam: Family, d: &GlmData, base: usize, eta: &[f64], sep: Option<&[bool]>, lny: &[f64], mu: &mut [f64]) -> f64 {
+    mu_dev_slices(fam, &d.y, d.tw.as_deref(), base, eta, sep, lny, mu)
+}
+
+/// Computes `mu` and deviance for rows `base..base + eta.len()`.
+/// `y`, `tw`, and `lny` are full-sample slices; `eta`, `mu`, and `sep` cover only `[base..]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mu_dev_slices(
+    fam: Family,
+    y: &[f64],
+    tw: Option<&[f64]>,
+    base: usize,
+    eta: &[f64],
+    sep: Option<&[bool]>,
+    lny: &[f64],
+    mu: &mut [f64],
+) -> f64 {
+    let no_lny = lny.is_empty();
+    #[cfg(target_arch = "x86_64")]
+    if fam == Family::Poisson && tw.is_none() && par::has_avx512() && !sep.is_some_and(|s| s.iter().any(|&b| b)) {
+        let n = eta.len();
+        if no_lny {
+            // SAFETY: CPU has AVX-512F+DQ+VL and slices cover `0..n` / `base..base + n`.
+            return unsafe { mu_dev_poisson_unweighted_avx512::<true>(eta, &y[base..base + n], &[][..], mu) };
+        }
+        // SAFETY: CPU has AVX-512F+DQ+VL and slices cover `0..n` / `base..base + n`.
+        return unsafe { mu_dev_poisson_unweighted_avx512::<false>(eta, &y[base..base + n], &lny[base..base + n], mu) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if fam == Family::Poisson && tw.is_none() && par::has_avx2_fma() && !sep.is_some_and(|s| s.iter().any(|&b| b)) {
+        let n = eta.len();
+        if no_lny {
+            // SAFETY: CPU has AVX2/FMA and slices cover `0..n` / `base..base + n`.
+            return unsafe { mu_dev_poisson_unweighted_avx2::<true>(eta, &y[base..base + n], &[][..], mu) };
+        }
+        // SAFETY: CPU has AVX2/FMA and slices cover `0..n` / `base..base + n`.
+        return unsafe { mu_dev_poisson_unweighted_avx2::<false>(eta, &y[base..base + n], &lny[base..base + n], mu) };
+    }
     let logit = fam == Family::Logit;
-    let tw = d.tw.as_deref();
     let mut dev = [0.0; ROW_BLOCK];
     let mut acc = 0.0;
     for (b, (ec, mc)) in eta.chunks(ROW_BLOCK).zip(mu.chunks_mut(ROW_BLOCK)).enumerate() {
         let rows = base + b * ROW_BLOCK..base + b * ROW_BLOCK + ec.len();
-        let (yc, wc) = (&d.y[rows.clone()], tw.map(|t| &t[rows.clone()]));
-        let lc = if logit { &[][..] } else { &lny[rows.clone()] };
+        let (yc, wc) = (&y[rows.clone()], tw.map(|t| &t[rows.clone()]));
+        let lc = if logit || no_lny { &[][..] } else { &lny[rows.clone()] };
         mu_dev_block(fam, ec, yc, wc, lc, mc, &mut dev);
         if let Some(sep) = sep {
-            for j in (0..ec.len()).filter(|&j| sep[rows.start + j]) {
+            for j in (0..ec.len()).filter(|&j| sep[b * ROW_BLOCK + j]) {
                 mc[j] = if logit && yc[j] > 0.0 { 1.0 - MU_MIN } else { MU_MIN };
                 if !logit {
-                    dev[j] = poisson_dev(mc[j], ec[j], yc[j], wc.map_or(1.0, |w| w[j]), lc[j]);
+                    let wi = wc.map_or(1.0, |w| w[j]);
+                    dev[j] = if no_lny {
+                        wi * ((mc[j] - yc[j]) - if yc[j] > 0.0 { yc[j] * ec[j] } else { 0.0 })
+                    } else {
+                        poisson_dev(mc[j], ec[j], yc[j], wi, lc[j])
+                    };
                 }
             }
         }
@@ -353,7 +1546,10 @@ fn mu_dev_chunk(fam: Family, d: &GlmData, base: usize, eta: &[f64], sep: Option<
 /// mu (standardized scale) in the same pass. Each fixed chunk sums its rows in order and the chunk
 /// sums are added in chunk order, so the result does not depend on the thread count.
 fn update_mu_deviance(fam: Family, d: &GlmData, eta: &[f64], sep: Option<&[bool]>, lny: &[f64], mu: &mut [f64], pool: &Pool) -> f64 {
-    let chunk = |(c, mc): (usize, &mut [f64])| mu_dev_chunk(fam, d, c * CHUNK, &eta[c * CHUNK..c * CHUNK + mc.len()], sep, lny, mc);
+    let chunk = |(c, mc): (usize, &mut [f64])| {
+        let base = c * CHUNK;
+        mu_dev_chunk(fam, d, base, &eta[base..base + mc.len()], sep.map(|s| &s[base..base + mc.len()]), lny, mc)
+    };
     let total = if d.n <= CHUNK || pool.threads() <= 1 {
         mu.chunks_mut(CHUNK).enumerate().map(chunk).fold(0.0, |a, p| a + p)
     } else {
@@ -458,13 +1654,32 @@ pub(crate) fn irls(
         let predicted = predict_eps(&mut hist, eps);
         // ppmlhdfe `iter_fast_solver` (normal equations while far from convergence).
         // (Mata: a missing prediction compares as +inf, so it allows the fast solver.)
-        let fast = k > 0 && c.ml_ltol.is_none() && tol_in > c.tol * 11.0 && (predicted.is_nan() || predicted > c.tol);
+        // Never stay on the fast solver once `eps < c.tol` (including `eps == 0.0`, where
+        // `predict_eps` yields `NaN` and would otherwise trap `tol_in > c.tol * 11.0` forever).
+        let fast = k > 0
+            && c.ml_ltol.is_none()
+            && tol_in > c.tol * 11.0
+            && (eps.is_nan() || eps >= c.tol)
+            && (predicted.is_nan() || predicted > c.tol);
 
         // (a) weights, (b) working variable, written with X into the [z, X] block (values within
         // ztol of 0 edited to 0, Mata `_edittozerotol`). Fixed chunks of plain loops.
         let tw = d.tw.as_deref();
         let off = d.off.as_deref();
         let fill_chunk = |base: usize, bc: &mut [f64], wc: &mut [f64], zc: &mut [f64]| {
+            if k == 1 {
+                for (j, ((row, wi), zi)) in bc.chunks_exact_mut(2).zip(wc.iter_mut()).zip(zc.iter_mut()).enumerate() {
+                    let i = base + j;
+                    *wi = tw.map_or(1.0, |t| t[i]) * family::irls_weight(fam, mu[i]);
+                    let e = eta[i] - off.map_or(0.0, |o| o[i]);
+                    let zval = family::working(fam, e, d.y[i], mu[i]);
+                    *zi = zval;
+                    row[0] = if zval.abs() <= ztol { 0.0 } else { zval };
+                    let xv = d.x[i];
+                    row[1] = if x_has_tiny && xv.abs() <= ztol { 0.0 } else { xv };
+                }
+                return;
+            }
             for (j, ((row, wi), zi)) in bc.chunks_exact_mut(r).zip(wc.iter_mut()).zip(zc.iter_mut()).enumerate() {
                 let i = base + j;
                 *wi = tw.map_or(1.0, |t| t[i]) * family::irls_weight(fam, mu[i]);
@@ -571,25 +1786,60 @@ pub(crate) fn irls(
         crate::solve::log_phase(ctx, &mut t_phase, "irls: coefficients");
 
         // (e) working residuals and eta = z - resid (+ offset), keeping the previous eta; without
-        // the mu separation check (which needs the new eta first), (f) mu and the deviance terms
-        // in the same pass (same per-row arithmetic and chunk sums as update_mu_deviance).
+        // the mu separation check (which needs the new eta bounds first), (f) mu and the deviance terms
+        // in the same pass (same per-row arithmetic and chunk sums as update_mu_deviance). When checking
+        // separation, accumulate `(min_pos, max_zero)` bounds in this pass too.
         let fused = !c.check_sep;
         let anchor_iter1 = c.fixest && iter == 1;
-        let step_chunk = |base: usize, rc: &mut [f64], ec: &mut [f64], mut oc: Option<&mut [f64]>, mc: &mut [f64]| -> f64 {
-            for (j, (e, et)) in rc.iter_mut().zip(ec.iter_mut()).enumerate() {
-                let i = base + j;
-                let row = &block[i * r..(i + 1) * r];
-                *e = row[0] - beta.iter().zip(&row[1..]).map(|(b, x)| b * x).sum::<f64>();
-                let off_i = off.map_or(0.0, |o| o[i]);
-                if let Some(oc) = oc.as_deref_mut() {
-                    oc[j] = if anchor_iter1 { shift0 + off_i } else { *et };
+        let y = &d.y;
+        let step_chunk = |base: usize, rc: &mut [f64], ec: &mut [f64], mut oc: Option<&mut [f64]>, mc: &mut [f64]| -> (f64, f64, f64) {
+            let (mut mp, mut mz) = (f64::INFINITY, f64::NEG_INFINITY);
+            if k == 1 {
+                let b0 = beta[0];
+                for (j, (e, et)) in rc.iter_mut().zip(ec.iter_mut()).enumerate() {
+                    let i = base + j;
+                    let idx = i * 2;
+                    let prod = 0.0 + b0 * block[idx + 1];
+                    *e = block[idx] - prod;
+                    let off_i = off.map_or(0.0, |o| o[i]);
+                    if let Some(oc) = oc.as_deref_mut() {
+                        oc[j] = if anchor_iter1 { shift0 + off_i } else { *et };
+                    }
+                    let new_eta = z[i] - *e + off_i;
+                    *et = new_eta;
+                    if c.check_sep {
+                        if y[i] > 0.0 {
+                            mp = mp.min(new_eta);
+                        } else if y[i] == 0.0 {
+                            mz = mz.max(new_eta);
+                        }
+                    }
                 }
-                *et = z[i] - *e + off_i;
+            } else {
+                for (j, (e, et)) in rc.iter_mut().zip(ec.iter_mut()).enumerate() {
+                    let i = base + j;
+                    let row = &block[i * r..(i + 1) * r];
+                    *e = row[0] - beta.iter().zip(&row[1..]).map(|(b, x)| b * x).sum::<f64>();
+                    let off_i = off.map_or(0.0, |o| o[i]);
+                    if let Some(oc) = oc.as_deref_mut() {
+                        oc[j] = if anchor_iter1 { shift0 + off_i } else { *et };
+                    }
+                    let new_eta = z[i] - *e + off_i;
+                    *et = new_eta;
+                    if c.check_sep {
+                        if y[i] > 0.0 {
+                            mp = mp.min(new_eta);
+                        } else if y[i] == 0.0 {
+                            mz = mz.max(new_eta);
+                        }
+                    }
+                }
             }
-            if fused { mu_dev_chunk(fam, d, base, ec, None, &lny, mc) } else { 0.0 }
+            let dev_part = if fused { mu_dev_chunk(fam, d, base, ec, None, &lny, mc) } else { 0.0 };
+            (dev_part, mp, mz)
         };
-        let fused_sum = if n <= CHUNK || pool.threads() <= 1 {
-            let mut total = 0.0;
+        let (fused_sum, min_pos, max_zero) = if n <= CHUNK || pool.threads() <= 1 {
+            let (mut total, mut mp, mut mz) = (0.0, f64::INFINITY, f64::NEG_INFINITY);
             if need_old_eta {
                 for (ci, (((rc, ec), oc), mc)) in resid
                     .chunks_mut(CHUNK)
@@ -598,16 +1848,22 @@ pub(crate) fn irls(
                     .zip(mu.chunks_mut(CHUNK))
                     .enumerate()
                 {
-                    total += step_chunk(ci * CHUNK, rc, ec, Some(oc), mc);
+                    let (s, lmp, lmz) = step_chunk(ci * CHUNK, rc, ec, Some(oc), mc);
+                    total += s;
+                    mp = mp.min(lmp);
+                    mz = mz.max(lmz);
                 }
             } else {
                 for (ci, ((rc, ec), mc)) in resid.chunks_mut(CHUNK).zip(eta.chunks_mut(CHUNK)).zip(mu.chunks_mut(CHUNK)).enumerate() {
-                    total += step_chunk(ci * CHUNK, rc, ec, None, mc);
+                    let (s, lmp, lmz) = step_chunk(ci * CHUNK, rc, ec, None, mc);
+                    total += s;
+                    mp = mp.min(lmp);
+                    mz = mz.max(lmz);
                 }
             }
-            total
+            (total, mp, mz)
         } else if need_old_eta {
-            let parts: Vec<f64> = pool.install(|| {
+            let parts: Vec<(f64, f64, f64)> = pool.install(|| {
                 resid
                     .par_chunks_mut(CHUNK)
                     .zip(eta.par_chunks_mut(CHUNK))
@@ -617,9 +1873,9 @@ pub(crate) fn irls(
                     .map(|(ci, (((rc, ec), oc), mc))| step_chunk(ci * CHUNK, rc, ec, Some(oc), mc))
                     .collect()
             });
-            parts.iter().fold(0.0, |a, p| a + p)
+            parts.into_iter().fold((0.0, f64::INFINITY, f64::NEG_INFINITY), |a, p| (a.0 + p.0, a.1.min(p.1), a.2.max(p.2)))
         } else {
-            let parts: Vec<f64> = pool.install(|| {
+            let parts: Vec<(f64, f64, f64)> = pool.install(|| {
                 resid
                     .par_chunks_mut(CHUNK)
                     .zip(eta.par_chunks_mut(CHUNK))
@@ -628,66 +1884,58 @@ pub(crate) fn irls(
                     .map(|(ci, ((rc, ec), mc))| step_chunk(ci * CHUNK, rc, ec, None, mc))
                     .collect()
             });
-            parts.iter().fold(0.0, |a, p| a + p)
+            parts.into_iter().fold((0.0, f64::INFINITY, f64::NEG_INFINITY), |a, p| (a.0 + p.0, a.1.min(p.1), a.2.max(p.2)))
         };
-        if c.check_sep {
+        let sep_dev_sum = if c.check_sep {
             // ppmlhdfe: tolerance in terms of mu, made more conservative when eta is low for y > 0.
-            let y = &d.y;
-            let bounds = par::map_chunks(pool, n, CHUNK, |_, range| {
-                let (mut mp, mut mz) = (f64::INFINITY, f64::NEG_INFINITY);
-                for i in range {
-                    if y[i] > 0.0 {
-                        mp = mp.min(eta[i]);
-                    } else if y[i] == 0.0 {
-                        mz = mz.max(eta[i]);
-                    }
-                }
-                (mp, mz)
-            });
-            let (min_pos, max_zero) = bounds.into_iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, b| (a.0.min(b.0), a.1.max(b.1)));
             let adj0 = log_septol + (min_pos + 5.0).min(0.0);
             // Logit: the mirror rule for y = 1 (mu within mu_tol of 1).
             let adj1 = log_septol + (-max_zero + 5.0).min(0.0);
-            if n <= CHUNK || pool.threads() <= 1 {
+            let sep_chunk = |ci: usize, sc: &mut [bool], mc: &mut [f64]| -> (usize, f64) {
+                let base = ci * CHUNK;
                 let mut cnt = 0usize;
-                for i in 0..n {
+                for (j, s) in sc.iter_mut().enumerate() {
+                    let i = base + j;
                     let at_zero = y[i] == 0.0 && eta[i] <= adj0;
                     let at_one = fam == Family::Logit && y[i] > 0.0 && -eta[i] <= adj1;
                     if at_zero || at_one {
-                        sep[i] = true;
+                        *s = true;
                     }
-                    if sep[i] {
+                    if *s {
                         cnt += 1;
                     }
                 }
-                n_sep = cnt;
+                let dev_part = mu_dev_chunk(fam, d, base, &eta[base..base + sc.len()], Some(sc), &lny, mc);
+                (cnt, dev_part)
+            };
+            let (cnt, dev_raw) = if n <= CHUNK || pool.threads() <= 1 {
+                let (mut cnt, mut dev_raw) = (0usize, 0.0);
+                for (ci, (sc, mc)) in sep.chunks_mut(CHUNK).zip(mu.chunks_mut(CHUNK)).enumerate() {
+                    let (c1, d1) = sep_chunk(ci, sc, mc);
+                    cnt += c1;
+                    dev_raw += d1;
+                }
+                (cnt, dev_raw)
             } else {
-                let parts: Vec<usize> = pool.install(|| {
-                    sep.par_chunks_mut(CHUNK).enumerate().map(|(ci, sc)| {
-                        let base = ci * CHUNK;
-                        let mut cnt = 0usize;
-                        for (j, s) in sc.iter_mut().enumerate() {
-                            let i = base + j;
-                            let at_zero = y[i] == 0.0 && eta[i] <= adj0;
-                            let at_one = fam == Family::Logit && y[i] > 0.0 && -eta[i] <= adj1;
-                            if at_zero || at_one {
-                                *s = true;
-                            }
-                            if *s {
-                                cnt += 1;
-                            }
-                        }
-                        cnt
-                    }).collect()
+                let parts: Vec<(usize, f64)> = pool.install(|| {
+                    sep.par_chunks_mut(CHUNK)
+                        .zip(mu.par_chunks_mut(CHUNK))
+                        .enumerate()
+                        .map(|(ci, (sc, mc))| sep_chunk(ci, sc, mc))
+                        .collect()
                 });
-                n_sep = parts.into_iter().sum();
-            }
-        }
+                parts.into_iter().fold((0usize, 0.0), |a, p| (a.0 + p.0, a.1 + p.1))
+            };
+            n_sep = cnt;
+            dev_raw
+        } else {
+            fused_sum
+        };
         crate::solve::log_phase(ctx, &mut t_phase, "irls: eta, separation");
         // (f) mu, deviance.
         let sep_ref = c.check_sep.then_some(sep.as_slice());
         let old_dev = if (c.fixest || c.init_mean) && iter == 1 { dev0 } else { dev };
-        dev = if fused { finish_deviance(fused_sum, d.n) } else { update_mu_deviance(fam, d, eta, sep_ref, &lny, mu, pool) };
+        dev = finish_deviance(sep_dev_sum, d.n);
         let mut halved = false;
         if c.fixest {
             // fixest step halving (both families): unless the deviance change is already below
@@ -883,6 +2131,7 @@ pub(crate) fn irls(
                 beta,
                 resid,
                 coefs: warm,
+                robust_stats: None,
                 separated: sep,
                 n_sep,
                 tol_in,
@@ -931,5 +2180,263 @@ mod tests {
         assert_eq!(fmt_e(1e-4, 1), "1.0e-04");
         assert!(inrange(1e-8, 1e-9, f64::NAN));
         assert!(!inrange(1e-8, f64::NAN, 1.0));
+    }
+
+    #[test]
+    fn mu_dev_slices_poisson_some_sep_all_false_matches_fallback() {
+        let base = 7usize;
+        let len = 37usize;
+        let n_tot = base + len + 5;
+        let y: Vec<f64> = (0..n_tot).map(|i| if i % 4 == 0 { 0.0 } else { ((i % 7) + 1) as f64 * 0.7 }).collect();
+        let lny: Vec<f64> = y.iter().map(|&yi| if yi > 0.0 { yi.ln() } else { 0.0 }).collect();
+        let eta: Vec<f64> = (0..len).map(|i| -12.0 + (i as f64) * 0.45).collect();
+        let all_false = vec![false; len];
+        let mut mixed = vec![false; len];
+        mixed[5] = true;
+        mixed[34] = true;
+
+        let mut mu_none = vec![0.0; len];
+        let mut mu_all_false = vec![0.0; len];
+        let d_none = mu_dev_slices(Family::Poisson, &y, None, base, &eta, None, &lny, &mut mu_none);
+        let d_all_false = mu_dev_slices(Family::Poisson, &y, None, base, &eta, Some(&all_false), &lny, &mut mu_all_false);
+        assert_eq!(d_none.to_bits(), d_all_false.to_bits());
+        assert!(mu_none.iter().zip(&mu_all_false).all(|(a, b)| a.to_bits() == b.to_bits()));
+
+        let mut mu_mixed = vec![0.0; len];
+        let d_mixed = mu_dev_slices(Family::Poisson, &y, None, base, &eta, Some(&mixed), &lny, &mut mu_mixed);
+        let mut d_ref = 0.0f64;
+        for i in 0..len {
+            let (m_sc, di_sc) = if mixed[i] {
+                let ms = MU_MIN;
+                (ms, poisson_dev(ms, eta[i], y[base + i], 1.0, lny[base + i]))
+            } else {
+                mu_dev(Family::Poisson, eta[i], y[base + i], 1.0, lny[base + i])
+            };
+            assert!((mu_mixed[i] - m_sc).abs() < 1e-12 * m_sc.max(1.0), "mu[{i}]");
+            d_ref += di_sc;
+        }
+        assert!((d_mixed - d_ref).abs() < 1e-11 * d_ref.max(1.0), "dev mixed {d_mixed} vs {d_ref}");
+    }
+
+    #[test]
+    fn mu_dev_poisson_unweighted_stats_matches_scalar_and_edge_cases() {
+        for n in [0usize, 1, 3, 4, 7, 15, 257] {
+            let y: Vec<f64> = (0..n).map(|i| if i % 3 == 0 { 0.0 } else { (i % 5 + 1) as f64 * 0.8 }).collect();
+            let lny: Vec<f64> = y.iter().map(|&yi| if yi > 0.0 { yi.ln() } else { 0.0 }).collect();
+            let eta: Vec<f64> = (0..n).map(|i| -10.0 + ((i * 7) % 19) as f64 * 0.65).collect();
+            let prev_w: Vec<f64> = (0..n).map(|i| 0.25 + ((i * 11) % 13) as f64 * 0.31).collect();
+
+            let mut mu_ref = vec![0.0; n];
+            let dev_ref = if n > 0 {
+                mu_dev_slices(Family::Poisson, &y, None, 0, &eta, None, &lny, &mut mu_ref)
+            } else {
+                0.0
+            };
+
+            let combos = [
+                (false, false, false),
+                (false, true, false),
+                (true, true, false),
+                (true, false, true),
+                (true, true, true),
+            ];
+            for &(use_prev, want_ratio, want_l1) in &combos {
+                for want_wsq in [false, true] {
+                    let mut mu_got = vec![0.0; n];
+                    let pw = use_prev.then_some(prev_w.as_slice());
+                    let ds = mu_dev_poisson_unweighted_stats_drift(&eta, &y, &lny, pw, want_ratio, want_l1, want_wsq, &mut mu_got);
+
+                    let mut mp_ref = f64::INFINITY;
+                    let mut mz_ref = f64::INFINITY;
+                    let mut ma_ref = f64::INFINITY;
+                    let mut lo_ref = f64::INFINITY;
+                    let mut hi_ref = 0.0f64;
+                    let mut l1_ref = 0.0f64;
+                    let mut wsp_ref = 0.0f64;
+                    let mut wsq_ref = 0.0f64;
+                    for i in 0..n {
+                        ma_ref = ma_ref.min(eta[i]);
+                        if y[i] > 0.0 {
+                            mp_ref = mp_ref.min(eta[i]);
+                        } else if y[i] == 0.0 {
+                            mz_ref = mz_ref.min(eta[i]);
+                        }
+                        let mi = mu_ref[i];
+                        match pw {
+                            Some(pv) => {
+                                let ov = pv[i];
+                                if want_ratio {
+                                    let q = mi / ov;
+                                    lo_ref = lo_ref.min(q);
+                                    hi_ref = hi_ref.max(q);
+                                }
+                                if want_l1 {
+                                    l1_ref += (mi - ov).abs();
+                                    wsp_ref += ov;
+                                }
+                            }
+                            None => {
+                                if want_ratio {
+                                    lo_ref = lo_ref.min(mi);
+                                    hi_ref = hi_ref.max(mi);
+                                }
+                            }
+                        }
+                        if want_wsq {
+                            let rw = y[i] - mi;
+                            wsq_ref += (rw / mi) * rw;
+                        }
+                    }
+                    assert!(ds.all_finite);
+                    assert_eq!(ds.dev.to_bits(), dev_ref.to_bits(), "dev n={n} {use_prev}/{want_ratio}/{want_l1}/{want_wsq}");
+                    assert_eq!(ds.min_pos.to_bits(), mp_ref.to_bits());
+                    assert_eq!(ds.min_zero.to_bits(), mz_ref.to_bits());
+                    assert_eq!(ds.min_all.to_bits(), ma_ref.to_bits());
+                    assert_eq!(ds.lo.to_bits(), lo_ref.to_bits(), "lo n={n} {use_prev}/{want_ratio}/{want_l1}/{want_wsq}");
+                    assert_eq!(ds.hi.to_bits(), hi_ref.to_bits(), "hi n={n} {use_prev}/{want_ratio}/{want_l1}/{want_wsq}");
+                    if !want_l1 || !use_prev {
+                        assert_eq!(ds.l1.to_bits(), 0.0f64.to_bits(), "l1 zero n={n}");
+                        assert_eq!(ds.ws_prev.to_bits(), 0.0f64.to_bits(), "wsp zero n={n}");
+                    } else {
+                        assert!((ds.l1 - l1_ref).abs() <= 1e-13 * l1_ref.max(1.0), "l1 n={n} got={} ref={}", ds.l1, l1_ref);
+                        assert!((ds.ws_prev - wsp_ref).abs() <= 1e-13 * wsp_ref.max(1.0), "wsp n={n} got={} ref={}", ds.ws_prev, wsp_ref);
+                    }
+                    if !want_wsq {
+                        assert_eq!(ds.wsq.to_bits(), 0.0f64.to_bits(), "wsq zero n={n}");
+                    } else {
+                        assert!((ds.wsq - wsq_ref).abs() <= 1e-13 * wsq_ref.max(1.0), "wsq n={n} got={} ref={}", ds.wsq, wsq_ref);
+                    }
+                    assert!(mu_got.iter().zip(&mu_ref).all(|(a, b)| a.to_bits() == b.to_bits()));
+                }
+            }
+        }
+
+        // Mixed finite, +Inf, -Inf, and NaN cases (covering vector + tail), with and without drift.
+        let y_edge: Vec<f64> = vec![1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 1.0];
+        let lny_edge: Vec<f64> = y_edge.iter().map(|&yi| if yi > 0.0 { yi.ln() } else { 0.0 }).collect();
+        let pw_edge: Vec<f64> = vec![0.5, 1.2, 0.7, 2.0, 1.1, 0.9, 1.5];
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            for pos in [1usize, 5] {
+                let mut eta = vec![-2.0, 0.5, -1.5, -3.0, 1.0, -4.0, 0.0];
+                eta[pos] = bad;
+                let mut mu = vec![0.0; eta.len()];
+                let ds0 = mu_dev_poisson_unweighted_stats_drift(&eta, &y_edge, &lny_edge, None, false, false, false, &mut mu);
+                assert!(!ds0.all_finite, "bad={bad} pos={pos}");
+                let exp_w_ok0 = mu.iter().all(|&wi| wi.is_finite() && wi > 0.0);
+                assert_eq!(ds0.w_ok, exp_w_ok0, "bad={bad} pos={pos}");
+                let ds = mu_dev_poisson_unweighted_stats_drift(&eta, &y_edge, &lny_edge, Some(&pw_edge), true, true, true, &mut mu);
+                assert!(!ds.all_finite, "drift bad={bad} pos={pos}");
+                let exp_w_ok = mu.iter().all(|&wi| wi.is_finite() && wi > 0.0);
+                assert_eq!(ds.w_ok, exp_w_ok, "drift bad={bad} pos={pos}");
+                let mut mp_r = f64::INFINITY;
+                let mut mz_r = f64::INFINITY;
+                let mut ma_r = f64::INFINITY;
+                for i in 0..eta.len() {
+                    ma_r = ma_r.min(eta[i]);
+                    if y_edge[i] > 0.0 {
+                        mp_r = mp_r.min(eta[i]);
+                    } else if y_edge[i] == 0.0 {
+                        mz_r = mz_r.min(eta[i]);
+                    }
+                }
+                assert_eq!(ds0.min_pos.to_bits(), mp_r.to_bits());
+                assert_eq!(ds0.min_zero.to_bits(), mz_r.to_bits());
+                assert_eq!(ds0.min_all.to_bits(), ma_r.to_bits());
+                assert_eq!(ds.min_pos.to_bits(), mp_r.to_bits());
+                assert_eq!(ds.min_zero.to_bits(), mz_r.to_bits());
+                assert_eq!(ds.min_all.to_bits(), ma_r.to_bits());
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mu_dev_poisson_unweighted_stats_avx512_matches_avx2() {
+        if !par::has_avx512() || !par::has_avx2_fma() {
+            return;
+        }
+        for n in [0usize, 1, 7, 8, 9, 15, 16, 17, 257] {
+            let y: Vec<f64> = (0..n).map(|i| if i % 3 == 0 { 0.0 } else { (i % 5 + 1) as f64 * 0.8 }).collect();
+            let lny: Vec<f64> = y.iter().map(|&yi| if yi > 0.0 { yi.ln() } else { 0.0 }).collect();
+            let eta: Vec<f64> = (0..n).map(|i| -10.0 + ((i * 7) % 19) as f64 * 0.65).collect();
+            let prev_w: Vec<f64> = (0..n).map(|i| 0.25 + ((i * 11) % 13) as f64 * 0.31).collect();
+            let combos = [
+                (false, false, false),
+                (false, true, false),
+                (true, true, false),
+                (true, false, true),
+                (true, true, true),
+            ];
+            for &(use_prev, want_ratio, want_l1) in &combos {
+                for want_wsq in [false, true] {
+                    for use_lny in [false, true] {
+                        let lny_s = if use_lny { lny.as_slice() } else { &[] };
+                        let pw = use_prev.then_some(prev_w.as_slice());
+                        let mut mu512 = vec![0.0; n];
+                        let mut mu2 = vec![0.0; n];
+                        let d512 = unsafe { mu_dev_poisson_unweighted_stats_drift_avx512(&eta, &y, lny_s, pw, want_ratio, want_l1, want_wsq, &mut mu512) };
+                        let d2 = unsafe { mu_dev_poisson_unweighted_stats_drift_avx2(&eta, &y, lny_s, pw, want_ratio, want_l1, want_wsq, &mut mu2) };
+                        assert!(mu512.iter().zip(&mu2).all(|(a, b)| a.to_bits() == b.to_bits()));
+                        assert_eq!(d512.all_finite, d2.all_finite);
+                        assert_eq!(d512.w_ok, d2.w_ok);
+                        assert_eq!(d512.min_pos.to_bits(), d2.min_pos.to_bits());
+                        assert_eq!(d512.min_zero.to_bits(), d2.min_zero.to_bits());
+                        assert_eq!(d512.min_all.to_bits(), d2.min_all.to_bits());
+                        assert_eq!(d512.lo.to_bits(), d2.lo.to_bits());
+                        assert_eq!(d512.hi.to_bits(), d2.hi.to_bits());
+                        assert!((d512.dev - d2.dev).abs() <= 1e-13 * d2.dev.abs().max(1.0));
+                        assert!((d512.wsq - d2.wsq).abs() <= 1e-13 * d2.wsq.abs().max(1.0));
+                        assert!((d512.l1 - d2.l1).abs() <= 1e-13 * d2.l1.abs().max(1.0));
+                        assert!((d512.ws_prev - d2.ws_prev).abs() <= 1e-13 * d2.ws_prev.abs().max(1.0));
+                        if !use_prev && !want_ratio && !want_l1 && !want_wsq {
+                            let mut mu_s = vec![0.0; n];
+                            let dev_u = unsafe {
+                                if use_lny {
+                                    mu_dev_poisson_unweighted_avx512::<false>(&eta, &y, &lny, &mut mu_s)
+                                } else {
+                                    mu_dev_poisson_unweighted_avx512::<true>(&eta, &y, &[], &mut mu_s)
+                                }
+                            };
+                            assert!(mu_s.iter().zip(&mu512).all(|(a, b)| a.to_bits() == b.to_bits()));
+                            assert_eq!(dev_u.to_bits(), d512.dev.to_bits());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mu_dev_poisson_avx2_fast_rcp_and_large_eta_fallback_match_scalar() {
+        if !crate::par::has_avx2_fma() {
+            return;
+        }
+        // Exercises both the `|eta| < 80` fast NR reciprocal path (first 320 elems) and `eta >= 80` fallback (next 320 elems).
+        let n = 648;
+        let mut eta = vec![0.0f64; n];
+        let mut y = vec![0.0f64; n];
+        for i in 0..n {
+            eta[i] = if i < 320 {
+                -35.0 + 70.0 * (i as f64) / 319.0
+            } else if i == 350 {
+                95.0
+            } else {
+                -5.0 + 10.0 * ((i % 37) as f64) / 36.0
+            };
+            y[i] = if i % 4 == 0 { 0.0 } else { (i % 9) as f64 };
+        }
+        let mut mu_avx2 = vec![0.0; n];
+        let d2 = unsafe { mu_dev_poisson_unweighted_stats_drift_avx2(&eta, &y, &[], None, false, false, true, &mut mu_avx2) };
+        let mut dev_ref = 0.0f64;
+        let mut wsq_ref = 0.0f64;
+        for (&ei, &yi) in eta.iter().zip(&y) {
+            let mi = ei.exp().max(family::MU_MIN);
+            let rw = yi - mi;
+            wsq_ref += (rw / mi) * rw;
+            dev_ref += (mi - yi) - if yi > 0.0 { yi * ei } else { 0.0 };
+        }
+        assert!((d2.wsq - wsq_ref).abs() <= 1e-13 * wsq_ref.max(1.0), "wsq got={} ref={}", d2.wsq, wsq_ref);
+        assert!((d2.dev - dev_ref).abs() <= 1e-12 * dev_ref.abs().max(1.0), "dev got={} ref={}", d2.dev, dev_ref);
     }
 }

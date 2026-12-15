@@ -1,15 +1,17 @@
-*! version 0.5.1  fixreg: display (or quiet r(table)) of fixppml and fixlogit results
+*! version 0.6.0  fixreg: display (or quiet r(table)) of fixppml and fixlogit results
 program _rf_glm_replay, rclass
 	version 16
-	syntax [, EForm IRr OR noHEader noTABle noFOOTnote *]
-	_get_diopts options, `options'
+	syntax [, EForm IRr OR noHEader noTABle noFOOTnote NOOMIT *]
+	if (`"`options'"' != "") {
+		_get_diopts options, `options'
+	}
 	if ("`irr'" != "") local eform eform
 	if (!c(noisily)) {
 		* Output is suppressed (quietly): skip the display work but leave r(table) and r(level)
 		* as _coef_table would (eform tables go through _coef_table itself).
 		if ("`table'" == "") {
 			if ("`eform'`or'" == "") {
-				QuietTable, `options'
+				QuietTable, `noomit' `options'
 			}
 			else {
 				_coef_table, `options' `eform' `or'
@@ -49,12 +51,14 @@ end
 
 
 program QuietTable, rclass
-	syntax [, Level(cilevel) *]
+	syntax [, Level(cilevel) NOOMIT *]
 	capture confirm matrix e(b)
 	if (_rc) exit
 	tempname T
-	_ms_omit_info e(b)
-	mata: _rf_glm_rtable("`T'", `level')
+	if ("`noomit'" == "") {
+		_ms_omit_info e(b)
+	}
+	mata: _rf_glm_rtable("`T'", `level', `=("`noomit'" != "")')
 	return scalar level = `level'
 	return matrix table = `T'
 end
@@ -64,13 +68,18 @@ version 16
 mata:
 // r(table) as _coef_table builds it for z statistics: rows b se z pvalue ll ul df crit eform;
 // omitted and base coefficients (r(omit) from _ms_omit_info) get missing se, z, pvalue, ll, ul.
-void _rf_glm_rtable(string scalar name, real scalar level)
+void _rf_glm_rtable(string scalar name, real scalar level, | real scalar noomit)
 {
 	real rowvector b, se, z, p, omit
 	real scalar k, crit
 	b = st_matrix("e(b)")
 	k = cols(b)
-	omit = st_matrix("r(omit)")
+	if (args() < 3 | noomit == 0) {
+		omit = st_matrix("r(omit)")
+	}
+	else {
+		omit = J(1, k, 0)
+	}
 	se = sqrt(diagonal(st_matrix("e(V)")))'
 	se = se :/ (omit :== 0)
 	crit = invnormal(1 - (100 - level) / 200)

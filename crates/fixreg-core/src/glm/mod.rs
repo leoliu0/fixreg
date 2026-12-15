@@ -22,6 +22,7 @@
 
 pub mod family;
 pub mod irls;
+pub(crate) mod newton;
 pub mod separation;
 pub(crate) mod wls;
 
@@ -131,15 +132,34 @@ fn wmean(v: &[f64], w: Option<&[f64]>, pool: &Pool) -> f64 {
     acc[0] / acc[1]
 }
 
-fn col_sumsq(x: &[f64], k: usize, pool: &Pool) -> Vec<f64> {
-    let n = x.len().checked_div(k).unwrap_or(0);
-    par::sum_chunks(pool, n, CHUNK, k, |range, acc| {
-        for i in range {
-            for (a, v) in acc.iter_mut().zip(&x[i * k..(i + 1) * k]) {
-                *a += v * v;
-            }
+/// Checks whether all `k` columns are well-conditioned and safely far from absorption/collinearity
+/// based on a loose-tolerance residualized Gram matrix.
+fn certain_full_rank(ss_res: &[f64], sumsq: &[f64], gram: &[f64], k: usize, margin: f64) -> bool {
+    for j in 0..k {
+        if !(sumsq[j] > 0.0 && ss_res[j] > margin * sumsq[j] && gram[j * k + j] > 0.0) {
+            return false;
         }
-    })
+    }
+    let inv_sd: Vec<f64> = (0..k).map(|j| 1.0 / gram[j * k + j].sqrt()).collect();
+    let mut l = vec![0.0f64; k * k];
+    for i in 0..k {
+        for j in 0..i {
+            let mut sum = gram[i * k + j] * inv_sd[i] * inv_sd[j];
+            for m in 0..j {
+                sum -= l[i * k + m] * l[j * k + m];
+            }
+            l[i * k + j] = sum / l[j * k + j];
+        }
+        let mut diag = 1.0f64;
+        for m in 0..i {
+            diag -= l[i * k + m] * l[i * k + m];
+        }
+        if !(diag.is_finite() && diag > margin) {
+            return false;
+        }
+        l[i * k + i] = diag.sqrt();
+    }
+    true
 }
 
 /// Keeps the columns `keep` (ascending) of the regressors of `d`.
@@ -155,7 +175,8 @@ fn keep_columns(d: &mut GlmData, keep: &[usize], pool: &Pool) -> Result<(), RfEr
             })
         });
     }
-    d.x = x;
+    let old_x = std::mem::replace(&mut d.x, x);
+    par::recycle_f64(old_x);
     d.cols = keep.iter().map(|&j| d.cols[j]).collect();
     d.sd_x = keep.iter().map(|&j| d.sd_x[j]).collect();
     d.k = kk;
@@ -204,6 +225,30 @@ fn validate_with(
     if rows.len() != se.n() * lay.ncols() {
         return Err(RfError::InvalidInput("glm: data block size differs from N*R".into()));
     }
+    validate_common_opts(se, offset, s, g, allow_noconstant)
+}
+
+fn validate_common(
+    se: &Session,
+    lay: &Layout,
+    offset: Option<&[f64]>,
+    s: &Spec,
+    g: &GlmOptions,
+    allow_noconstant: bool,
+) -> Result<(), RfError> {
+    if lay.nendog != 0 || lay.ninst != 0 {
+        return Err(RfError::InvalidInput("glm: layout has endogenous variables or instruments".into()));
+    }
+    validate_common_opts(se, offset, s, g, allow_noconstant)
+}
+
+fn validate_common_opts(
+    se: &Session,
+    offset: Option<&[f64]>,
+    s: &Spec,
+    g: &GlmOptions,
+    allow_noconstant: bool,
+) -> Result<(), RfError> {
     if offset.is_some_and(|o| o.len() != se.n()) {
         return Err(RfError::InvalidInput("glm: offset length differs from N".into()));
     }
@@ -232,6 +277,72 @@ impl Session {
     /// Stata `logit` conventions ([`GlmConvention::Ppmlhdfe`]).
     pub fn glm(&mut self, rows: Vec<f64>, lay: &Layout, offset: Option<Vec<f64>>, s: &Spec, g: &GlmOptions, ctx: &Ctx) -> Result<EstResult, RfError> {
         self.glm_checked(rows, lay, offset, s, g, GlmConvention::Ppmlhdfe, OutMode::ResultOnly, None, ctx).map(|(res, _, _)| res)
+    }
+
+    /// Runs [`Self::glm`] inside an existing worker pool (no nested pool creation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn glm_in_pool(
+        &mut self,
+        rows: Vec<f64>,
+        lay: &Layout,
+        offset: Option<Vec<f64>>,
+        s: &Spec,
+        g: &GlmOptions,
+        ctx: &Ctx,
+        pool: &Pool,
+    ) -> Result<EstResult, RfError> {
+        validate(self, &rows, lay, offset.as_deref(), s, g)?;
+        let (res, _, _, _) = self.glm_body(rows, lay.nx, offset, s, g, GlmConvention::Ppmlhdfe, OutMode::ResultOnly, false, (false, None, 0.0, None), None, ctx, pool)?;
+        Ok(res)
+    }
+
+    /// Runs [`Self::glm`] inside an existing worker pool directly from pre-split `y`, `x`, and
+    /// chunked sums, skipping the intermediate `[y, x...]` block copy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn glm_in_pool_presplit(
+        &mut self,
+        y: Vec<f64>,
+        x: Vec<f64>,
+        sums: Vec<f64>,
+        bad_finite: bool,
+        neg_y: bool,
+        prescaled: Option<(f64, Vec<f64>, f64)>,
+        lay: &Layout,
+        offset: Option<Vec<f64>>,
+        s: &Spec,
+        g: &GlmOptions,
+        ctx: &Ctx,
+        pool: &Pool,
+    ) -> Result<EstResult, RfError> {
+        validate_common(self, lay, offset.as_deref(), s, g, false)?;
+        let n0 = self.n();
+        let nx = lay.nx;
+        if y.len() != n0 || x.len() != n0 * nx || sums.len() != 2 * (1 + nx) {
+            return Err(RfError::InvalidInput("glm: presplit dimensions differ from N*R".into()));
+        }
+        let inner_maxiter = s.maxiter;
+        let has_const = !(s.noconstant && self.terms.is_empty());
+        self.absorber.set_multi_solve(true);
+        let (d, status, sd_y, y_mean, deferred_x_sumsq) =
+            self.glm_data_from_split(y, x, sums, bad_finite, neg_y, prescaled, nx, offset, g, inner_maxiter, has_const, pool, ctx)?;
+        let (res, _, _, _) = self.glm_body_with_data(
+            d,
+            status,
+            sd_y,
+            y_mean,
+            deferred_x_sumsq,
+            nx,
+            s,
+            g,
+            GlmConvention::Ppmlhdfe,
+            OutMode::ResultOnly,
+            false,
+            (false, None, 0.0, None),
+            None,
+            ctx,
+            pool,
+        )?;
+        Ok(res)
     }
 
     /// GLM estimation paired with wild score bootstrap inference.
@@ -291,7 +402,7 @@ impl Session {
         };
         let muted = Ctx { threads: ctx.threads, verbose: ctx.verbose, interrupt: ctx.interrupt, log: &timings };
         let (_, _, parts, _) =
-            self.glm_in_pool(rows, lay.nx, offset, s, g, GlmConvention::Fixest, OutMode::FitPartsOnly, false, (false, None, 0.0, None), None, &muted, pool)?;
+            self.glm_body(rows, lay.nx, offset, s, g, GlmConvention::Fixest, OutMode::FitPartsOnly, false, (false, None, 0.0, None), None, &muted, pool)?;
         parts.ok_or_else(|| RfError::Internal("glm: parts were not computed".into()))
     }
 
@@ -315,8 +426,8 @@ impl Session {
         }
         let n0 = self.n();
         par::with_pool(par::threads_for(ctx.threads, n0), |pool| {
-            let (mut d, mut status, _) = self.glm_data(rows, lay.nx, offset, g, s.maxiter, !s.noconstant, pool, ctx)?;
-            let rounds = self.glm_separate(&mut d, &mut status, g.itol, s.maxiter, pool, ctx)?;
+            let (mut d, mut status, _, _, deferred_x_sumsq) = self.glm_data(rows, lay.nx, offset, g, s.maxiter, !s.noconstant, pool, ctx)?;
+            let rounds = self.glm_separate(&mut d, &mut status, g.itol, s.maxiter, true, deferred_x_sumsq, pool, ctx)?;
             let mut separated = vec![false; n0];
             let mut certificate = vec![0.0; n0];
             for &(k, z) in &rounds.tagged {
@@ -353,7 +464,7 @@ impl Session {
         let ctx = if conv == GlmConvention::Fixest { &muted } else { ctx };
         let reps = self.vce.replications().max(wb.map_or(0, |(_, w)| w.reps));
         let (res, wb_res, parts, _) =
-            par::with_pool(par::threads_for_reps(ctx.threads, self.n(), reps), |pool| self.glm_in_pool(rows, lay.nx, offset, s, g, conv, mode, false, (false, None, 0.0, None), wb, ctx, pool))??;
+            par::with_pool(par::threads_for_reps(ctx.threads, self.n(), reps), |pool| self.glm_body(rows, lay.nx, offset, s, g, conv, mode, false, (false, None, 0.0, None), wb, ctx, pool))??;
         Ok((res, wb_res, parts))
     }
 
@@ -372,7 +483,7 @@ impl Session {
     ) -> Result<(EstResult, GlmEngineExtra), RfError> {
         validate_with(self, &rows, lay, offset.as_deref(), s, g, true)?;
         let (res, _, _, extra) = par::with_pool(par::threads_for_reps(ctx.threads, self.n(), self.vce.replications()), |pool| {
-            self.glm_in_pool(rows, lay.nx, offset, s, g, conv, OutMode::Engine, keep_unadjusted_vce, ml, None, ctx, pool)
+            self.glm_body(rows, lay.nx, offset, s, g, conv, OutMode::Engine, keep_unadjusted_vce, ml, None, ctx, pool)
         })??;
         let extra = extra.ok_or_else(|| RfError::Internal("glm_for_engine: missing engine outputs".into()))?;
         Ok((res, extra))
@@ -393,28 +504,52 @@ impl Session {
         if k == 0 {
             return Ok(());
         }
-        let mut xt = d.x.clone();
-        let absorbed = if partial_out {
+        let (absorbed, gram) = if partial_out {
             self.absorber.set_weights(d.tw.as_deref(), pool, ctx)?;
-            let opts = SolveOpts { tol: itol, maxiter: inner_maxiter, want_coefs: false };
-            self.absorber.residualize(&mut xt, k, &opts, None, pool, ctx)?;
-            let abs = ols::stage1_absorbed(&col_sumsq(&xt, k, pool), &col_sumsq(&d.x, k, pool), ols::collinear_tol(itol));
-            if abs.iter().any(|a| *a) {
-                pool.install(|| {
-                    xt.par_chunks_mut(k).for_each(|row| {
-                        for (v, a) in row.iter_mut().zip(&abs) {
-                            if *a {
-                                *v = 0.0;
-                            }
-                        }
-                    })
-                });
+            let loose_tol = if k <= 4 { 5e-3 } else { 2e-3 };
+            if itol < loose_tol {
+                let loose = self.absorber.residualize_ols(
+                    &mut d.x,
+                    k,
+                    &SolveOpts { tol: loose_tol, maxiter: inner_maxiter, want_coefs: false },
+                    true,
+                    None,
+                    d.tw.as_deref(),
+                    false,
+                    pool,
+                    ctx,
+                )?;
+                let sumsq = &loose.col_stats.as_ref().expect("col_stats").sumsq;
+                if certain_full_rank(&loose.ss_res, sumsq, &loose.gram, k, 0.05) {
+                    return Ok(());
+                }
             }
-            abs
+            let res = self.absorber.residualize_ols(
+                &mut d.x,
+                k,
+                &SolveOpts { tol: itol, maxiter: inner_maxiter, want_coefs: false },
+                true,
+                None,
+                d.tw.as_deref(),
+                false,
+                pool,
+                ctx,
+            )?;
+            let sumsq = &res.col_stats.as_ref().expect("col_stats").sumsq;
+            let abs = ols::stage1_absorbed(&res.ss_res, sumsq, ols::collinear_tol(itol));
+            let mut gram = res.gram;
+            for (a, &is_abs) in abs.iter().enumerate() {
+                if is_abs {
+                    for b in 0..k {
+                        gram[a * k + b] = 0.0;
+                        gram[b * k + a] = 0.0;
+                    }
+                }
+            }
+            (abs, gram)
         } else {
-            vec![false; k]
+            (vec![false; k], stats::gram(&d.x, k, d.tw.as_deref(), pool).0)
         };
-        let gram = stats::gram(&xt, k, d.tw.as_deref(), pool).0;
         let all: Vec<usize> = (0..k).collect();
         let (dropped, _) = ols::stage2_collinear(&gram, k, &all, &vec![1.0; k]);
         let keep: Vec<usize> = (0..k).filter(|&j| !absorbed[j] && !dropped[j]).collect();
@@ -436,19 +571,19 @@ impl Session {
     /// singleton removal (when the session drops singletons) to a fixed point. Each such group's
     /// indicator certifies it on the sample left by the earlier steps; y > 0 rows the iteration
     /// removes are singletons, not separated, and are left to [`Session::drop_obs`].
-    fn fe_rule_rows(&self, y: &[f64], seed: &[bool], pool: &Pool) -> Vec<bool> {
+    fn fe_rule_rows(&self, y: &[f64], seed: Option<&[bool]>, pool: &Pool) -> Vec<bool> {
         let order = self.row_order();
         let n = order.len();
         let mut yk = vec![0.0; n];
         let mut alive = vec![true; n];
         for (row, &kk) in order.iter().enumerate() {
             yk[kk as usize] = y[row];
-            alive[kk as usize] = !seed[row];
+            alive[kk as usize] = seed.is_none_or(|s| !s[row]);
         }
         let terms: Vec<TermCodes> = self.terms.iter().filter(|t| t.intercept).map(|t| TermCodes { codes: &t.codes, g: t.g }).collect();
         let fw = (self.weight_kind == WeightKind::Fweight).then_some(self.weights.as_deref()).flatten();
         sample::drop_singletons(&terms, &mut alive, fw, Some(SepRule { y: &yk, family: Family::Poisson }), self.drop_singletons, pool);
-        order.iter().enumerate().map(|(row, &kk)| !alive[kk as usize] && !seed[row] && y[row] == 0.0).collect()
+        order.iter().enumerate().map(|(row, &kk)| !alive[kk as usize] && seed.is_none_or(|s| !s[row]) && y[row] == 0.0).collect()
     }
 
     /// Poisson separation before IRLS, in rounds until a ReLU check finds nothing: the `fe` rule
@@ -466,40 +601,66 @@ impl Session {
         status: &mut [u8],
         itol: f64,
         inner_maxiter: usize,
+        restore_weights: bool,
+        mut deferred_x_sumsq: Option<Vec<f64>>,
         pool: &Pool,
         ctx: &Ctx,
     ) -> Result<SepRounds, RfError> {
-        // Kept position (at entry) of every current row.
-        let mut origin: Vec<f64> = self.row_order().iter().map(|&k| f64::from(k)).collect();
+        let mut origin: Option<Vec<f64>> = None;
         let mut out = SepRounds { tagged: Vec::new(), complete: true, iterations: 0 };
-        let mut seed = vec![false; d.n];
-        let mut cert = vec![0.0; d.n];
+        let mut seed: Option<Vec<bool>> = None;
+        let mut cert: Option<Vec<f64>> = None;
         loop {
             if !self.sep_fe {
-                let fe = self.fe_rule_rows(&d.y, &seed, pool);
+                let fe = self.fe_rule_rows(&d.y, seed.as_deref(), pool);
                 let nfe = fe.iter().filter(|v| **v).count();
                 if nfe > 0 {
                     ctx.log(&format!("{{txt}}({nfe} observation{} separated by a fixed effect: all-zero outcomes in a group)", plural(nfe)));
-                }
-                for ((s, c), f) in seed.iter_mut().zip(cert.iter_mut()).zip(fe) {
-                    if f {
-                        *s = true;
-                        *c = 1.0;
+                    let sv = seed.get_or_insert_with(|| vec![false; d.n]);
+                    let cv = cert.get_or_insert_with(|| vec![0.0; d.n]);
+                    for ((s, c), f) in sv.iter_mut().zip(cv.iter_mut()).zip(fe) {
+                        if f {
+                            *s = true;
+                            *c = 1.0;
+                        }
                     }
                 }
             }
-            if seed.iter().any(|v| *v) {
-                out.tagged.extend((0..d.n).filter(|&i| seed[i]).map(|i| (origin[i] as u32, cert[i])));
-                self.glm_drop(d, &seed, &mut [&mut origin], pool, ctx)?;
-                self.glm_collinear(d, status, itol, inner_maxiter, true, pool, ctx)?;
+            if let Some(ref sv) = seed {
+                if sv.iter().any(|v| *v) {
+                    let orig = origin.get_or_insert_with(|| self.row_order().iter().map(|&k| f64::from(k)).collect());
+                    let cv = cert.as_deref().expect("cert initialized with seed");
+                    out.tagged.extend((0..d.n).filter(|&i| sv[i]).map(|i| (orig[i] as u32, cv[i])));
+                    self.glm_drop(d, sv, &mut [orig], pool, ctx)?;
+                    self.glm_collinear(d, status, itol, inner_maxiter, true, pool, ctx)?;
+                    deferred_x_sumsq = None;
+                }
             }
-            let r = separation::relu(self.absorber.as_mut(), d, inner_maxiter, pool, ctx)?;
+            let r = match separation::relu_with_collinear_cert(
+                self.absorber.as_mut(),
+                d,
+                inner_maxiter,
+                restore_weights,
+                deferred_x_sumsq.as_deref(),
+                pool,
+                ctx,
+            )? {
+                separation::ReluOutcome::NeedCollinear => {
+                    self.glm_collinear(d, status, itol, inner_maxiter, true, pool, ctx)?;
+                    deferred_x_sumsq = None;
+                    continue;
+                }
+                separation::ReluOutcome::Done(r) => {
+                    deferred_x_sumsq = None;
+                    r
+                }
+            };
             out.iterations += r.iterations;
             out.complete &= r.complete;
             match r.separated {
                 Some(sep) => {
-                    seed = sep;
-                    cert = r.certificate;
+                    seed = Some(sep);
+                    cert = Some(r.certificate);
                 }
                 None => return Ok(out),
             }
@@ -509,7 +670,7 @@ impl Session {
     /// Drops the separated rows (row order) through [`Session::drop_obs`] and remaps `d` and the
     /// `extra` row vectors to the new row order.
     fn glm_drop(&mut self, d: &mut GlmData, sep: &[bool], extra: &mut [&mut Vec<f64>], pool: &Pool, ctx: &Ctx) -> Result<DropReport, RfError> {
-        let old_kept = self.kept_index.clone();
+        let old_kept = self.kept_index().to_vec();
         let old_order: Vec<u32> = self.row_order().to_vec();
         let mut drop = vec![false; old_kept.len()];
         for (row, &s) in sep.iter().enumerate() {
@@ -521,7 +682,7 @@ impl Session {
         // Old kept position of every new kept observation, then old row of every new row.
         let mut pos = Vec::with_capacity(self.n());
         let mut j = 0usize;
-        for &inp in &self.kept_index {
+        for &inp in self.kept_index() {
             while old_kept[j] != inp {
                 j += 1;
             }
@@ -564,15 +725,15 @@ impl Session {
         has_const: bool,
         pool: &Pool,
         ctx: &Ctx,
-    ) -> Result<(GlmData, Vec<u8>, f64), RfError> {
+    ) -> Result<(GlmData, Vec<u8>, f64, f64, Option<Vec<f64>>), RfError> {
         let fam = g.family;
         let n0 = self.n();
         let r0 = 1 + nx;
 
         // Split [y, x...], validate finiteness / domain, and accumulate standardization sums in
         // fixed chunks (thread-count deterministic).
-        let mut y_uninit = par::alloc_uninit::<f64>(n0)?;
-        let mut x_uninit = par::alloc_uninit::<f64>(n0 * nx)?;
+        let mut y_uninit = par::take_f64_uninit(n0)?;
+        let mut x_uninit = par::take_f64_uninit(n0 * nx)?;
         struct SplitPart {
             bad_finite: bool,
             neg_y: bool,
@@ -642,51 +803,228 @@ impl Session {
                     .collect()
             })
         };
-        drop(rows);
+        par::recycle_f64(rows);
         // SAFETY: every slot of `y_uninit` (`0..n0`) and `x_uninit` (`0..n0*nx`) was written above.
-        let mut y = unsafe { par::assume_init(y_uninit) };
-        let mut x = unsafe { par::assume_init(x_uninit) };
-        let off_bad = match offset.as_deref() {
-            None => false,
-            Some(o) if o.len() <= CHUNK || pool.threads() <= 1 => o.iter().any(|v| !v.is_finite()),
-            Some(o) => pool.install(|| o.par_chunks(CHUNK).any(|c| c.iter().any(|v| !v.is_finite()))),
-        };
-        if parts.iter().any(|p| p.bad_finite) || off_bad {
-            return Err(RfError::InvalidInput("glm: missing values in the data".into()));
-        }
-        if fam == Family::Poisson && parts.iter().any(|p| p.neg_y) {
-            return Err(RfError::Code(459, "dependent variable must be greater than or equal to zero".into()));
-        }
+        let y = unsafe { par::assume_init(y_uninit) };
+        let x = unsafe { par::assume_init(x_uninit) };
+        let bad_finite = parts.iter().any(|p| p.bad_finite);
+        let neg_y = parts.iter().any(|p| p.neg_y);
         let mut sums = vec![0.0; n_sums];
         for p in &parts {
             for (a, &b) in sums.iter_mut().zip(&p.sums) {
                 *a += b;
             }
         }
+        self.glm_data_from_split(y, x, sums, bad_finite, neg_y, None, nx, offset, g, inner_maxiter, has_const, pool, ctx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn glm_data_from_split(
+        &mut self,
+        mut y: Vec<f64>,
+        mut x: Vec<f64>,
+        sums: Vec<f64>,
+        bad_finite: bool,
+        neg_y: bool,
+        prescaled: Option<(f64, Vec<f64>, f64)>,
+        nx: usize,
+        offset: Option<Vec<f64>>,
+        g: &GlmOptions,
+        inner_maxiter: usize,
+        has_const: bool,
+        pool: &Pool,
+        ctx: &Ctx,
+    ) -> Result<(GlmData, Vec<u8>, f64, f64, Option<Vec<f64>>), RfError> {
+        let fam = g.family;
+        let n0 = self.n();
+        let off_bad = match offset.as_deref() {
+            None => false,
+            Some(o) if o.len() <= CHUNK || pool.threads() <= 1 => o.iter().any(|v| !v.is_finite()),
+            Some(o) => pool.install(|| o.par_chunks(CHUNK).any(|c| c.iter().any(|v| !v.is_finite()))),
+        };
+        if bad_finite || off_bad {
+            par::recycle_f64(y);
+            par::recycle_f64(x);
+            return Err(RfError::InvalidInput("glm: missing values in the data".into()));
+        }
+        if fam == Family::Poisson && neg_y {
+            par::recycle_f64(y);
+            par::recycle_f64(x);
+            return Err(RfError::Code(459, "dependent variable must be greater than or equal to zero".into()));
+        }
         let nf = n0 as f64;
         // Dividing y by sd_y shifts eta by -ln sd_y, which only a free constant absorbs: without
         // one in the absorbed space (slope-only terms or noabsorb+noconstant) y keeps its scale.
-        let sd_y = if fam == Family::Poisson && self.has_intercept() && has_const { sd_from_sums(nf, sums[0], sums[1]) } else { 1.0 };
-        let sd_x: Vec<f64> = (0..nx).map(|j| sd_from_sums(nf, sums[2 + 2 * j], sums[2 + 2 * j + 1])).collect();
-        if sd_y != 1.0 {
+        let (sd_y, sd_x, already_scaled, prescaled_min_pos) = match prescaled {
+            Some((p_sdy, p_sdx, p_mp)) if p_sdx.len() == nx => (p_sdy, p_sdx, true, p_mp),
+            _ => {
+                let sy = if fam == Family::Poisson && self.has_intercept() && has_const { sd_from_sums(nf, sums[0], sums[1]) } else { 1.0 };
+                let sx: Vec<f64> = (0..nx).map(|j| sd_from_sums(nf, sums[2 + 2 * j], sums[2 + 2 * j + 1])).collect();
+                (sy, sx, false, f64::INFINITY)
+            }
+        };
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+#[inline(never)]
+unsafe fn scale_yx_minpos_avx512(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x: f64) -> f64 {
+    use std::arch::x86_64::*;
+
+    let len = yc.len();
+    assert_eq!(xc.len(), len);
+    // SAFETY: `len` verified equal for `yc` and `xc`, and AVX-512F+DQ+VL verified.
+    unsafe {
+        let yp = yc.as_mut_ptr();
+        let xp = xc.as_mut_ptr();
+        let v_sy = _mm512_set1_pd(inv_sd_y);
+        let v_sx = _mm512_set1_pd(inv_sd_x);
+        let vzero = _mm512_setzero_pd();
+        let mut vmp = _mm512_set1_pd(f64::INFINITY);
+        let mut j = 0usize;
+        while j + 8 <= len {
+            let vy = _mm512_mul_pd(_mm512_loadu_pd(yp.add(j)), v_sy);
+            let vx = _mm512_mul_pd(_mm512_loadu_pd(xp.add(j)), v_sx);
+            _mm512_storeu_pd(yp.add(j), vy);
+            _mm512_storeu_pd(xp.add(j), vx);
+            let pos = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(vy, vzero);
+            vmp = _mm512_mask_min_pd(vmp, pos, vy, vmp);
+            j += 8;
+        }
+        let v4 = _mm256_min_pd(_mm512_castpd512_pd256(vmp), _mm512_extractf64x4_pd::<1>(vmp));
+        let v2 = _mm_min_pd(_mm256_castpd256_pd128(v4), _mm256_extractf128_pd::<1>(v4));
+        let mut mp = _mm_cvtsd_f64(_mm_min_sd(v2, _mm_unpackhi_pd(v2, v2)));
+        while j < len {
+            let yi = *yp.add(j) * inv_sd_y;
+            *yp.add(j) = yi;
+            if yi > 0.0 {
+                mp = mp.min(yi);
+            }
+            *xp.add(j) *= inv_sd_x;
+            j += 1;
+        }
+        mp
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(never)]
+unsafe fn scale_yx_minpos_avx2(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x: f64) -> f64 {
+    use std::arch::x86_64::*;
+
+    let len = yc.len();
+    assert_eq!(xc.len(), len);
+    // SAFETY: `len` verified equal for `yc` and `xc`, and AVX2+FMA verified.
+    unsafe {
+        let yp = yc.as_mut_ptr();
+        let xp = xc.as_mut_ptr();
+        let v_sy = _mm256_set1_pd(inv_sd_y);
+        let v_sx = _mm256_set1_pd(inv_sd_x);
+        let vzero = _mm256_setzero_pd();
+        let vinf = _mm256_set1_pd(f64::INFINITY);
+        let mut vmp = vinf;
+        let mut j = 0usize;
+        while j + 4 <= len {
+            let vy = _mm256_mul_pd(_mm256_loadu_pd(yp.add(j)), v_sy);
+            let vx = _mm256_mul_pd(_mm256_loadu_pd(xp.add(j)), v_sx);
+            _mm256_storeu_pd(yp.add(j), vy);
+            _mm256_storeu_pd(xp.add(j), vx);
+            let pos = _mm256_cmp_pd::<_CMP_GT_OQ>(vy, vzero);
+            vmp = _mm256_min_pd(vmp, _mm256_blendv_pd(vinf, vy, pos));
+            j += 4;
+        }
+        let v2 = _mm_min_pd(_mm256_castpd256_pd128(vmp), _mm256_extractf128_pd::<1>(vmp));
+        let mut mp = _mm_cvtsd_f64(_mm_min_sd(v2, _mm_unpackhi_pd(v2, v2)));
+        while j < len {
+            let yi = *yp.add(j) * inv_sd_y;
+            *yp.add(j) = yi;
+            if yi > 0.0 {
+                mp = mp.min(yi);
+            }
+            *xp.add(j) *= inv_sd_x;
+            j += 1;
+        }
+        mp
+    }
+}
+
+#[inline]
+fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x: f64, has_avx512: bool, has_avx2: bool) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512 {
+            // SAFETY: caller verified AVX-512F+DQ+VL+AVX2+FMA.
+            return unsafe { scale_yx_minpos_avx512(yc, xc, inv_sd_y, inv_sd_x) };
+        }
+        if has_avx2 {
+            // SAFETY: caller verified AVX2+FMA.
+            return unsafe { scale_yx_minpos_avx2(yc, xc, inv_sd_y, inv_sd_x) };
+        }
+    }
+    let _ = (has_avx512, has_avx2);
+    let mut mp = f64::INFINITY;
+    for (yi, xi) in yc.iter_mut().zip(xc.iter_mut()) {
+        *yi *= inv_sd_y;
+        if *yi > 0.0 {
+            mp = mp.min(*yi);
+        }
+        *xi *= inv_sd_x;
+    }
+    mp
+}
+
+        if already_scaled {
+            if sd_y != 1.0 && prescaled_min_pos <= 1e-6 {
+                ctx.log(&format!(
+                    "{{err}}warning: dependent variable takes very low values after standardizing ({prescaled_min_pos:e})"
+                ));
+            }
+        } else if sd_y != 1.0 && nx == 1 {
+            let inv_sd_y = 1.0 / sd_y;
+            let inv_sd_x0 = 1.0 / sd_x[0];
+            let has_avx2 = par::has_avx2_fma();
+            let has_avx512 = has_avx2 && par::has_avx512();
+            let min_pos = if n0 <= CHUNK || pool.threads() <= 1 {
+                scale_yx_minpos_chunk(&mut y, &mut x, inv_sd_y, inv_sd_x0, has_avx512, has_avx2)
+            } else {
+                let mps: Vec<f64> = pool.install(|| {
+                    y.par_chunks_mut(CHUNK)
+                        .zip(x.par_chunks_mut(CHUNK))
+                        .map(|(yc, xc)| scale_yx_minpos_chunk(yc, xc, inv_sd_y, inv_sd_x0, has_avx512, has_avx2))
+                        .collect()
+                });
+                mps.into_iter().fold(f64::INFINITY, f64::min)
+            };
+            if min_pos <= 1e-6 {
+                ctx.log(&format!("{{err}}warning: dependent variable takes very low values after standardizing ({min_pos:e})"));
+            }
+        } else if sd_y != 1.0 && nx > 0 {
+            let inv_sd_y = 1.0 / sd_y;
+            let inv_sd_x: Vec<f64> = sd_x.iter().map(|&s| 1.0 / s).collect();
             let min_pos = if n0 <= CHUNK || pool.threads() <= 1 {
                 let mut mp = f64::INFINITY;
-                for v in &mut y {
-                    *v /= sd_y;
-                    if *v > 0.0 {
-                        mp = mp.min(*v);
+                for (yi, row) in y.iter_mut().zip(x.chunks_exact_mut(nx)) {
+                    *yi *= inv_sd_y;
+                    if *yi > 0.0 {
+                        mp = mp.min(*yi);
+                    }
+                    for (v, &inv_s) in row.iter_mut().zip(&inv_sd_x) {
+                        *v *= inv_s;
                     }
                 }
                 mp
             } else {
                 let mps: Vec<f64> = pool.install(|| {
                     y.par_chunks_mut(CHUNK)
-                        .map(|yc| {
+                        .zip(x.par_chunks_mut(CHUNK * nx))
+                        .map(|(yc, xc)| {
                             let mut mp = f64::INFINITY;
-                            for v in yc {
-                                *v /= sd_y;
-                                if *v > 0.0 {
-                                    mp = mp.min(*v);
+                            for (yi, row) in yc.iter_mut().zip(xc.chunks_exact_mut(nx)) {
+                                *yi *= inv_sd_y;
+                                if *yi > 0.0 {
+                                    mp = mp.min(*yi);
+                                }
+                                for (v, &inv_s) in row.iter_mut().zip(&inv_sd_x) {
+                                    *v *= inv_s;
                                 }
                             }
                             mp
@@ -698,40 +1036,87 @@ impl Session {
             if min_pos <= 1e-6 {
                 ctx.log(&format!("{{err}}warning: dependent variable takes very low values after standardizing ({min_pos:e})"));
             }
-        }
-        if nx > 0 {
-            if n0 <= CHUNK || pool.threads() <= 1 {
-                for row in x.chunks_exact_mut(nx) {
-                    for (v, s) in row.iter_mut().zip(&sd_x) {
-                        *v /= s;
-                    }
-                }
-            } else {
-                pool.install(|| {
-                    x.par_chunks_mut(CHUNK * nx).for_each(|xc| {
-                        for row in xc.chunks_exact_mut(nx) {
-                            for (v, s) in row.iter_mut().zip(&sd_x) {
-                                *v /= s;
-                            }
+        } else {
+            if sd_y != 1.0 {
+                let inv_sd_y = 1.0 / sd_y;
+                let min_pos = if n0 <= CHUNK || pool.threads() <= 1 {
+                    let mut mp = f64::INFINITY;
+                    for v in &mut y {
+                        *v *= inv_sd_y;
+                        if *v > 0.0 {
+                            mp = mp.min(*v);
                         }
-                    })
-                });
+                    }
+                    mp
+                } else {
+                    let mps: Vec<f64> = pool.install(|| {
+                        y.par_chunks_mut(CHUNK)
+                            .map(|yc| {
+                                let mut mp = f64::INFINITY;
+                                for v in yc {
+                                    *v *= inv_sd_y;
+                                    if *v > 0.0 {
+                                        mp = mp.min(*v);
+                                    }
+                                }
+                                mp
+                            })
+                            .collect()
+                    });
+                    mps.into_iter().fold(f64::INFINITY, f64::min)
+                };
+                if min_pos <= 1e-6 {
+                    ctx.log(&format!("{{err}}warning: dependent variable takes very low values after standardizing ({min_pos:e})"));
+                }
+            }
+            if nx > 0 {
+                let inv_sd_x: Vec<f64> = sd_x.iter().map(|&s| 1.0 / s).collect();
+                if n0 <= CHUNK || pool.threads() <= 1 {
+                    for row in x.chunks_exact_mut(nx) {
+                        for (v, &inv_s) in row.iter_mut().zip(&inv_sd_x) {
+                            *v *= inv_s;
+                        }
+                    }
+                } else {
+                    pool.install(|| {
+                        x.par_chunks_mut(CHUNK * nx).for_each(|xc| {
+                            for row in xc.chunks_exact_mut(nx) {
+                                for (v, &inv_s) in row.iter_mut().zip(&inv_sd_x) {
+                                    *v *= inv_s;
+                                }
+                            }
+                        })
+                    });
+                }
             }
         }
         let tw = self.weights.as_deref().map(|w| vcov::to_row_order(w, self.row_order(), pool)).transpose()?;
         let mut d = GlmData { family: fam, n: n0, y, k: nx, x, cols: (0..nx).collect(), sd_x, off: offset, tw };
         let mut status = vec![STATUS_OK; nx];
-        // fixest / pyfixest rules: collinearity is decided in the first IRLS iteration, unless the
-        // ReLU separation check (pyfixest `ir`) runs first, on full-rank columns.
-        if g.collinear == GlmCollinear::Ppmlhdfe || g.separation.relu {
-            self.glm_collinear(&mut d, &mut status, g.itol, inner_maxiter, has_const || !self.terms.is_empty(), pool, ctx)?;
-        }
+        let defer_collinear = fam == Family::Poisson
+            && g.separation.relu
+            && self.sep_fe
+            && nx > 0
+            && d.tw.is_none()
+            && !self.terms.is_empty()
+            && self.absorber.as_fe_solver_mut().is_some_and(|fe| fe.can_fuse_relu_iter1(nx));
+        let deferred_x_sumsq = if defer_collinear {
+            Some((0..nx).map(|j| sums[2 + 2 * j + 1] / (d.sd_x[j] * d.sd_x[j])).collect())
+        } else {
+            // fixest / pyfixest rules: collinearity is decided in the first IRLS iteration, unless the
+            // ReLU separation check (pyfixest `ir`) runs first, on full-rank columns.
+            if g.collinear == GlmCollinear::Ppmlhdfe || g.separation.relu {
+                self.glm_collinear(&mut d, &mut status, g.itol, inner_maxiter, has_const || !self.terms.is_empty(), pool, ctx)?;
+            }
+            None
+        };
         ctx.check()?;
-        Ok((d, status, sd_y))
+        let y_mean = if n0 > 0 { (sums[0] / sd_y) / nf } else { 0.0 };
+        Ok((d, status, sd_y, y_mean, deferred_x_sumsq))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn glm_in_pool(
+    fn glm_body(
         &mut self,
         rows: Vec<f64>,
         nx: usize,
@@ -746,11 +1131,35 @@ impl Session {
         ctx: &Ctx,
         pool: &Pool,
     ) -> Result<(EstResult, Option<crate::wildboot::WildBootResult>, Option<GlmParts>, Option<GlmEngineExtra>), RfError> {
+        let has_const = !(s.noconstant && self.terms.is_empty());
+        self.absorber.set_multi_solve(true);
+        let (d, status, sd_y, y_mean, deferred_x_sumsq) = self.glm_data(rows, nx, offset, g, s.maxiter, has_const, pool, ctx)?;
+        self.glm_body_with_data(d, status, sd_y, y_mean, deferred_x_sumsq, nx, s, g, conv, mode, keep_unadjusted_vce, ml, wb, ctx, pool)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn glm_body_with_data(
+        &mut self,
+        mut d: GlmData,
+        mut status: Vec<u8>,
+        sd_y: f64,
+        y_mean: f64,
+        deferred_x_sumsq: Option<Vec<f64>>,
+        nx: usize,
+        s: &Spec,
+        g: &GlmOptions,
+        conv: GlmConvention,
+        mode: OutMode,
+        keep_unadjusted_vce: bool,
+        ml: (bool, Option<f64>, f64, Option<&[f64]>),
+        wb: Option<(&crate::wildboot::Hypothesis, &crate::wildboot::WildBootSpec)>,
+        ctx: &Ctx,
+        pool: &Pool,
+    ) -> Result<(EstResult, Option<crate::wildboot::WildBootResult>, Option<GlmParts>, Option<GlmEngineExtra>), RfError> {
         let fam = g.family;
         let inner_maxiter = s.maxiter;
         let has_const = !(s.noconstant && self.terms.is_empty());
         let partial_out = has_const || !self.terms.is_empty();
-        let (mut d, mut status, sd_y) = self.glm_data(rows, nx, offset, g, inner_maxiter, has_const, pool, ctx)?;
 
         // Separation (relu; `fe` ran at prepare).
         let mut num_sep = 0u64;
@@ -758,7 +1167,7 @@ impl Session {
         // runs as a fallback and the fit reports the incomplete check.
         let mut sep_complete = true;
         if g.separation.relu {
-            let rounds = self.glm_separate(&mut d, &mut status, g.itol, inner_maxiter, pool, ctx)?;
+            let rounds = self.glm_separate(&mut d, &mut status, g.itol, inner_maxiter, false, deferred_x_sumsq, pool, ctx)?;
             sep_complete = rounds.complete;
             num_sep += rounds.tagged.len() as u64;
         }
@@ -767,62 +1176,89 @@ impl Session {
         // the standardized scale; binomial (w*y + 1/2)/(w + 1) with the prior weights), else
         // ppmlhdfe `guess()` and, for logit, (y + 1/2)/2.
         let fixest = conv == GlmConvention::Fixest;
-        let init_mu = |f: &(dyn Fn(usize, f64) -> f64 + Sync)| -> Result<Vec<f64>, RfError> {
-            let mut out = par::alloc_uninit::<f64>(d.n)?;
-            if d.n <= CHUNK || pool.threads() <= 1 {
-                for (i, (m, &yi)) in out.iter_mut().zip(&d.y).enumerate() {
-                    m.write(f(i, yi));
-                }
-            } else {
-                pool.install(|| {
-                    out.par_chunks_mut(CHUNK).zip(d.y.par_chunks(CHUNK)).enumerate().for_each(|(ci, (mc, yc))| {
-                        let base = ci * CHUNK;
-                        for (k, (m, &yi)) in mc.iter_mut().zip(yc).enumerate() {
-                            m.write(f(base + k, yi));
-                        }
-                    })
-                });
-            }
-            // SAFETY: every slot of `0..d.n` was written above.
-            Ok(unsafe { par::assume_init(out) })
-        };
-        let mut mu: Vec<f64> = if let Some(m0) = ml.3 {
-            if m0.len() != d.n {
-                return Err(RfError::InvalidInput(format!("glm: init_mu length {} != {}", m0.len(), d.n)));
-            }
-            let mut m = vcov::to_row_order(m0, self.row_order(), pool)?;
-            if fam == Family::Poisson && sd_y != 1.0 {
-                for v in &mut m {
-                    *v /= sd_y;
-                }
-            }
-            m
+        let can_newton = fam == Family::Poisson && !fixest && ml.1.is_none() && !ml.0 && partial_out && g.collinear == GlmCollinear::Ppmlhdfe;
+        let will_newton = can_newton
+            && d.k <= 32
+            && self.absorber.as_fe_solver_mut().is_some_and(|fe| d.k.saturating_mul(fe.structure().m).saturating_mul(8) <= (64 << 20));
+        let defer_simple_mu =
+            will_newton && fam == Family::Poisson && matches!(g.guess, Guess::Simple) && ml.3.is_none() && !ml.0 && !fixest && d.tw.is_none();
+
+        let (mut mu, init_simple): (Vec<f64>, Option<f64>) = if defer_simple_mu {
+            let ybar = if num_sep == 0 { y_mean } else { wmean(&d.y, None, pool) };
+            (Vec::new(), Some(ybar))
         } else {
-            match (fam, g.guess) {
-                (Family::Poisson, _) if fixest => {
-                    let add = 0.1 / sd_y;
-                    init_mu(&|_, y| y + add)?
+            let init_mu = |f: &(dyn Fn(usize, f64) -> f64 + Sync)| -> Result<Vec<f64>, RfError> {
+                let mut out = par::take_f64_uninit(d.n)?;
+                if d.n <= CHUNK || pool.threads() <= 1 {
+                    for (i, (m, &yi)) in out.iter_mut().zip(&d.y).enumerate() {
+                        m.write(f(i, yi));
+                    }
+                } else {
+                    pool.install(|| {
+                        out.par_chunks_mut(CHUNK).zip(d.y.par_chunks(CHUNK)).enumerate().for_each(|(ci, (mc, yc))| {
+                            let base = ci * CHUNK;
+                            for (k, (m, &yi)) in mc.iter_mut().zip(yc).enumerate() {
+                                m.write(f(base + k, yi));
+                            }
+                        })
+                    });
                 }
-                (Family::Poisson, _) if ml.0 => {
-                    let ybar = wmean(&d.y, d.tw.as_deref(), pool);
-                    init_mu(&|_, _| ybar)?
+                // SAFETY: every slot of `0..d.n` was written above.
+                Ok(unsafe { par::assume_init(out) })
+            };
+            let mu_vec = if let Some(m0) = ml.3 {
+                if m0.len() != d.n {
+                    return Err(RfError::InvalidInput(format!("glm: init_mu length {} != {}", m0.len(), d.n)));
                 }
-                (Family::Logit, _) if ml.0 => {
-                    let p0 = if has_const { wmean(&d.y, d.tw.as_deref(), pool) } else { 0.5 };
-                    init_mu(&|_, _| p0)?
+                let mut m = vcov::to_row_order(m0, self.row_order(), pool)?;
+                if fam == Family::Poisson && sd_y != 1.0 {
+                    let inv_sd_y = 1.0 / sd_y;
+                    for v in &mut m {
+                        *v *= inv_sd_y;
+                    }
                 }
-                (Family::Logit, _) if fixest => {
-                    let tw = d.tw.as_deref();
-                    init_mu(&|i, y| tw.map_or((y + 0.5) / 2.0, |t| (t[i] * y + 0.5) / (t[i] + 1.0)))?
+                m
+            } else {
+                match (fam, g.guess) {
+                    (Family::Poisson, _) if fixest => {
+                        let add = 0.1 / sd_y;
+                        init_mu(&|_, y| y + add)?
+                    }
+                    (Family::Poisson, _) if ml.0 => {
+                        let ybar = wmean(&d.y, d.tw.as_deref(), pool);
+                        init_mu(&|_, _| ybar)?
+                    }
+                    (Family::Logit, _) if ml.0 => {
+                        let p0 = if has_const { wmean(&d.y, d.tw.as_deref(), pool) } else { 0.5 };
+                        init_mu(&|_, _| p0)?
+                    }
+                    (Family::Logit, _) if fixest => {
+                        let tw = d.tw.as_deref();
+                        init_mu(&|i, y| tw.map_or((y + 0.5) / 2.0, |t| (t[i] * y + 0.5) / (t[i] + 1.0)))?
+                    }
+                    (Family::Logit, _) => init_mu(&|_, y| (y + 0.5) / 2.0)?,
+                    (_, Guess::Simple) => {
+                        let ybar = if d.tw.is_none() && num_sep == 0 { y_mean } else { wmean(&d.y, d.tw.as_deref(), pool) };
+                        init_mu(&|_, y| 0.5 * (y + ybar))?
+                    }
+                    (_, Guess::Ols) => self.glm_ols_guess(&d, g, inner_maxiter, partial_out, pool, ctx)?,
                 }
-                (Family::Logit, _) => init_mu(&|_, y| (y + 0.5) / 2.0)?,
-                (_, Guess::Simple) => {
-                    let ybar = wmean(&d.y, d.tw.as_deref(), pool);
-                    init_mu(&|_, y| 0.5 * (y + ybar))?
-                }
-                (_, Guess::Ols) => self.glm_ols_guess(&d, g, inner_maxiter, partial_out, pool, ctx)?,
-            }
+            };
+            (mu_vec, None)
         };
+
+        let want_fe_coefs = s.want_d || (s.want_fe && self.terms.iter().any(|t| t.save));
+        let want_coefs = want_fe_coefs || ((mode == OutMode::Both || mode == OutMode::FitPartsOnly) && self.terms.iter().any(|t| t.save));
+        let effective_vce = match (&self.vce, fam, self.weight_kind, conv) {
+            (Vce::Unadjusted, Family::Poisson, _, GlmConvention::Ppmlhdfe) | (Vce::Unadjusted, _, WeightKind::Pweight, GlmConvention::Ppmlhdfe)
+                if !keep_unadjusted_vce =>
+            {
+                Vce::Robust
+            }
+            (v, ..) => v.clone(),
+        };
+        let lean_poisson_robust =
+            fam == Family::Poisson && matches!(effective_vce, Vce::Robust) && mode == OutMode::ResultOnly && !want_fe_coefs && wb.is_none() && d.tw.is_none() && d.k <= 32;
 
         // IRLS.
         let highest = g.itol.min(0.1 * g.tol).max(1e-12);
@@ -842,9 +1278,42 @@ impl Session {
             ml_ltol: ml.1,
             ml_ll_const: ml.2,
             init_mean: ml.0,
+            has_const,
+            want_coefs,
+            lean_poisson_robust,
         };
-        let mut eta = par::alloc_par(d.n, 0.0, pool)?;
-        let mut out: IrlsOut = irls::irls(self.absorber.as_mut(), &d, &mut mu, &mut eta, &cfg, pool, ctx)?;
+        let mut eta_u = par::take_f64_uninit(d.n)?;
+        let mut eta = if will_newton {
+            // SAFETY: `newton::solve_poisson` initializes every element of `eta` before reading.
+            unsafe { par::assume_init(eta_u) }
+        } else {
+            if d.n <= CHUNK || pool.threads() <= 1 {
+                for slot in &mut eta_u {
+                    slot.write(0.0);
+                }
+            } else {
+                pool.install(|| eta_u.par_chunks_mut(CHUNK).for_each(|c| c.fill(std::mem::MaybeUninit::new(0.0))));
+            }
+            // SAFETY: every slot of `0..d.n` was zero-filled above.
+            unsafe { par::assume_init(eta_u) }
+        };
+        let run_solver = |abs: &mut dyn crate::absorber::Absorber,
+                          d: &GlmData,
+                          mu: &mut Vec<f64>,
+                          eta: &mut Vec<f64>,
+                          cfg: &IrlsCfg,
+                          init_simple: Option<f64>|
+         -> Result<IrlsOut, RfError> {
+            if will_newton {
+                if let Some(fe) = abs.as_fe_solver_mut() {
+                    if let Some(out) = newton::solve_poisson(fe, d, mu, eta, cfg, init_simple, pool, ctx)? {
+                        return Ok(out);
+                    }
+                }
+            }
+            irls::irls(abs, d, mu, eta, cfg, pool, ctx)
+        };
+        let mut out: IrlsOut = run_solver(self.absorber.as_mut(), &d, &mut mu, &mut eta, &cfg, init_simple)?;
         let mut iter = out.iter;
         let mut subiter = out.subiter;
         if out.n_sep > 0 {
@@ -868,7 +1337,7 @@ impl Session {
             }
             cfg.check_sep = false;
             cfg.exact = map_exact(&self.terms);
-            out = irls::irls(self.absorber.as_mut(), &d, &mut mu, &mut eta, &cfg, pool, ctx)?;
+            out = run_solver(self.absorber.as_mut(), &d, &mut mu, &mut eta, &cfg, None)?;
             iter += out.iter;
             subiter += out.subiter;
         }
@@ -878,8 +1347,24 @@ impl Session {
         }
         ctx.log(&format!("{{txt}}Converged in {iter} iterations and {subiter} HDFE sub-iterations (tol = {})", fmt_e(g.tol, 1)));
         ctx.check()?;
-        let fin = Finish { d: &d, out: &out, mu: &mu, eta: &eta, nx, sd_y, num_sep, sep_complete, iter, subiter, conv, mode, has_const, keep_unadjusted_vce };
-        self.glm_finish(&fin, status, s, g, wb, pool, ctx)
+        let res = {
+            let fin = Finish { d: &d, out: &out, mu: &mu, eta: &eta, nx, sd_y, num_sep, sep_complete, iter, subiter, conv, mode, has_const, keep_unadjusted_vce };
+            self.glm_finish(&fin, status, s, g, wb, pool, ctx)
+        };
+        par::recycle_f64(d.y);
+        par::recycle_f64(d.x);
+        if let Some(tw) = d.tw {
+            par::recycle_f64(tw);
+        }
+        if let Some(off) = d.off {
+            par::recycle_f64(off);
+        }
+        par::recycle_f64(mu);
+        par::recycle_f64(eta);
+        par::recycle_f64(out.block);
+        par::recycle_f64(out.w);
+        par::recycle_f64(out.resid);
+        res
     }
 
     /// ppmlhdfe `guess(ols)`: OLS of ln(y + ybar/100) on X and the fixed effects (true weights,
@@ -931,43 +1416,159 @@ impl Session {
         let block = &out.block;
         let w = &out.w;
         let tw = d.tw.as_deref();
+        let off = d.off.as_deref();
         let fw = self.weight_kind == WeightKind::Fweight;
-        let big_n =
-            if fw { tw.map_or(n as f64, |t| par::sum_chunks(pool, n, CHUNK, 1, |rg, a| a[0] += t[rg].iter().sum::<f64>())[0]) } else { n as f64 };
-        let sumw = par::sum_chunks(pool, n, CHUNK, 1, |rg, a| a[0] += w[rg].iter().sum::<f64>())[0];
-        let cw = big_n / sumw;
-        let wv_opt: Option<Vec<f64>> = if mode != OutMode::FitPartsOnly {
-            let mut wv = par::alloc_uninit::<f64>(n)?;
-            if n <= CHUNK || pool.threads() <= 1 {
-                for (o, &v) in wv.iter_mut().zip(w) {
-                    o.write(v * cw);
-                }
-            } else {
-                pool.install(|| {
-                    wv.par_chunks_mut(CHUNK).zip(w.par_chunks(CHUNK)).for_each(|(oc, wc)| {
-                        for (o, &v) in oc.iter_mut().zip(wc) {
-                            o.write(v * cw);
-                        }
-                    })
-                });
-            }
-            // SAFETY: every slot of `0..n` was written above.
-            Some(unsafe { par::assume_init(wv) })
-        } else {
-            None
-        };
+        let need_fit_ll = mode != OutMode::FitPartsOnly;
+        let mu_min_ln = family::MU_MIN.ln();
 
-        // reghdfe_rmcoll on the final weighted Gram (normally drops nothing); the columns the
-        // fixest / pyfixest rule excluded during IRLS are out of it.
-        let mut gxx: Vec<f64> = if k == 0 {
-            Vec::new()
-        } else if let Some(wv) = wv_opt.as_deref() {
-            let gfull = stats::gram(block, r, Some(wv), pool).0;
-            (0..k * k).map(|ab| gfull[(1 + ab / k) * r + 1 + ab % k]).collect()
-        } else {
-            let gfull = stats::gram(block, r, Some(w), pool).0;
-            (0..k * k).map(|ab| gfull[(1 + ab / k) * r + 1 + ab % k] * cw).collect()
+        // VCE on the standardized-x scale. ppmlhdfe forces robust for Poisson and pweights unless
+        // `keep_unadjusted_vce` is explicitly requested (`engine::glm_fit`).
+        let vce = match (&self.vce, fam, self.weight_kind, conv) {
+            (Vce::Unadjusted, Family::Poisson, _, GlmConvention::Ppmlhdfe) | (Vce::Unadjusted, _, WeightKind::Pweight, GlmConvention::Ppmlhdfe)
+                if !keep_unadjusted_vce =>
+            {
+                Vce::Robust
+            }
+            (v, ..) => v.clone(),
         };
+        if matches!(&vce, Vce::Bootstrap(b) if b.cluster.is_empty()) && fw {
+            return Err(RfError::Code(101, "fweights not allowed with unclustered vce(bootstrap)".into()));
+        }
+
+        let msize = k + usize::from(has_const);
+        let has_excluded = out.excluded.iter().any(|&ex| ex);
+        let fuse_pr = fam == Family::Poisson && matches!(vce, Vce::Robust) && need_fit_ll && !has_excluded && k <= 32;
+
+        let (big_n, cw, xbar, lin_mean, ll0mu, mut gxx, fused_pr) =
+            if let Some(rs) = out.robust_stats.as_ref().filter(|_| fuse_pr && !fw) {
+                let big_n = n as f64;
+                let sumw = rs.sumw;
+                let cw = big_n / sumw;
+                (
+                    big_n,
+                    cw,
+                    rs.xbar.clone(),
+                    rs.lin_mean,
+                    rs.ll0mu,
+                    rs.gxx.clone(),
+                    Some((rs.meat.clone(), rs.rss, rs.ll, rs.ll_0)),
+                )
+            } else {
+                // Fused Pass 1: big_n, sumw, xbar / lin_mean / off_sum (for _cons), and (y_sum, tw_sum) for ll_0.
+                let n_const_slots = if has_const { k + 2 } else { 0 };
+                let n_ll_slots = if need_fit_ll { 2 } else { 0 };
+                let p1_width = 2 + n_const_slots + n_ll_slots;
+                let p1 = par::sum_chunks(pool, n, CHUNK, p1_width, |range, acc| {
+                    let xbar_off = 2;
+                    let lin_slot = 2 + k;
+                    let off_slot = 3 + k;
+                    let y_slot = 2 + n_const_slots;
+                    let tw_slot = 3 + n_const_slots;
+                    for i in range {
+                        let wi = w[i];
+                        let twi = tw.map_or(1.0, |t| t[i]);
+                        if fw {
+                            acc[0] += twi;
+                        }
+                        acc[1] += wi;
+                        if has_const {
+                            for j in 0..k {
+                                acc[xbar_off + j] += wi * d.x[i * k + j];
+                            }
+                            let lm_i = match fam {
+                                Family::Poisson => {
+                                    if mu[i] > family::MU_MIN { eta[i] } else { mu_min_ln }
+                                }
+                                _ => eta[i] - off.map_or(0.0, |o| o[i]),
+                            };
+                            acc[lin_slot] += wi * lm_i;
+                            if fam == Family::Poisson {
+                                if let Some(o) = off {
+                                    acc[off_slot] += wi * o[i];
+                                }
+                            }
+                        }
+                        if need_fit_ll {
+                            acc[y_slot] += twi * d.y[i];
+                            acc[tw_slot] += twi;
+                        }
+                    }
+                });
+                let big_n = if fw { p1[0] } else { n as f64 };
+                let sumw = p1[1];
+                let cw = big_n / sumw;
+                let (xbar, lin_mean) = if has_const {
+                    let xbar: Vec<f64> = (0..k).map(|j| p1[2 + j] / sumw).collect();
+                    let lin_mean = p1[2 + k] / sumw - if fam == Family::Poisson && off.is_some() { p1[3 + k] / sumw } else { 0.0 };
+                    (xbar, lin_mean)
+                } else {
+                    (Vec::new(), 0.0)
+                };
+                let ll0mu = if need_fit_ll { p1[2 + n_const_slots] / p1[3 + n_const_slots] } else { 0.0 };
+
+                // reghdfe_rmcoll on the final weighted Gram (normally drops nothing); on Poisson + Robust
+                // without excluded columns we fuse `gxx`, `meat`, `rss`, and `(ll, ll_0)` into one pass.
+                let (gxx, fused_pr) = if fuse_pr {
+                    let g_len = k * k;
+                    let m_len = msize * msize;
+                    let ln_sd = sd_y.ln();
+                    let ll0_c = ll0mu * sd_y;
+                    let ll0_ycoef = sd_y * (ll0mu.ln() + ln_sd);
+                    let e_out = &out.resid;
+                    let acc = par::sum_chunks(pool, n, CHUNK, g_len + m_len + 3, |range, acc| {
+                        let (g_acc, rest) = acc.split_at_mut(g_len);
+                        let (m_acc, tail) = rest.split_at_mut(m_len);
+                        let mut row_a = [0.0f64; 33];
+                        for i in range {
+                            let row = &block[i * r..(i + 1) * r];
+                            let wi = w[i];
+                            if k > 0 {
+                                vcov::add_outer_upper(g_acc, &row[1..1 + k], wi, k);
+                            }
+                            for j in 0..k {
+                                row_a[j] = if has_const { row[1 + j] + xbar[j] } else { row[1 + j] };
+                            }
+                            if has_const {
+                                row_a[k] = 1.0;
+                            }
+                            let twi = tw.map_or(1.0, |t| t[i]);
+                            let ei = e_out[i];
+                            let wv_i = wi * cw;
+                            let sc = ei * wv_i;
+                            let meat_w = if fw { (sc * sc) / twi } else { sc * sc };
+                            vcov::add_outer_upper(m_acc, &row_a[..msize], meat_w, msize);
+                            tail[0] += wv_i * ei * ei;
+
+                            let y = d.y[i];
+                            let m_sd = mu[i] * sd_y;
+                            if y == 0.0 {
+                                tail[1] -= twi * m_sd;
+                                tail[2] -= twi * ll0_c;
+                            } else {
+                                let ys = y * sd_y;
+                                let lg = family::ln_gamma_plus1(ys);
+                                tail[1] += twi * (ys * (eta[i] + ln_sd) - m_sd - lg);
+                                tail[2] += twi * (y * ll0_ycoef - ll0_c - lg);
+                            }
+                        }
+                    });
+                    let mut g_acc = acc[..g_len].to_vec();
+                    vcov::mirror_upper(&mut g_acc, k);
+                    g_acc.iter_mut().for_each(|v| *v *= cw);
+                    let mut m_acc = acc[g_len..g_len + m_len].to_vec();
+                    vcov::mirror_upper(&mut m_acc, msize);
+                    (g_acc, Some((m_acc, acc[g_len + m_len], acc[g_len + m_len + 1], acc[g_len + m_len + 2])))
+                } else {
+                    let g: Vec<f64> = if k == 0 {
+                        Vec::new()
+                    } else {
+                        let gfull = stats::gram(block, r, Some(w), pool).0;
+                        (0..k * k).map(|ab| gfull[(1 + ab / k) * r + 1 + ab % k] * cw).collect()
+                    };
+                    (g, None)
+                };
+                (big_n, cw, xbar, lin_mean, ll0mu, gxx, fused_pr)
+            };
         for j in (0..k).filter(|&j| out.excluded[j]) {
             for l in 0..k {
                 gxx[j * k + l] = 0.0;
@@ -977,7 +1578,8 @@ impl Session {
         let (inv_xx, dropped) = vcov::invsym(&gxx, k, INVSYM_TOL);
         let mut beta = out.beta.clone();
         let mut resid_owned: Option<Vec<f64>> = None;
-        if dropped.iter().zip(&out.excluded).any(|(&dr, &ex)| dr && !ex) {
+        let new_drops = dropped.iter().zip(&out.excluded).any(|(&dr, &ex)| dr && !ex);
+        if new_drops {
             let kept_cols: Vec<usize> = (0..k).filter(|&j| !dropped[j]).map(|j| j + 1).collect();
             let bk = wls::qr_coefs(block, r, 0, &kept_cols, Some(w), pool);
             beta = vec![0.0; k];
@@ -1004,71 +1606,18 @@ impl Session {
         let e: &[f64] = resid_owned.as_deref().unwrap_or(&out.resid);
         let rank = (0..k).filter(|&j| !dropped[j]).count();
         let df_m = rank as f64;
-
-        // Constant: regression through the IRLS-weighted means.
-        let (xbar, b0_s) = if has_const {
-            let xbar: Vec<f64> = if k == 0 {
-                Vec::new()
-            } else {
-                let acc = par::sum_chunks(pool, n, CHUNK, k, |range, acc| {
-                    for i in range {
-                        for (a, v) in acc.iter_mut().zip(&d.x[i * k..(i + 1) * k]) {
-                            *a += w[i] * v;
-                        }
-                    }
-                });
-                acc.iter().map(|a| a / sumw).collect()
-            };
-            let off = d.off.as_deref();
-            let lin_mean = match fam {
-                // ppmlhdfe: mean(log(mu)) - mean(offset).
-                Family::Poisson => {
-                    let acc = par::sum_chunks(pool, n, CHUNK, 2, |range, acc| {
-                        for i in range {
-                            acc[0] += w[i] * mu[i].ln();
-                            acc[1] += w[i];
-                        }
-                    });
-                    acc[0] / acc[1] - off.map_or(0.0, |o| wmean(o, Some(w), pool))
-                }
-                _ => {
-                    let acc = par::sum_chunks(pool, n, CHUNK, 2, |range, acc| {
-                        for i in range {
-                            acc[0] += w[i] * (eta[i] - off.map_or(0.0, |o| o[i]));
-                            acc[1] += w[i];
-                        }
-                    });
-                    acc[0] / acc[1]
-                }
-            };
-            let b0_s = lin_mean - xbar.iter().zip(&beta).map(|(m, b)| m * b).sum::<f64>();
-            (xbar, b0_s)
+        let b0_s = if has_const {
+            lin_mean - xbar.iter().zip(&beta).map(|(m, b)| m * b).sum::<f64>()
         } else {
-            (Vec::new(), 0.0)
+            0.0
         };
         if mode == OutMode::FitPartsOnly {
             let cons = b0_s + if has_const && fam == Family::Poisson { sd_y.ln() } else { 0.0 };
             let parts = self.glm_parts_out(f, &beta, &dropped, e, &status, cons, false, pool)?;
             return Ok((EstResult::default(), None, Some(parts), None));
         }
-        let wv = wv_opt.as_deref().expect("allocated for full result");
-        let dof = dof::estimate_dof(&self.terms, &self.clusters, n, &s.dof, s.want_groupvar, true, pool);
-        let msize = k + usize::from(has_const);
+        let dof = dof::estimate_dof_with_sorted(&self.terms, Some(&self.term_sorted), &self.clusters, n, &s.dof, s.want_groupvar, true, pool);
         let bread = if has_const { vcov::inv_ext(&inv_xx, k, &xbar, big_n) } else { inv_xx.clone() };
-
-        // VCE on the standardized-x scale. ppmlhdfe forces robust for Poisson and pweights unless
-        // `keep_unadjusted_vce` is explicitly requested (`engine::glm_fit`).
-        let vce = match (&self.vce, fam, self.weight_kind, conv) {
-            (Vce::Unadjusted, Family::Poisson, _, GlmConvention::Ppmlhdfe) | (Vce::Unadjusted, _, WeightKind::Pweight, GlmConvention::Ppmlhdfe)
-                if !keep_unadjusted_vce =>
-            {
-                Vce::Robust
-            }
-            (v, ..) => v.clone(),
-        };
-        if matches!(&vce, Vce::Bootstrap(b) if b.cluster.is_empty()) && fw {
-            return Err(RfError::Code(101, "fweights not allowed with unclustered vce(bootstrap)".into()));
-        }
         let fill_row = |i: usize, a: &mut [f64]| {
             let row = &block[i * r..(i + 1) * r];
             for j in 0..k {
@@ -1102,17 +1651,21 @@ impl Session {
         let mut boot_summary: Option<(BootstrapSummary, Vec<usize>)> = None;
         let score = |i: usize, a: &mut [f64]| {
             fill_row(i, a);
-            e[i] * wv[i]
+            e[i] * (w[i] * cw)
         };
         let mut v_s = match &vce {
             Vce::Unadjusted => bread.iter().map(|v| v * cw / sd_y).collect::<Vec<f64>>(),
             Vce::Robust => {
-                let meat = vcov::robust_meat(n, msize, pool, |i, a| {
-                    fill_row(i, a);
-                    let sc = e[i] * wv[i];
-                    if fw { sc * sc / tw.map_or(1.0, |t| t[i]) } else { sc * sc }
-                });
-                vcov::sandwich(&bread, &meat, msize, big_n / (big_n - 1.0))
+                if let (Some((meat, ..)), false) = (&fused_pr, new_drops) {
+                    vcov::sandwich(&bread, meat, msize, big_n / (big_n - 1.0))
+                } else {
+                    let meat = vcov::robust_meat(n, msize, pool, |i, a| {
+                        fill_row(i, a);
+                        let sc = e[i] * (w[i] * cw);
+                        if fw { sc * sc / tw.map_or(1.0, |t| t[i]) } else { sc * sc }
+                    });
+                    vcov::sandwich(&bread, &meat, msize, big_n / (big_n - 1.0))
+                }
             }
             Vce::Cluster(_) => {
                 if g_min <= 1.0 {
@@ -1138,7 +1691,8 @@ impl Session {
                     let q: f64 = (0..k).map(|p| row[1 + p] * (0..k).map(|c| inv_xx[p * k + c] * row[1 + c]).sum::<f64>()).sum();
                     fill_row(i, a);
                     let tau = if fw { tw.map_or(1.0, |t| t[i]) } else { 1.0 };
-                    stata_vce::hc_mult(hc3, e[i] * wv[i], tau, h_fe[i] + wv[i] * q)
+                    let wv_i = w[i] * cw;
+                    stata_vce::hc_mult(hc3, e[i] * wv_i, tau, h_fe[i] + wv_i * q)
                 });
                 vcov::sandwich(&bread, &meat, msize, 1.0)
             }
@@ -1319,7 +1873,7 @@ impl Session {
                     if has_const {
                         bz[1 + k] = 1.0;
                     }
-                    wv[i]
+                    w[i] * cw
                 })?;
                 if plan.psd != Psd::None {
                     let mut sx: Vec<f64> = (0..k * k).map(|ab| meat[(ab / k) * msize + ab % k]).collect();
@@ -1380,11 +1934,15 @@ impl Session {
         }
         let chi2 = wald * df_m;
         // ppmlhdfe leaves reghdfe5's e(rss) and e(rmse) of the final weighted least squares.
-        let rss = par::sum_chunks(pool, n, CHUNK, 1, |range, acc| {
-            for i in range {
-                acc[0] += wv[i] * e[i] * e[i];
-            }
-        })[0];
+        let rss = if let (Some((_, f_rss, _, _)), false) = (&fused_pr, new_drops) {
+            *f_rss
+        } else {
+            par::sum_chunks(pool, n, CHUNK, 1, |range, acc| {
+                for i in range {
+                    acc[0] += (w[i] * cw) * e[i] * e[i];
+                }
+            })[0]
+        };
         let used_df_r = big_n - dof.df_a as f64 - df_m - dof.df_a_nested as f64;
         let rmse = if used_df_r != 0.0 { (rss / used_df_r).sqrt() } else { rss.sqrt() };
 
@@ -1424,38 +1982,40 @@ impl Session {
         }
 
         // Log-likelihoods.
-        let (ll, ll_0) = match fam {
-            Family::Poisson => {
-                let ll0mu = wmean(&d.y, tw, pool);
-                let ln_sd = sd_y.ln();
-                let acc = par::sum_chunks(pool, n, CHUNK, 2, |range, acc| {
-                    for i in range {
-                        let wi = tw.map_or(1.0, |t| t[i]);
-                        let y = d.y[i];
-                        if y == 0.0 {
-                            acc[0] -= wi * mu[i] * sd_y;
-                            acc[1] -= wi * ll0mu * sd_y;
-                        } else {
-                            let ys = y * sd_y;
-                            let lg = family::ln_gamma_plus1(ys);
-                            acc[0] += wi * (ys * (eta[i] + ln_sd) - mu[i] * sd_y - lg);
-                            acc[1] += wi * (y * (sd_y * (ll0mu.ln() + ln_sd)) - ll0mu * sd_y - lg);
+        let (ll, ll_0) = if let Some((_, _, f_ll, f_ll0)) = fused_pr {
+            (f_ll, f_ll0)
+        } else {
+            match fam {
+                Family::Poisson => {
+                    let ln_sd = sd_y.ln();
+                    let acc = par::sum_chunks(pool, n, CHUNK, 2, |range, acc| {
+                        for i in range {
+                            let wi = tw.map_or(1.0, |t| t[i]);
+                            let y = d.y[i];
+                            if y == 0.0 {
+                                acc[0] -= wi * mu[i] * sd_y;
+                                acc[1] -= wi * ll0mu * sd_y;
+                            } else {
+                                let ys = y * sd_y;
+                                let lg = family::ln_gamma_plus1(ys);
+                                acc[0] += wi * (ys * (eta[i] + ln_sd) - mu[i] * sd_y - lg);
+                                acc[1] += wi * (y * (sd_y * (ll0mu.ln() + ln_sd)) - ll0mu * sd_y - lg);
+                            }
                         }
-                    }
-                });
-                (acc[0], acc[1])
-            }
-            _ => {
-                let p = wmean(&d.y, tw, pool);
-                let acc = par::sum_chunks(pool, n, CHUNK, 2, |range, acc| {
-                    for i in range {
-                        let wi = tw.map_or(1.0, |t| t[i]);
-                        let y = d.y[i];
-                        acc[0] += wi * family::logit_ll(y, eta[i]);
-                        acc[1] += wi * if y > 0.0 { p.ln() } else { (1.0 - p).ln() };
-                    }
-                });
-                (acc[0], acc[1])
+                    });
+                    (acc[0], acc[1])
+                }
+                _ => {
+                    let acc = par::sum_chunks(pool, n, CHUNK, 2, |range, acc| {
+                        for i in range {
+                            let wi = tw.map_or(1.0, |t| t[i]);
+                            let y = d.y[i];
+                            acc[0] += wi * family::logit_ll(y, eta[i]);
+                            acc[1] += wi * if y > 0.0 { ll0mu.ln() } else { (1.0 - ll0mu).ln() };
+                        }
+                    });
+                    (acc[0], acc[1])
+                }
             }
         };
 

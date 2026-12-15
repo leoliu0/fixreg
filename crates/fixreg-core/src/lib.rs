@@ -30,6 +30,7 @@ pub mod hac;
 pub mod iv;
 pub mod leverage;
 pub mod ols;
+pub mod ols_panel;
 pub mod operator;
 pub mod par;
 pub mod precond;
@@ -46,7 +47,8 @@ pub mod vcov;
 pub mod wildboot;
 
 pub use api::*;
-pub use session::{AbsorberKind, ClusterDim, DropReport, Session, Term};
+pub use sample::Pass1State;
+pub use session::{AbsorberKind, ClusterDim, DropReport, PreencodedFactor, Session, Term, encode_y_sep_flag};
 
 /// Crate version; the plugin reports it and every ado file checks it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

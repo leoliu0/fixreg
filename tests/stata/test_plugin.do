@@ -48,7 +48,7 @@ end
 
 * ---------------------------------------------------------------- version
 plugin call _rf_plugin, version
-assert "`_rf_version'" == "0.5.1"
+assert "`_rf_version'" == "0.6.0"
 di as txt "version: `_rf_version'"
 
 * ---------------------------------------------------------------- selftest
@@ -136,7 +136,7 @@ qui ppmlhdfe foreign weight, absorb(rep78) separation(fe)
 gen byte es = e(sample)
 local eN = e(N)
 gen byte touse = !missing(rep78)
-plugin call _rf_plugin rep78 foreign touse, prepare "nfac=1" "factype=n" "absorb=1|1|-|0" "family=poisson" "sep=fe" "absorber=dense"
+plugin call _rf_plugin rep78 foreign touse, prepare "nfac=1" "factype=n" "nmodel=1" "absorb=1|1|-|0" "family=poisson" "sep=fe" "absorber=dense"
 assert scalar(__rf_N) == `eN'
 assert touse == es
 di as txt "  poisson fe separation: N=`eN' fe_separated=" scalar(__rf_num_fe_separated)
@@ -145,7 +145,7 @@ replace touse = !missing(rep78)
 bysort rep78: egen double m = mean(foreign)
 count if !missing(rep78) & m > 0 & m < 1
 local lN = r(N)
-plugin call _rf_plugin rep78 foreign touse, prepare "nfac=1" "factype=n" "absorb=1|1|-|0" "family=logit" "sep=fe" "absorber=dense"
+plugin call _rf_plugin rep78 foreign touse, prepare "nfac=1" "factype=n" "nmodel=1" "absorb=1|1|-|0" "family=logit" "sep=fe" "absorber=dense"
 assert scalar(__rf_N) == `lN'
 assert touse == (m > 0 & m < 1 & !missing(rep78))
 di as txt "GLM fe separation: ok"
@@ -160,7 +160,11 @@ rf_expect_rc 198 : `P' turn trunk touse, prepare "nfac=1" "factype=n" "absorb=1|
 rf_expect_rc 198 : `P' make touse, prepare "nfac=1" "factype=n" "absorb=1|1|-|0"
 rf_expect_rc 198 : `P' turn touse, prepare "nfac=1" "factype=n" "absorb=2|1|-|0"
 rf_expect_rc 198 : `P' turn touse, prepare "nfac=1" "factype=n" "absorb=1|1|-"
-rf_expect_rc 198 : `P' rep78 touse, prepare "nfac=1" "factype=n" "absorb=1|1|-|0" "absorber=dense"
+* missing factor values are excluded by prepare and zeroed in touse
+`P' rep78 touse, prepare "nfac=1" "factype=n" "absorb=1|1|-|0" "absorber=dense"
+assert scalar(__rf_N) == 69
+assert touse == !missing(rep78)
+replace touse = 1
 rf_expect_rc 198 : `P' turn touse, prepare "nfac=1" "factype=n" "absorb=1|1|-|0" "absorber=slow"
 rf_expect_rc 198 : `P' turn touse, prepare "nfac=1" "factype=n" "absorb=1|1|-|0" "vce=cluster"
 rf_expect_rc 2001 : `P' turn touse in 1, prepare "nfac=1" "factype=n" "absorb=none" "absorber=dense"

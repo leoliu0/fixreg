@@ -9,7 +9,8 @@ use crate::par::{self, CHUNK, MAX_DISPATCH_WIDTH, Pool, dispatch_width, width};
 
 /// Pass-A statistics of the raw (un-residualized) columns.
 #[derive(Clone, Debug)]
-pub(crate) struct ColStats {
+#[doc(hidden)]
+pub struct ColStats {
     /// Unweighted raw sum x^2 (reghdfe `norm2`, the stage-1 collinearity denominator).
     pub sumsq: Vec<f64>,
     /// reghdfe `compute_stdevs`: unweighted sample sd (denominator n-1), floored at 1e-3.
@@ -23,15 +24,15 @@ pub(crate) struct ColStats {
 }
 
 #[derive(Clone)]
-struct Part {
-    n: f64,
-    mean: Vec<f64>,
-    m2: Vec<f64>,
-    sumsq: Vec<f64>,
-    w: f64,
-    wmean: Vec<f64>,
-    wm2: Vec<f64>,
-    wsumsq: Vec<f64>,
+pub(crate) struct Part {
+    pub(crate) n: f64,
+    pub(crate) mean: Vec<f64>,
+    pub(crate) m2: Vec<f64>,
+    pub(crate) sumsq: Vec<f64>,
+    pub(crate) w: f64,
+    pub(crate) wmean: Vec<f64>,
+    pub(crate) wm2: Vec<f64>,
+    pub(crate) wsumsq: Vec<f64>,
 }
 
 /// Fused Pass A over `rows` (N x r, row-major) with optional raw weights (same row order).
@@ -150,9 +151,92 @@ fn col_stats_chunk_inner<const R: usize, const W: bool>(rows: &[f64], r: usize, 
     }
 }
 
+/// Merges one non-empty chunk/part into `acc` using Chan's update.
+pub(crate) fn merge_part(acc: &mut Part, p: &Part) {
+    if p.n == 0.0 {
+        return;
+    }
+    if acc.n == 0.0 {
+        *acc = p.clone();
+        return;
+    }
+    let n = acc.n + p.n;
+    let w = acc.w + p.w;
+    for j in 0..acc.mean.len() {
+        let d = p.mean[j] - acc.mean[j];
+        acc.mean[j] += d * p.n / n;
+        acc.m2[j] += p.m2[j] + d * d * acc.n * p.n / n;
+        acc.sumsq[j] += p.sumsq[j];
+        let dw = p.wmean[j] - acc.wmean[j];
+        acc.wmean[j] += dw * p.w / w;
+        acc.wm2[j] += p.wm2[j] + dw * dw * acc.w * p.w / w;
+        acc.wsumsq[j] += p.wsumsq[j];
+    }
+    acc.n = n;
+    acc.w = w;
+}
+
+/// Merges raw slice accumulators into `acc_opt`, allocating `Part` at most once per task.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_part_slices(
+    acc_opt: &mut Option<Part>,
+    n: f64,
+    mean: &[f64],
+    m2: &[f64],
+    sumsq: &[f64],
+    w: f64,
+    wmean: &[f64],
+    wm2: &[f64],
+    wsumsq: &[f64],
+) {
+    if n == 0.0 {
+        return;
+    }
+    match acc_opt {
+        None => {
+            *acc_opt = Some(Part {
+                n,
+                mean: mean.to_vec(),
+                m2: m2.to_vec(),
+                sumsq: sumsq.to_vec(),
+                w,
+                wmean: wmean.to_vec(),
+                wm2: wm2.to_vec(),
+                wsumsq: wsumsq.to_vec(),
+            });
+        }
+        Some(acc) if acc.n == 0.0 => {
+            acc.n = n;
+            acc.mean.copy_from_slice(mean);
+            acc.m2.copy_from_slice(m2);
+            acc.sumsq.copy_from_slice(sumsq);
+            acc.w = w;
+            acc.wmean.copy_from_slice(wmean);
+            acc.wm2.copy_from_slice(wm2);
+            acc.wsumsq.copy_from_slice(wsumsq);
+        }
+        Some(acc) => {
+            let n_tot = acc.n + n;
+            let w_tot = acc.w + w;
+            for j in 0..acc.mean.len() {
+                let d = mean[j] - acc.mean[j];
+                acc.mean[j] += d * n / n_tot;
+                acc.m2[j] += m2[j] + d * d * acc.n * n / n_tot;
+                acc.sumsq[j] += sumsq[j];
+                let dw = wmean[j] - acc.wmean[j];
+                acc.wmean[j] += dw * w / w_tot;
+                acc.wm2[j] += wm2[j] + dw * dw * acc.w * w / w_tot;
+                acc.wsumsq[j] += wsumsq[j];
+            }
+            acc.n = n_tot;
+            acc.w = w_tot;
+        }
+    }
+}
+
 /// Merges chunk statistics in chunk order (Chan's update).
-fn finish_col_stats(parts: Vec<Part>, r: usize) -> ColStats {
-    let mut it = parts.into_iter();
+pub(crate) fn finish_col_stats(parts: Vec<Part>, r: usize) -> ColStats {
+    let mut it = parts.into_iter().filter(|p| p.n > 0.0);
     let mut acc = it.next().unwrap_or(Part {
         n: 0.0,
         mean: vec![0.0; r],
@@ -164,31 +248,211 @@ fn finish_col_stats(parts: Vec<Part>, r: usize) -> ColStats {
         wsumsq: vec![0.0; r],
     });
     for p in it {
-        let n = acc.n + p.n;
-        let w = acc.w + p.w;
-        for j in 0..r {
-            let d = p.mean[j] - acc.mean[j];
-            acc.mean[j] += d * p.n / n;
-            acc.m2[j] += p.m2[j] + d * d * acc.n * p.n / n;
-            acc.sumsq[j] += p.sumsq[j];
-            let dw = p.wmean[j] - acc.wmean[j];
-            acc.wmean[j] += dw * p.w / w;
-            acc.wm2[j] += p.wm2[j] + dw * dw * acc.w * p.w / w;
-            acc.wsumsq[j] += p.wsumsq[j];
-        }
-        acc.n = n;
-        acc.w = w;
+        merge_part(&mut acc, &p);
     }
     let sd = acc.m2.iter().map(|m2| (m2 / (acc.n - 1.0)).sqrt().max(1e-3)).collect();
     ColStats { sumsq: acc.sumsq, sd, wmean: acc.wmean, wss: acc.wm2, wss_unc: acc.wsumsq }
 }
 
 /// reghdfe `compute_stdevs` for one variable: unweighted sample sd floored at 1e-3.
-pub(crate) fn stdev(x: &[f64]) -> f64 {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+unsafe fn sum_and_finite_avx512(x: &[f64]) -> (f64, bool) {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let p = x.as_ptr();
+    // SAFETY: AVX-512F+DQ+VL verified by caller; all pointer accesses stay within `0..n`.
+    unsafe {
+        let mut s0 = _mm512_setzero_pd();
+        let mut s1 = _mm512_setzero_pd();
+        let mut s2 = _mm512_setzero_pd();
+        let mut s3 = _mm512_setzero_pd();
+        let mut nf: __mmask8 = 0;
+        let mut i = 0usize;
+        while i + 32 <= n {
+            let v0 = _mm512_loadu_pd(p.add(i));
+            let v1 = _mm512_loadu_pd(p.add(i + 8));
+            let v2 = _mm512_loadu_pd(p.add(i + 16));
+            let v3 = _mm512_loadu_pd(p.add(i + 24));
+            nf |= _mm512_fpclass_pd_mask::<0x99>(v0)
+                | _mm512_fpclass_pd_mask::<0x99>(v1)
+                | _mm512_fpclass_pd_mask::<0x99>(v2)
+                | _mm512_fpclass_pd_mask::<0x99>(v3);
+            s0 = _mm512_add_pd(s0, v0);
+            s1 = _mm512_add_pd(s1, v1);
+            s2 = _mm512_add_pd(s2, v2);
+            s3 = _mm512_add_pd(s3, v3);
+            i += 32;
+        }
+        let mut s = _mm512_add_pd(_mm512_add_pd(s0, s1), _mm512_add_pd(s2, s3));
+        while i + 8 <= n {
+            let v = _mm512_loadu_pd(p.add(i));
+            nf |= _mm512_fpclass_pd_mask::<0x99>(v);
+            s = _mm512_add_pd(s, v);
+            i += 8;
+        }
+        let s256 = _mm256_add_pd(_mm512_castpd512_pd256(s), _mm512_extractf64x4_pd::<1>(s));
+        let s128 = _mm_add_pd(_mm256_castpd256_pd128(s256), _mm256_extractf128_pd::<1>(s256));
+        let mut total = _mm_cvtsd_f64(s128) + _mm_cvtsd_f64(_mm_unpackhi_pd(s128, s128));
+        let mut finite = nf == 0;
+        while i < n {
+            let v = *p.add(i);
+            finite &= v.is_finite();
+            total += v;
+            i += 1;
+        }
+        (total, finite)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+unsafe fn m2_avx512(x: &[f64], mean: f64) -> f64 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let p = x.as_ptr();
+    // SAFETY: AVX-512F+DQ+VL+FMA verified by caller; all pointer accesses stay within `0..n`.
+    unsafe {
+        let vm = _mm512_set1_pd(mean);
+        let mut s0 = _mm512_setzero_pd();
+        let mut s1 = _mm512_setzero_pd();
+        let mut s2 = _mm512_setzero_pd();
+        let mut s3 = _mm512_setzero_pd();
+        let mut i = 0usize;
+        while i + 32 <= n {
+            let d0 = _mm512_sub_pd(_mm512_loadu_pd(p.add(i)), vm);
+            let d1 = _mm512_sub_pd(_mm512_loadu_pd(p.add(i + 8)), vm);
+            let d2 = _mm512_sub_pd(_mm512_loadu_pd(p.add(i + 16)), vm);
+            let d3 = _mm512_sub_pd(_mm512_loadu_pd(p.add(i + 24)), vm);
+            s0 = _mm512_fmadd_pd(d0, d0, s0);
+            s1 = _mm512_fmadd_pd(d1, d1, s1);
+            s2 = _mm512_fmadd_pd(d2, d2, s2);
+            s3 = _mm512_fmadd_pd(d3, d3, s3);
+            i += 32;
+        }
+        let mut s = _mm512_add_pd(_mm512_add_pd(s0, s1), _mm512_add_pd(s2, s3));
+        while i + 8 <= n {
+            let d = _mm512_sub_pd(_mm512_loadu_pd(p.add(i)), vm);
+            s = _mm512_fmadd_pd(d, d, s);
+            i += 8;
+        }
+        let s256 = _mm256_add_pd(_mm512_castpd512_pd256(s), _mm512_extractf64x4_pd::<1>(s));
+        let s128 = _mm_add_pd(_mm256_castpd256_pd128(s256), _mm256_extractf128_pd::<1>(s256));
+        let mut total = _mm_cvtsd_f64(s128) + _mm_cvtsd_f64(_mm_unpackhi_pd(s128, s128));
+        while i < n {
+            let d = *p.add(i) - mean;
+            total += d * d;
+            i += 1;
+        }
+        total
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn sum_and_finite_avx2(x: &[f64]) -> (f64, bool) {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let p = x.as_ptr();
+    // SAFETY: AVX2+FMA verified by caller; all pointer accesses stay within `0..n`.
+    unsafe {
+        let mut s0 = _mm256_setzero_pd();
+        let mut s1 = _mm256_setzero_pd();
+        let mut s2 = _mm256_setzero_pd();
+        let mut s3 = _mm256_setzero_pd();
+        let mut i = 0usize;
+        while i + 16 <= n {
+            s0 = _mm256_add_pd(s0, _mm256_loadu_pd(p.add(i)));
+            s1 = _mm256_add_pd(s1, _mm256_loadu_pd(p.add(i + 4)));
+            s2 = _mm256_add_pd(s2, _mm256_loadu_pd(p.add(i + 8)));
+            s3 = _mm256_add_pd(s3, _mm256_loadu_pd(p.add(i + 12)));
+            i += 16;
+        }
+        let mut s = _mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3));
+        while i + 4 <= n {
+            s = _mm256_add_pd(s, _mm256_loadu_pd(p.add(i)));
+            i += 4;
+        }
+        let s128 = _mm_add_pd(_mm256_castpd256_pd128(s), _mm256_extractf128_pd::<1>(s));
+        let mut total = _mm_cvtsd_f64(s128) + _mm_cvtsd_f64(_mm_unpackhi_pd(s128, s128));
+        while i < n {
+            total += *p.add(i);
+            i += 1;
+        }
+        (total, total.is_finite())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn m2_avx2(x: &[f64], mean: f64) -> f64 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let p = x.as_ptr();
+    // SAFETY: AVX2+FMA verified by caller; all pointer accesses stay within `0..n`.
+    unsafe {
+        let vm = _mm256_set1_pd(mean);
+        let mut s0 = _mm256_setzero_pd();
+        let mut s1 = _mm256_setzero_pd();
+        let mut s2 = _mm256_setzero_pd();
+        let mut s3 = _mm256_setzero_pd();
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let d0 = _mm256_sub_pd(_mm256_loadu_pd(p.add(i)), vm);
+            let d1 = _mm256_sub_pd(_mm256_loadu_pd(p.add(i + 4)), vm);
+            let d2 = _mm256_sub_pd(_mm256_loadu_pd(p.add(i + 8)), vm);
+            let d3 = _mm256_sub_pd(_mm256_loadu_pd(p.add(i + 12)), vm);
+            s0 = _mm256_fmadd_pd(d0, d0, s0);
+            s1 = _mm256_fmadd_pd(d1, d1, s1);
+            s2 = _mm256_fmadd_pd(d2, d2, s2);
+            s3 = _mm256_fmadd_pd(d3, d3, s3);
+            i += 16;
+        }
+        let mut s = _mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3));
+        while i + 4 <= n {
+            let d = _mm256_sub_pd(_mm256_loadu_pd(p.add(i)), vm);
+            s = _mm256_fmadd_pd(d, d, s);
+            i += 4;
+        }
+        let s128 = _mm_add_pd(_mm256_castpd256_pd128(s), _mm256_extractf128_pd::<1>(s));
+        let mut total = _mm_cvtsd_f64(s128) + _mm_cvtsd_f64(_mm_unpackhi_pd(s128, s128));
+        while i < n {
+            let d = *p.add(i) - mean;
+            total += d * d;
+            i += 1;
+        }
+        total
+    }
+}
+
+pub(crate) fn stdev_and_finite(x: &[f64]) -> (f64, bool) {
     let n = x.len() as f64;
-    let mean = x.iter().sum::<f64>() / n;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::par::has_avx512() {
+            // SAFETY: `has_avx512()` verified AVX-512F+DQ+VL+AVX2+FMA support.
+            let (sum, finite) = unsafe { sum_and_finite_avx512(x) };
+            let mean = sum / n;
+            let m2 = unsafe { m2_avx512(x, mean) };
+            return ((m2 / (n - 1.0)).sqrt().max(1e-3), finite);
+        }
+        if has_avx2_fma() {
+            // SAFETY: `has_avx2_fma()` verified AVX2+FMA support.
+            let (sum, finite) = unsafe { sum_and_finite_avx2(x) };
+            let mean = sum / n;
+            let m2 = unsafe { m2_avx2(x, mean) };
+            return ((m2 / (n - 1.0)).sqrt().max(1e-3), finite && m2.is_finite());
+        }
+    }
+    let mut finite = true;
+    let mut sum = 0.0f64;
+    for &v in x {
+        finite &= v.is_finite();
+        sum += v;
+    }
+    let mean = sum / n;
     let m2: f64 = x.iter().map(|v| (v - mean) * (v - mean)).sum();
-    (m2 / (n - 1.0)).sqrt().max(1e-3)
+    ((m2 / (n - 1.0)).sqrt().max(1e-3), finite)
 }
 
 /// Pass B: weighted Gram G = sum w_i z_i z_i^T (r x r) and unweighted sum z^2 per column.

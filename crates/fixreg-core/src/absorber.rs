@@ -59,12 +59,26 @@ impl FeCoefs {
     }
 }
 
+/// Result of a fused OLS residualization + Pass A/B statistics call.
+#[doc(hidden)]
+pub struct OlsResidualize {
+    pub info: SolveInfo,
+    pub col_stats: Option<crate::stats::ColStats>,
+    pub gram: Vec<f64>,
+    pub ss_res: Vec<f64>,
+}
+
 pub trait Absorber: Send {
     /// Number of rows (kept observations).
     fn n(&self) -> usize;
 
     /// Kept-observation index of each row. Every block passed to [`Absorber::residualize`] uses this order.
     fn row_order(&self) -> &[u32];
+
+    /// O(1) hint that `row_order()` equals `0..n`.
+    fn row_order_is_identity(&self) -> bool {
+        false
+    }
 
     /// Current weights in row order (`None` = all ones).
     fn weights(&self) -> Option<&[f64]>;
@@ -84,6 +98,71 @@ pub trait Absorber: Send {
         pool: &Pool,
         ctx: &Ctx,
     ) -> Result<SolveInfo, RfError>;
+
+    /// Returns `Some(&FeSolver)` when this absorber is the fast FE solver.
+    #[doc(hidden)]
+    fn as_fe_solver(&self) -> Option<&crate::solve::FeSolver> {
+        None
+    }
+
+    /// Returns `Some(&mut FeSolver)` when this absorber is the fast FE solver.
+    #[doc(hidden)]
+    fn as_fe_solver_mut(&mut self) -> Option<&mut crate::solve::FeSolver> {
+        None
+    }
+
+    /// Hints whether the absorber is running inside an outer multi-solve loop (e.g. GLM IRLS/Newton)
+    /// so initial collinearity / first-solve preconditioner choices can amortize factorization costs.
+    #[doc(hidden)]
+    fn set_multi_solve(&mut self, _v: bool) {}
+
+    /// Fused raw-stats + residualize + weighted-Gram pass used by OLS and GLM collinearity.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    fn residualize_ols(
+        &mut self,
+        z: &mut [f64],
+        r: usize,
+        o: &SolveOpts,
+        want_col_stats: bool,
+        w_raw: Option<&[f64]>,
+        w_gram: Option<&[f64]>,
+        write_back: bool,
+        pool: &Pool,
+        ctx: &Ctx,
+    ) -> Result<OlsResidualize, RfError> {
+        let col_stats = want_col_stats.then(|| crate::stats::col_stats(z, r, w_raw, pool));
+        if write_back {
+            let info = self.residualize(z, r, o, None, pool, ctx)?;
+            let (gram, ss_res) = crate::stats::gram(z, r, w_gram, pool);
+            Ok(OlsResidualize { info, col_stats, gram, ss_res })
+        } else {
+            use rayon::prelude::*;
+            let mut tmp = crate::par::take_f64_uninit(z.len())?;
+            if z.len() <= crate::par::CHUNK || pool.threads() <= 1 {
+                for (d, &s) in tmp.iter_mut().zip(z.iter()) {
+                    d.write(s);
+                }
+            } else {
+                pool.install(|| {
+                    tmp.par_chunks_mut(crate::par::CHUNK).zip(z.par_chunks(crate::par::CHUNK)).for_each(|(dc, sc)| {
+                        for (d, &s) in dc.iter_mut().zip(sc.iter()) {
+                            d.write(s);
+                        }
+                    })
+                });
+            }
+            // SAFETY: every slot of `tmp` was written above.
+            let mut tmp = unsafe { crate::par::assume_init(tmp) };
+            let info = self.residualize(&mut tmp, r, o, None, pool, ctx);
+            let res = info.map(|info| {
+                let (gram, ss_res) = crate::stats::gram(&tmp, r, w_gram, pool);
+                OlsResidualize { info, col_stats, gram, ss_res }
+            });
+            crate::par::recycle_f64(tmp);
+            res
+        }
+    }
 
     /// FE fit of coefficient column `col`, per row (row order).
     fn fit_rows(&self, c: &FeCoefs, col: usize, pool: &Pool) -> Vec<f64>;

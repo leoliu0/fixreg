@@ -114,7 +114,7 @@ impl Vce {
 
     /// Independent replications the variance matrix runs in parallel: bootstrap draws, or one
     /// jackknife refit per cluster (not known here: unbounded).
-    pub(crate) fn replications(&self) -> usize {
+    pub fn replications(&self) -> usize {
         match self {
             Vce::Bootstrap(b) => b.reps,
             Vce::Crv3(_) => usize::MAX,

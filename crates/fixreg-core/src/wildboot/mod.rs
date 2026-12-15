@@ -353,13 +353,13 @@ impl OwnedClusterSetup {
         };
 
         let (boot_kept, g_boot) = if let Some(wb) = wb_cluster {
-            (wb.codes.clone(), wb.g)
+            (wb.codes.to_vec(), wb.g)
         } else if err_clusters.is_empty() {
             return Ok(None);
         } else if err_clusters.len() == 1 {
-            (err_clusters[0].codes.clone(), err_clusters[0].g)
+            (err_clusters[0].codes.to_vec(), err_clusters[0].g)
         } else {
-            let owned: Vec<Codes> = err_clusters.iter().map(|c| Codes { codes: c.codes.clone(), n: c.g as u32 }).collect();
+            let owned: Vec<Codes> = err_clusters.iter().map(|c| Codes { codes: c.codes.to_vec(), n: c.g as u32 }).collect();
             let refs: Vec<&Codes> = owned.iter().collect();
             let comb = factor::combine(&refs, pool)?;
             (comb.codes, comb.n as usize)

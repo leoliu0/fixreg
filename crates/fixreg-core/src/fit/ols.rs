@@ -320,7 +320,7 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, coef_only
         }
     }
     if lean {
-        let obs = std::mem::take(&mut session.kept_index);
+        let obs = session.take_kept_index();
         return Ok(FitOutput::coef_only(n, input.n, obs, dropped, coef_source, coef, collinear, spec.vcov));
     }
     // Corrected residual (IV: with the original endogenous variables) and uncorrected one.
@@ -647,7 +647,7 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, coef_only
     // y - Uhat beta - e_2 with Uhat the first-stage fitted values including the first-stage FE.
     let fe_levels = coefs.as_ref().map(|c| FeLevels { slots: session.absorber().term_values(&c.combine(&e), 0), subset: None });
     let fe_sizes: Vec<usize> = terms.iter().map(|t| t.g).collect();
-    let obs = std::mem::take(&mut session.kept_index);
+    let obs = session.take_kept_index();
     let row_order = if spec.keep_state { session.row_order().to_vec() } else { Vec::new() };
     let weights = session.weights.take();
     let state_fe = state_terms(std::mem::take(&mut session.terms), input, &df_sizes);

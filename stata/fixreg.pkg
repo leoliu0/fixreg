@@ -9,7 +9,7 @@ d effects follow logitfe. The estimation core is a compiled Rust plugin (Linux, 
 d
 d Author: Leo Liu, auleo.liu@gmail.com
 d License: MIT
-d Distribution-Date: 20261123
+d Distribution-Date: 20261215
 f fixreg.ado
 f fixreg_p.ado
 f fixreg_estat.ado

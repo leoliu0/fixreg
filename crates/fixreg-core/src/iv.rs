@@ -373,9 +373,13 @@ impl Session {
             rows_in
         };
 
-        let w = Weights::new(self.weight_kind, self.weights.as_deref(), self.absorber.row_order(), pool)?;
+        let w = if self.weights.is_none() && self.weight_kind == WeightKind::None {
+            Weights::unit(n)
+        } else {
+            Weights::new(self.weight_kind, self.weights.as_deref(), self.absorber.row_order(), pool)?
+        };
         let big_n = w.n;
-        let dof = dof::estimate_dof(&self.terms, &self.clusters, n, &s.dof, s.want_groupvar, false, pool);
+        let dof = dof::estimate_dof_with_sorted(&self.terms, Some(&self.term_sorted), &self.clusters, n, &s.dof, s.want_groupvar, false, pool);
         let sdof = if !self.terms.is_empty() || !skip_absorber {
             s.iv.sdofminus.unwrap_or_else(|| dof.df_a.max(1) as f64)
         } else {
@@ -1097,7 +1101,7 @@ impl Session {
             let synth_const: Vec<crate::session::Term> = if self.terms.is_empty() && !skip_absorber {
                 vec![crate::session::Term {
                     factors: Vec::new(),
-                    codes: vec![0u32; n],
+                    codes: vec![0u32; n].into(),
                     g: 1,
                     intercept: true,
                     slopes: Vec::new(),

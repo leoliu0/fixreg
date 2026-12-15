@@ -42,7 +42,7 @@ impl CpuSet {
     }
 
     /// The CPUs the calling thread may run on.
-    fn allowed() -> Option<CpuSet> {
+    pub(crate) fn allowed() -> Option<CpuSet> {
         let mut set = CpuSet::EMPTY;
         // SAFETY: the buffer holds the `size_of_val(&set.0)` bytes the call may write.
         let rc = unsafe { sched_getaffinity(0, size_of_val(&set.0), set.0.as_mut_ptr()) };
@@ -113,7 +113,11 @@ mod tests {
     use crate::par::with_pool;
 
     fn workers(threads: usize) -> Vec<CpuSet> {
-        with_pool(threads, |pool| pool.rayon().broadcast(|_| CpuSet::allowed().expect("affinity"))).unwrap()
+        with_pool(threads, |pool| match pool.rayon() {
+            Some(r) => r.broadcast(|_| CpuSet::allowed().expect("affinity")),
+            None => vec![CpuSet::allowed().expect("affinity")],
+        })
+        .unwrap()
     }
 
     /// A pool with one worker per core binds each worker to its own core; any other size, and

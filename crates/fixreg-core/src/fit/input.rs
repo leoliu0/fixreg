@@ -9,7 +9,7 @@ use crate::error::RfError;
 use crate::factor::{self, Codes};
 use crate::par::{CHUNK, Pool};
 use crate::sample::{self, SepRule, TermCodes};
-use crate::session::{AbsorberKind, Parts, Session, term_and_cluster_codes};
+use crate::session::{AbsorberKind, ClusterSource, Parts, Session, term_and_cluster_codes};
 
 /// Bits of the per-row missing mask, one per [`NaCounts`] group.
 const Y: u16 = 1;
@@ -377,7 +377,13 @@ pub(crate) fn build(input: &FitInput, spec: &FitSpec, ctx: &Ctx, pool: &Pool) ->
             let on_reported = |c: &Codes| factor::restrict(c, &reported, pool);
             Some(Excluded {
                 terms: term_codes.iter().map(on_reported).collect::<Result<_, _>>()?,
-                clusters: cluster_codes.iter().map(|(_, c)| on_reported(c)).collect::<Result<_, _>>()?,
+                clusters: cluster_codes
+                    .iter()
+                    .map(|(_, src)| match src {
+                        ClusterSource::AliasTerm(q) => on_reported(&term_codes[*q]),
+                        ClusterSource::Owned(c) => on_reported(c),
+                    })
+                    .collect::<Result<_, _>>()?,
                 rows,
                 reported,
             })
@@ -407,7 +413,10 @@ pub(crate) fn build(input: &FitInput, spec: &FitSpec, ctx: &Ctx, pool: &Pool) ->
         dropped: kept < input.n,
         absorb: &absorb,
         term_codes,
+        term_sorted: None,
+        term_levels_intact: None,
         cluster_codes,
+        cluster_sorted: None,
         slope_vars: &input.slopes,
         weights: input.weights,
         weight_kind: if input.weights.is_some() { WeightKind::Aweight } else { WeightKind::None },

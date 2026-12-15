@@ -10,7 +10,7 @@ pub(crate) mod stata_vce;
 
 use rayon::prelude::*;
 
-use crate::absorber::SolveOpts;
+use crate::absorber::{OlsResidualize, SolveOpts};
 use crate::api::{Ctx, EstResult, Layout, NamedMat, Spec, Vce, WeightKind};
 use crate::bootstrap::{BootProblem, BootstrapOptions, BootstrapSummary};
 use crate::crv3::{JkModel, JkProblem};
@@ -77,6 +77,10 @@ pub(crate) struct Weights {
 }
 
 impl Weights {
+    pub(crate) fn unit(n_obs: usize) -> Weights {
+        Weights { kind: WeightKind::None, n_obs, sumw: n_obs as f64, n: n_obs as f64, raw: None, wv: None }
+    }
+
     /// `kept` are the raw weights in kept order; `row_order` maps rows to kept observations.
     pub(crate) fn new(kind: WeightKind, kept: Option<&[f64]>, row_order: &[u32], pool: &Pool) -> Result<Weights, RfError> {
         let n_obs = row_order.len();
@@ -196,6 +200,14 @@ pub(crate) fn shift_constant(m: &[f64], msize: usize, xbar: &[f64]) -> Vec<f64> 
     out
 }
 
+struct PrecomputedFe1PassA {
+    rhs: Vec<f64>,
+    wsq: Vec<f64>,
+    wsum: Vec<f64>,
+    b1sq: Vec<f64>,
+    cs: ColStats,
+}
+
 impl Session {
     /// OLS on `rows` (N x R row-major in [`Session::row_order`], layout `[y, x...]`).
     pub fn ols(&mut self, rows: Vec<f64>, lay: &Layout, s: &Spec, ctx: &Ctx) -> Result<EstResult, RfError> {
@@ -216,6 +228,166 @@ impl Session {
         Ok((res, wb.expect("wb computed")))
     }
 
+    /// Runs [`Self::ols`] inside an existing worker pool (no nested pool creation).
+    pub fn ols_in_pool(&mut self, rows: Vec<f64>, lay: &Layout, s: &Spec, ctx: &Ctx, pool: &Pool) -> Result<EstResult, RfError> {
+        if lay.nendog != 0 || lay.ninst != 0 {
+            return Err(RfError::InvalidInput("ols: layout has endogenous variables or instruments".into()));
+        }
+        if rows.len() != self.n() * lay.ncols() {
+            return Err(RfError::InvalidInput("ols: data block size differs from N*R".into()));
+        }
+        self.ols_body(rows, lay.nx, s, None, ctx, pool).map(|(res, _)| res)
+    }
+
+    /// True when unweighted i.i.d. Schur-Gram OLS can read kept rows directly from an uncompacted
+    /// `n_input x r` block via `kept_index` without allocating or copying a compacted block.
+    pub fn can_ols_uncompacted(&self, nx: usize, s: &Spec) -> bool {
+        self.weights.is_none()
+            && self.weight_kind == WeightKind::None
+            && matches!(self.vce, Vce::Unadjusted)
+            && !s.want_resid
+            && !s.want_d
+            && !(s.want_fe && self.terms.iter().any(|t| t.save))
+            && self.row_order_is_identity()
+            && !self.all_kept()
+            && self.absorber.as_fe_solver().is_some_and(|fe| fe.can_schur_gram_uncompacted(1 + nx))
+    }
+
+    /// Runs unweighted i.i.d. OLS inside `pool` directly on an uncompacted `n_input x r` block.
+    pub fn ols_in_pool_uncompacted(&mut self, mut rows: Vec<f64>, lay: &Layout, s: &Spec, ctx: &Ctx, pool: &Pool) -> Result<EstResult, RfError> {
+        if lay.nendog != 0 || lay.ninst != 0 {
+            return Err(RfError::InvalidInput("ols_uncompacted: layout has endogenous variables or instruments".into()));
+        }
+        if rows.len() != self.n_input() * lay.ncols() {
+            return Err(RfError::InvalidInput("ols_uncompacted: data block size differs from N_input*R".into()));
+        }
+        if !self.can_ols_uncompacted(lay.nx, s) {
+            if !self.all_kept() {
+                let kept = self.kept_index().to_vec();
+                crate::solve::compact_rows_in_place(&mut rows, &kept, lay.ncols());
+            }
+            if !self.row_order_is_identity() {
+                let ordered = vcov::to_row_order(&rows, self.row_order(), pool)?;
+                par::recycle_f64(rows);
+                rows = ordered;
+            }
+            return self.ols_body(rows, lay.nx, s, None, ctx, pool).map(|(res, _)| res);
+        }
+        self.ols_body_inner(rows, lay.nx, s, None, true, ctx, pool).map(|(res, _)| res)
+    }
+
+    /// True when the session matches an unweighted 3-FE no-slope layout with `fe0_term`
+    /// eliminated and `(small_term, large_term)` as the two reduced blocks.
+    pub fn matches_3fe_layout(&self, fe0_term: usize, small_term: usize, large_term: usize, g_s: usize, g_l: usize) -> bool {
+        self.absorber
+            .as_fe_solver()
+            .is_some_and(|fe| fe.matches_3fe_layout(fe0_term, small_term, large_term, g_s, g_l))
+    }
+
+    /// Solves unweighted i.i.d. Schur-Gram OLS directly from precomputed streaming Pass-A
+    /// statistics, returning `Ok(None)` if the Schur or near-exact-fit guard requests a fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ols_in_pool_from_pass_a(
+        &mut self,
+        rhs: Vec<f64>,
+        wsq: Vec<f64>,
+        wsum: Vec<f64>,
+        b1sq: Vec<f64>,
+        gram_raw_s: Vec<f64>,
+        b1_gram: Vec<f64>,
+        cs: ColStats,
+        lay: &Layout,
+        s: &Spec,
+        ctx: &Ctx,
+        pool: &Pool,
+    ) -> Result<Option<EstResult>, RfError> {
+        if lay.nendog != 0
+            || lay.ninst != 0
+            || !matches!(self.vce, Vce::Unadjusted)
+            || self.weight_kind != WeightKind::None
+            || self.weights.is_some()
+            || !self.all_kept
+            || s.want_resid
+            || s.want_d
+            || s.want_groupvar
+            || (s.want_fe && self.terms.iter().any(|t| t.save))
+        {
+            return Ok(None);
+        }
+        let mut t = std::time::Instant::now();
+        let n = self.n();
+        let dof: Dof = dof::estimate_dof_with_sorted(&self.terms, Some(&self.term_sorted), &self.clusters, n, &s.dof, false, false, pool);
+        ctx.check()?;
+        crate::solve::log_phase(ctx, &mut t, "ols: weights+dof");
+
+        let Some(fe) = self.absorber.as_fe_solver_mut() else {
+            return Ok(None);
+        };
+        let opts = SolveOpts { tol: s.tol, maxiter: s.maxiter, want_coefs: false };
+        let Some((info, gram_s, ss_s)) =
+            fe.solve_from_precomputed_pass_a(&rhs, &wsq, &wsum, &b1sq, &gram_raw_s, &b1_gram, lay.ncols(), &opts, pool, ctx)?
+        else {
+            return Ok(None);
+        };
+        crate::solve::log_phase(ctx, &mut t, "ols: absorb+A+B");
+        let res = finish_unadjusted_from_gram(n, lay.nx, self.num_singletons, self.has_intercept(), s, &dof, &cs, gram_s, &ss_s, info.iterations)?;
+        if res.is_some() {
+            crate::solve::log_phase(ctx, &mut t, "ols: pass C");
+        }
+        Ok(res)
+    }
+
+    /// Estimates 3FE `FE1`-clustered OLS from streaming Pass-A aggregates (`rhs`, `wsq`, `wsum`,
+    /// `b1sq`, `cs`) and `row_order`-ordered `c0`-centered `rows`, computing `beta`, `G`, and
+    /// `FE1_T` cluster meat in one pass without standalone Pass A or `b1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ols_in_pool_from_pass_a_fe1_cluster(
+        &mut self,
+        rhs: Vec<f64>,
+        wsq: Vec<f64>,
+        wsum: Vec<f64>,
+        b1sq: Vec<f64>,
+        rows: Vec<f64>,
+        cs: ColStats,
+        lay: &Layout,
+        s: &Spec,
+        ctx: &Ctx,
+        pool: &Pool,
+    ) -> Result<Option<EstResult>, RfError> {
+        let r = lay.ncols();
+        if lay.nendog != 0
+            || lay.ninst != 0
+            || !matches!(&self.vce, Vce::Cluster(cl) if cl.len() == 1 && cl[0].as_slice() == [0])
+            || self.weight_kind != WeightKind::None
+            || self.weights.is_some()
+            || !self.all_kept
+            || s.want_resid
+            || s.want_d
+            || s.want_groupvar
+            || (s.want_fe && self.terms.iter().any(|t| t.save))
+            || !(2..=9).contains(&r)
+            || rows.len() < self.n() * r
+        {
+            par::recycle_f64(rows);
+            return Ok(None);
+        }
+        let fe1_ok = self.clusters.len() == 1
+            && self.absorber.as_fe_solver_mut().is_some_and(|fe| {
+                fe.st_fe1().is_some_and(|t1| {
+                    self.terms[t1].intercept
+                        && self.terms[t1].slopes.is_empty()
+                        && self.terms[t1].factors == self.clusters[0].factors
+                })
+            });
+        if !fe1_ok {
+            par::recycle_f64(rows);
+            return Ok(None);
+        }
+        let pc = PrecomputedFe1PassA { rhs, wsq, wsum, b1sq, cs };
+        self.ols_body_with_precomputed(rows, lay.nx, s, None, false, Some(pc), ctx, pool)
+            .map(|opt| opt.map(|(res, _)| res))
+    }
+
     fn ols_with_opt_wb(
         &mut self,
         rows: Vec<f64>,
@@ -231,24 +403,57 @@ impl Session {
             return Err(RfError::InvalidInput("ols: data block size differs from N*R".into()));
         }
         let reps = self.vce.replications().max(wb.map_or(0, |(_, w)| w.reps));
-        par::with_pool(par::threads_for_reps(ctx.threads, self.n(), reps), |pool| self.ols_in_pool(rows, lay.nx, s, wb, ctx, pool))?
+        par::with_pool(par::threads_for_reps(ctx.threads, self.n(), reps), |pool| self.ols_body(rows, lay.nx, s, wb, ctx, pool))?
     }
 
-    fn ols_in_pool(
+    fn ols_body(
         &mut self,
-        mut rows: Vec<f64>,
+        rows: Vec<f64>,
         nx: usize,
         s: &Spec,
         wb: Option<(&crate::wildboot::Hypothesis, &crate::wildboot::WildBootSpec)>,
         ctx: &Ctx,
         pool: &Pool,
     ) -> Result<(EstResult, Option<crate::wildboot::WildBootResult>), RfError> {
+        self.ols_body_inner(rows, nx, s, wb, false, ctx, pool)
+    }
+
+    fn ols_body_inner(
+        &mut self,
+        rows: Vec<f64>,
+        nx: usize,
+        s: &Spec,
+        wb: Option<(&crate::wildboot::Hypothesis, &crate::wildboot::WildBootSpec)>,
+        uncompacted: bool,
+        ctx: &Ctx,
+        pool: &Pool,
+    ) -> Result<(EstResult, Option<crate::wildboot::WildBootResult>), RfError> {
+        Ok(self
+            .ols_body_with_precomputed(rows, nx, s, wb, uncompacted, None, ctx, pool)?
+            .expect("standard OLS never falls back"))
+    }
+
+    fn ols_body_with_precomputed(
+        &mut self,
+        mut rows: Vec<f64>,
+        nx: usize,
+        s: &Spec,
+        wb: Option<(&crate::wildboot::Hypothesis, &crate::wildboot::WildBootSpec)>,
+        uncompacted: bool,
+        precomputed_fe1: Option<PrecomputedFe1PassA>,
+        ctx: &Ctx,
+        pool: &Pool,
+    ) -> Result<Option<(EstResult, Option<crate::wildboot::WildBootResult>)>, RfError> {
         let n = self.n();
         let mut t = std::time::Instant::now();
         let r = 1 + nx;
         let has_intercept = self.has_intercept();
         let report_constant = has_intercept && !s.noconstant;
-        let w = Weights::new(self.weight_kind, self.weights.as_deref(), self.absorber.row_order(), pool)?;
+        let w = if self.weights.is_none() && self.weight_kind == WeightKind::None {
+            Weights::unit(n)
+        } else {
+            Weights::new(self.weight_kind, self.weights.as_deref(), self.absorber.row_order(), pool)?
+        };
         let big_n = w.n;
         let vce = effective_vce(&self.vce, w.kind);
         if matches!(&vce, Vce::Bootstrap(b) if b.cluster.is_empty()) && w.kind == WeightKind::Fweight {
@@ -267,27 +472,67 @@ impl Session {
             if matches!(vce, Vce::Crv3(_) | Vce::Bootstrap(_)) { Some(kept_columns(&rows, r, self.absorber.row_order())?) } else { None };
 
         // Degrees of freedom do not depend on the data columns.
-        let dof: Dof = dof::estimate_dof(&self.terms, &self.clusters, n, &s.dof, s.want_groupvar, false, pool);
+        let dof: Dof = dof::estimate_dof_with_sorted(&self.terms, Some(&self.term_sorted), &self.clusters, n, &s.dof, s.want_groupvar, false, pool);
         ctx.check()?;
         crate::solve::log_phase(ctx, &mut t, "ols: weights+dof");
 
-        // Pass A: raw column statistics.
-        let cs = stats::col_stats(&rows, r, w.raw.as_deref(), pool);
+        let fe1_cluster_fast = matches!(vce, Vce::Cluster(_))
+            && self.clusters.len() == 1
+            && !s.want_resid
+            && wb.is_none()
+            && r >= 2
+            && r <= 9
+            && self.absorber.as_fe_solver_mut().is_some_and(|fe| {
+                fe.st_fe1().is_some_and(|t1| {
+                    self.terms[t1].intercept
+                        && self.terms[t1].slopes.is_empty()
+                        && self.terms[t1].factors == self.clusters[0].factors
+                })
+            });
+
+        // Fused Pass A (raw statistics), FE residualization, and Pass B (weighted Gram + residual sumsq).
+        let need_rows = s.want_resid || wb.is_some() || (!matches!(vce, Vce::Unadjusted) && !fe1_cluster_fast);
+        let need_e = s.want_resid || wb.is_some() || !matches!(vce, Vce::Unadjusted | Vce::Robust | Vce::Cluster(_));
+        let want_coefs = s.want_d || (s.want_fe && self.terms.iter().any(|t| t.save));
+        let opts = SolveOpts { tol: s.tol, maxiter: s.maxiter, want_coefs };
+        let (OlsResidualize { info, col_stats, gram: mut g, ss_res }, fe1_t) = if let Some(pc) = precomputed_fe1 {
+            let fe = self.absorber.as_fe_solver_mut().expect("fe solver");
+            let Some((info, gram, ss_res, tm)) =
+                fe.solve_and_fe1_t_from_precomputed_pass_a(&pc.rhs, &pc.wsq, &pc.wsum, &pc.b1sq, &mut rows, r, &opts, pool, ctx)?
+            else {
+                par::recycle_f64(rows);
+                return Ok(None);
+            };
+            (OlsResidualize { info, col_stats: Some(pc.cs), gram, ss_res }, Some(tm))
+        } else if uncompacted {
+            let fe = self.absorber.as_fe_solver_mut().expect("fe solver");
+            let out = fe.residualize_ols_mapped(&rows, &self.kept_index_explicit, r, &opts, pool, ctx)?;
+            (out, None)
+        } else if fe1_cluster_fast {
+            let fe = self.absorber.as_fe_solver_mut().expect("fe solver");
+            let (out, tm) = fe.residualize_ols_fe1_t(&mut rows, r, &opts, true, w.raw.as_deref(), w.wv.as_deref(), pool, ctx)?;
+            (out, Some(tm))
+        } else {
+            let out = self.absorber.residualize_ols(&mut rows, r, &opts, true, w.raw.as_deref(), w.wv.as_deref(), need_rows, pool, ctx)?;
+            (out, None)
+        };
+        let rows_compacted = !uncompacted;
+        let mut rows_residualized = need_rows;
+        let cs = col_stats.expect("ols col_stats");
         let tss_all = tss_of(&cs, &w, has_intercept);
         let sd = &cs.sd;
         ctx.check()?;
-        crate::solve::log_phase(ctx, &mut t, "ols: pass A");
+        crate::solve::log_phase(ctx, &mut t, "ols: absorb+A+B");
 
-        // Residualize every column against the fixed effects.
-        let want_coefs = s.want_d || (s.want_fe && self.terms.iter().any(|t| t.save));
-        let opts = SolveOpts { tol: s.tol, maxiter: s.maxiter, want_coefs };
-        let info = self.absorber.residualize(&mut rows, r, &opts, None, pool, ctx)?;
-        ctx.check()?;
-        let mut t = std::time::Instant::now();
-
-        // Pass B: weighted Gram of the residualized columns.
-        let (mut g, ss_res) = stats::gram(&rows, r, w.wv.as_deref(), pool);
-        crate::solve::log_phase(ctx, &mut t, "ols: pass B");
+        if matches!(vce, Vce::Unadjusted) && !s.want_resid && !want_coefs && !s.want_groupvar && wb.is_none() && w.kind == WeightKind::None {
+            if let Some(res) =
+                finish_unadjusted_from_gram(n, nx, self.num_singletons, has_intercept, s, &dof, &cs, g.clone(), &ss_res, info.iterations)?
+            {
+                crate::solve::log_phase(ctx, &mut t, "ols: pass C");
+                par::recycle_f64(rows);
+                return Ok(Some((res, None)));
+            }
+        }
 
         // Collinearity, stage 1 (with the fixed effects).
         let ctol = collinear_tol(s.tol);
@@ -296,7 +541,9 @@ impl Session {
         let y_absorbed = nx >= 1 && absorbed[0];
         if y_absorbed {
             // reghdfe zeroes the partialled-out depvar so tss_within, ll and ll_0 are exact.
-            pool.install(|| rows.par_chunks_mut(r).for_each(|row| row[0] = 0.0));
+            if rows_residualized {
+                pool.install(|| rows.par_chunks_mut(r).for_each(|row| row[0] = 0.0));
+            }
             for j in 0..r {
                 g[j] = 0.0;
                 g[j * r] = 0.0;
@@ -328,9 +575,7 @@ impl Session {
         let beta: Vec<f64> = (0..k).map(|a| b_s[a] * sd_y / sd[kept[a]]).collect();
 
         // Pass C: residuals e = y~ - X~beta (materialized only when needed) and rss = sum w_v e^2.
-        let need_e = s.want_resid || !matches!(vce, Vce::Unadjusted) || wb.is_some();
-        let resid_of = |i: usize| -> f64 {
-            let row = &rows[i * r..(i + 1) * r];
+        let resid_row = |row: &[f64]| -> f64 {
             let mut e = row[0];
             for (a, &j) in kept.iter().enumerate() {
                 e -= beta[a] * row[j];
@@ -341,14 +586,15 @@ impl Session {
             let mut e = par::alloc_uninit::<f64>(n)?;
             if n <= CHUNK || pool.threads() <= 1 {
                 for (i, v) in e.iter_mut().enumerate() {
-                    v.write(resid_of(i));
+                    v.write(resid_row(&rows[i * r..(i + 1) * r]));
                 }
             } else {
                 pool.install(|| {
                     e.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, ec)| {
                         let base = ci * CHUNK;
                         for (j, v) in ec.iter_mut().enumerate() {
-                            v.write(resid_of(base + j));
+                            let i = base + j;
+                            v.write(resid_row(&rows[i * r..(i + 1) * r]));
                         }
                     })
                 });
@@ -365,14 +611,28 @@ impl Session {
             let gxx: f64 = kept.iter().zip(&beta).map(|(&a, ba)| ba * kept.iter().zip(&beta).map(|(&b, bb)| bb * g[a * r + b]).sum::<f64>()).sum();
             g[0] - 2.0 * gy + gxx
         };
-        let rss = match e.is_none().then(rss_gram) {
-            Some(v) if v.is_finite() && v > 1e-6 * g[0] => v,
-            _ => par::sum_chunks(pool, n, CHUNK, 1, |range, acc| {
-                for i in range {
-                    let ei = e.as_ref().map_or_else(|| resid_of(i), |e| e[i]);
-                    acc[0] += w.wv(i) * ei * ei;
+        let rss = if y_absorbed {
+            0.0
+        } else {
+            match e.is_none().then(rss_gram) {
+                Some(v) if v.is_finite() && v > 1e-6 * g[0] => v,
+                _ => {
+                    if !rows_residualized {
+                        if !rows_compacted {
+                            crate::solve::compact_rows_in_place(&mut rows, &self.kept_index_explicit, r);
+                        }
+                        // Rare near-exact-fit fallback: materialize residualized rows (skipped during write_back = false).
+                        self.absorber.residualize(&mut rows, r, &opts, None, pool, ctx)?;
+                        rows_residualized = true;
+                    }
+                    par::sum_chunks(pool, n, CHUNK, 1, |range, acc| {
+                        for i in range {
+                            let ei = e.as_ref().map_or_else(|| resid_row(&rows[i * r..(i + 1) * r]), |e| e[i]);
+                            acc[0] += w.wv(i) * ei * ei;
+                        }
+                    })[0]
                 }
-            })[0],
+            }
         };
         let rss_s = rss / (sd_y * sd_y);
         ctx.check()?;
@@ -396,6 +656,12 @@ impl Session {
         let mut notes = Vec::new();
         let mut v_s = vec![0.0; msize * msize];
         let mut n_clust: Option<(f64, Vec<f64>)> = None;
+        let use_fe1_t = fe1_t.is_some() && (y_absorbed || (g[0] > 0.0 && rss >= 1e-3 * g[0] && rss.is_finite()));
+        if fe1_t.is_some() && !use_fe1_t && !rows_residualized {
+            self.absorber.residualize(&mut rows, r, &opts, None, pool, ctx)?;
+            rows_residualized = true;
+        }
+        let _ = rows_residualized;
         // Raw-scale design row a_i = (x~_i + xbar if constant, 1 if constant); `scale` converts a raw
         // meat to the standardized one: M_s(a,b) = M(a,b) / (sc_a*sc_b*sd_y^2).
         let xbar: Vec<f64> = kept.iter().map(|&j| cs.wmean[j]).collect();
@@ -421,7 +687,6 @@ impl Session {
         let mut boot_summary: Option<BootstrapSummary> = None;
         let g_min = self.clusters.iter().map(|c| c.g).min().unwrap_or(0) as f64;
         let cluster_list = || self.clusters.iter().map(|c| c.g as f64).collect::<Vec<f64>>();
-        let row_order = self.absorber.row_order();
         // reghdfe's cluster small-sample factor.
         let nested_adj = if dof.df_a_nested > 0 { 1.0 } else { 0.0 };
         let q_cluster = (big_n - 1.0) / (big_n - nested_adj - df_m - df_a) * g_min / (g_min - 1.0);
@@ -468,7 +733,7 @@ impl Session {
         }
         if msize > 0 {
             let e = e.as_deref();
-            let res_e = |i: usize| e.map_or(0.0, |e| e[i]);
+            let res_e = |i: usize| e.map_or_else(|| resid_row(&rows[i * r..(i + 1) * r]), |e| e[i]);
             match &vce {
                 Vce::Unadjusted => {
                     let adj = big_n / df_r;
@@ -483,11 +748,63 @@ impl Session {
                     v_s = vcov::sandwich(&bread, &meat, msize, big_n / (big_n - df_a - df_m));
                 }
                 Vce::Cluster(_) => {
-                    let dims: Vec<ClusterCodes> = self.clusters.iter().map(|c| ClusterCodes { codes: &c.codes, g: c.g }).collect();
-                    let mut meat = vcov::multiway_meat(&dims, row_order, msize, pool, |i, a| {
-                        fill_row(i, a);
-                        res_e(i) * w.wv(i)
-                    })?;
+                    let mut meat = if use_fe1_t {
+                        if y_absorbed || k == 0 {
+                            vec![0.0; msize * msize]
+                        } else {
+                            let t_mat = fe1_t.as_ref().expect("checked");
+                            let k_all = r - 1;
+                            let q = k_all + (k_all * (k_all + 1)) / 2;
+                            let sym_idx = |a: usize, b: usize| -> usize {
+                                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                                lo * k_all - (lo * lo.saturating_sub(1)) / 2 + (hi - lo)
+                            };
+                            let mut c_mat = vec![0.0f64; k * q];
+                            for (p, &cp) in kept.iter().enumerate() {
+                                let jp = cp - 1;
+                                c_mat[p * q + jp] = 1.0;
+                                for (qi, &cq) in kept.iter().enumerate() {
+                                    let jq = cq - 1;
+                                    c_mat[p * q + k_all + sym_idx(jp, jq)] -= beta[qi];
+                                }
+                            }
+                            let mut ct = vec![0.0f64; k * q];
+                            for a in 0..k {
+                                let ca = &c_mat[a * q..(a + 1) * q];
+                                let cta = &mut ct[a * q..(a + 1) * q];
+                                for l in 0..q {
+                                    let v = ca[l];
+                                    if v != 0.0 {
+                                        let tl = &t_mat[l * q..(l + 1) * q];
+                                        for m_i in 0..q {
+                                            cta[m_i] += v * tl[m_i];
+                                        }
+                                    }
+                                }
+                            }
+                            let mut m_out = vec![0.0f64; msize * msize];
+                            for a in 0..k {
+                                let cta = &ct[a * q..(a + 1) * q];
+                                for b in a..k {
+                                    let cb = &c_mat[b * q..(b + 1) * q];
+                                    let mut s_ab = 0.0f64;
+                                    for l in 0..q {
+                                        s_ab += cta[l] * cb[l];
+                                    }
+                                    m_out[a * msize + b] = s_ab;
+                                    m_out[b * msize + a] = s_ab;
+                                }
+                            }
+                            m_out
+                        }
+                    } else {
+                        let dims: Vec<ClusterCodes> = self.clusters.iter().map(|c| ClusterCodes { codes: &c.codes, g: c.g }).collect();
+                        let row_order = self.absorber.row_order();
+                        vcov::multiway_meat(&dims, row_order, msize, pool, |i, a| {
+                            fill_row(i, a);
+                            res_e(i) * w.wv(i)
+                        })?
+                    };
                     standardize_meat(&mut meat);
                     v_s = vcov::sandwich(&bread, &meat, msize, q_cluster);
                     if self.clusters.len() > 1 && vcov::fix_psd(&mut v_s, msize, report_constant) {
@@ -499,7 +816,7 @@ impl Session {
                     // reported constant lies in the absorbed span).
                     let hc3 = vce == Vce::Hc3;
                     let h_fe = stata_vce::fe_leverage(&self.terms, has_intercept, self.weights.as_deref(), n, ctx, pool)?;
-                    let h_fe = vcov::to_row_order(&h_fe, row_order, pool)?;
+                    let h_fe = vcov::to_row_order(&h_fe, self.absorber.row_order(), pool)?;
                     let ginv: Vec<f64> = (0..k * k).map(|ab| inv_s[ab] / (sd[kept[ab / k]] * sd[kept[ab % k]])).collect();
                     let fw = w.kind == WeightKind::Fweight;
                     let mut meat = vcov::robust_meat(n, msize, pool, |i, a| {
@@ -624,6 +941,7 @@ impl Session {
                     boot_summary = Some(summary);
                 }
                 Vce::Dkraay { bw, .. } => {
+                    let row_order = self.absorber.row_order();
                     let (mut meat, bw_used, dk_notes) = stata_vce::dkraay_reghdfe(&self.clusters[0], *bw, row_order, msize, pool, |i, a| {
                         fill_row(i, a);
                         res_e(i) * w.wv(i)
@@ -674,6 +992,7 @@ impl Session {
                     notes.append(&mut plan.notes);
                 }
                 Vce::Conley(cv) => {
+                    let row_order = self.absorber.row_order();
                     let (mut meat, cutoff) = stata_vce::conley_meat(cv, &self.vdata, row_order, msize, pool, |i, a| {
                         fill_row(i, a);
                         res_e(i) * w.wv(i)
@@ -821,10 +1140,9 @@ impl Session {
         }
 
         // Per-observation outputs, kept order.
-        let row_order = self.absorber.row_order();
         if s.want_resid {
             let e = e.as_deref().expect("residuals materialized when requested");
-            res.resid = Some(fe_recovery::to_kept_order(e, row_order, pool)?);
+            res.resid = Some(fe_recovery::to_kept_order(e, self.absorber.row_order(), pool)?);
         }
         if want_coefs {
             let coefs = info.coefs.as_ref().ok_or_else(|| RfError::Internal("absorber returned no FE coefficients".into()))?;
@@ -879,7 +1197,7 @@ impl Session {
             let synth_const: Vec<crate::session::Term> = if self.terms.is_empty() && !report_constant {
                 vec![crate::session::Term {
                     factors: Vec::new(),
-                    codes: vec![0u32; n],
+                    codes: vec![0u32; n].into(),
                     g: 1,
                     intercept: true,
                     slopes: Vec::new(),
@@ -894,7 +1212,7 @@ impl Session {
             } else {
                 &self.terms
             };
-            let row_order_wb = row_order.to_vec();
+            let row_order_wb = self.absorber.row_order().to_vec();
             let cl_setup = crate::wildboot::OwnedClusterSetup::from_dims(
                 err_clusters,
                 self.wb_cluster.as_ref(),
@@ -933,6 +1251,181 @@ impl Session {
         } else {
             None
         };
-        Ok((res, wb_out))
+        par::recycle_f64(rows);
+        if let Some(ev) = e {
+            par::recycle_f64(ev);
+        }
+        Ok(Some((res, wb_out)))
     }
+}
+
+/// Completes unweighted `Vce::Unadjusted` OLS estimation from the absorbed within-Gram matrix `g`,
+/// residual column energies `ss_res`, [`ColStats`], and [`Dof`]. Returns `Ok(None)` under a rare
+/// near-exact fit (`rss <= 1e-6 * g[0]`) so callers fall back to materialized residuals.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_unadjusted_from_gram(
+    n: usize,
+    nx: usize,
+    num_singletons: u64,
+    has_intercept: bool,
+    s: &Spec,
+    dof: &Dof,
+    cs: &ColStats,
+    mut g: Vec<f64>,
+    ss_res: &[f64],
+    info_iterations: usize,
+) -> Result<Option<EstResult>, RfError> {
+    let r = 1 + nx;
+    let w = Weights::unit(n);
+    let big_n = w.n;
+    let report_constant = has_intercept && !s.noconstant;
+    let tss_all = tss_of(cs, &w, has_intercept);
+    let sd = &cs.sd;
+
+    let ctol = collinear_tol(s.tol);
+    let absorbed = stage1_absorbed(ss_res, &cs.sumsq, ctol);
+    let mut status = vec![STATUS_OK; nx];
+    let y_absorbed = nx >= 1 && absorbed[0];
+    if y_absorbed {
+        for j in 0..r {
+            g[j] = 0.0;
+            g[j * r] = 0.0;
+        }
+    }
+    for j in 1..r {
+        if absorbed[j] {
+            status[j - 1] = STATUS_ABSORBED;
+        }
+    }
+
+    let cand: Vec<usize> = (1..r).filter(|&j| status[j - 1] == STATUS_OK).collect();
+    let (dropped, inv_cand) = stage2_collinear(&g, r, &cand, sd);
+    for (c, &j) in cand.iter().enumerate() {
+        if dropped[c] {
+            status[j - 1] = STATUS_COLLINEAR;
+        }
+    }
+    let keep_pos: Vec<usize> = (0..cand.len()).filter(|&c| !dropped[c]).collect();
+    let kept: Vec<usize> = keep_pos.iter().map(|&c| cand[c]).collect();
+    let k = kept.len();
+    let inv_s = sub_block(&inv_cand, cand.len(), &keep_pos);
+
+    let sd_y = sd[0];
+    let xy_s: Vec<f64> = kept.iter().map(|&j| g[j * r] / (sd[j] * sd_y)).collect();
+    let b_s: Vec<f64> = (0..k).map(|a| (0..k).map(|b| inv_s[a * k + b] * xy_s[b]).sum()).collect();
+    let beta: Vec<f64> = (0..k).map(|a| b_s[a] * sd_y / sd[kept[a]]).collect();
+
+    let rss = if y_absorbed {
+        0.0
+    } else {
+        let gy: f64 = kept.iter().zip(&beta).map(|(&j, b)| b * g[j]).sum();
+        let gxx: f64 = kept
+            .iter()
+            .zip(&beta)
+            .map(|(&a, ba)| ba * kept.iter().zip(&beta).map(|(&b, bb)| bb * g[a * r + b]).sum::<f64>())
+            .sum();
+        let v = g[0] - 2.0 * gy + gxx;
+        if !(v.is_finite() && v > 1e-6 * g[0]) {
+            return Ok(None);
+        }
+        v
+    };
+    let rss_s = rss / (sd_y * sd_y);
+
+    let means_s: Vec<f64> = kept.iter().map(|&j| cs.wmean[j] / sd[j]).collect();
+    let ybar_s = cs.wmean[0] / sd_y;
+    let b0_s = ybar_s - means_s.iter().zip(&b_s).map(|(m, b)| m * b).sum::<f64>();
+    let msize = k + usize::from(report_constant);
+    let bread = if report_constant { vcov::inv_ext(&inv_s, k, &means_s, w.n_const()) } else { inv_s.clone() };
+    let mut b_full_s = b_s.clone();
+    if report_constant {
+        b_full_s.push(b0_s);
+    }
+
+    let df_a = dof.df_a as f64;
+    let df_m = k as f64;
+    let df_r = big_n - df_a - df_m;
+    let mut notes = Vec::new();
+    let mut v_s = if msize > 0 {
+        let adj = big_n / df_r;
+        let mut v: Vec<f64> = bread.iter().map(|x| (rss_s / big_n) * adj * x).collect();
+        vcov::make_symmetric(&mut v, msize);
+        v
+    } else {
+        vec![0.0; msize * msize]
+    };
+
+    let mut f_stat = f64::NAN;
+    if k > 0 {
+        let vkk = sub_block(&v_s, msize, &(0..k).collect::<Vec<_>>());
+        let (inv_v, dropped_v) = vcov::invsym_greedy(&vkk, k, 1e-9);
+        if dropped_v.iter().any(|&d| d) {
+            notes.push("warning: missing F statistic; dropped variables due to collinearity or too few clusters".to_string());
+        } else {
+            let q: f64 = (0..k).map(|a| (0..k).map(|b| b_s[a] * inv_v[a * k + b] * b_s[b]).sum::<f64>()).sum();
+            f_stat = q / df_m;
+            if !f_stat.is_finite() {
+                notes.push("warning: missing F statistic".to_string());
+                f_stat = f64::NAN;
+            }
+        }
+    }
+    if v_s.iter().any(|x| x.is_nan()) {
+        v_s.iter_mut().for_each(|x| *x = 0.0);
+    }
+
+    let sc: Vec<f64> = kept.iter().map(|&j| sd[j]).chain(report_constant.then_some(1.0)).collect();
+    let sx: Vec<f64> = sc.iter().map(|v| v / sd_y).collect();
+    let b_raw: Vec<f64> = b_full_s.iter().zip(&sx).map(|(b, s)| b / s).collect();
+    let v_raw: Vec<f64> = (0..msize * msize).map(|ab| v_s[ab] / (sx[ab / msize] * sx[ab % msize])).collect();
+
+    let k_all = nx + usize::from(report_constant);
+    let pos: Vec<usize> = kept.iter().map(|&j| j - 1).chain(report_constant.then_some(nx)).collect();
+    let mut b_out = vec![0.0; k_all];
+    let mut v_out = vec![0.0; k_all * k_all];
+    for (a, &pa) in pos.iter().enumerate() {
+        b_out[pa] = b_raw[a];
+        for (b, &pb) in pos.iter().enumerate() {
+            v_out[pa * k_all + pb] = v_raw[a * msize + b];
+        }
+    }
+
+    let tss = tss_all[0];
+    let tss_within = g[0];
+    let used_df_r = big_n - df_a - df_m - dof.df_a_nested as f64;
+    let fit = stats::fit_stats(big_n, rss, tss, tss_within, used_df_r, df_m, has_intercept);
+
+    let mut res = EstResult { status, notes, ..EstResult::default() };
+    let scal = |res: &mut EstResult, name: &str, v: f64| res.set_scalar(name, missing_if_nonfinite(v));
+    scal(&mut res, "N", big_n);
+    scal(&mut res, "rank", df_m);
+    scal(&mut res, "df_r", df_r);
+    scal(&mut res, "df_m", df_m);
+    scal(&mut res, "tss", tss);
+    scal(&mut res, "tss_within", tss_within);
+    scal(&mut res, "rss", rss);
+    scal(&mut res, "mss", fit.mss);
+    scal(&mut res, "rmse", fit.rmse);
+    scal(&mut res, "F", f_stat);
+    scal(&mut res, "ll", fit.ll);
+    scal(&mut res, "ll_0", fit.ll_0);
+    scal(&mut res, "r2", fit.r2);
+    scal(&mut res, "r2_within", fit.r2_within);
+    scal(&mut res, "r2_a", fit.r2_a);
+    scal(&mut res, "r2_a_within", fit.r2_a_within);
+    scal(&mut res, "sumweights", w.sumw);
+    scal(&mut res, "ic", info_iterations as f64);
+    scal(&mut res, "converged", 1.0);
+    scal(&mut res, "report_constant", f64::from(u8::from(report_constant)));
+    scal(&mut res, "df_a", df_a);
+    scal(&mut res, "df_a_initial", dof.df_a_initial as f64);
+    scal(&mut res, "df_a_redundant", dof.df_a_redundant as f64);
+    scal(&mut res, "df_a_nested", dof.df_a_nested as f64);
+    scal(&mut res, "num_singletons", num_singletons as f64);
+    scal(&mut res, "N_full", big_n + num_singletons as f64);
+    scal(&mut res, "y_absorbed", f64::from(u8::from(y_absorbed)));
+    res.matrices.push(NamedMat { name: "b".into(), rows: 1, cols: k_all, data: b_out });
+    res.matrices.push(NamedMat { name: "V".into(), rows: k_all, cols: k_all, data: v_out });
+    res.matrices.push(NamedMat { name: "dof_table".into(), rows: dof.slots.len(), cols: 5, data: dof.table() });
+    Ok(Some(res))
 }

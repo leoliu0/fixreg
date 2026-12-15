@@ -4,13 +4,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fixreg_core::{RfError, Session};
+use crate::io::ObsList;
+use fixreg_core::{RfError, Session, par};
 
 /// A prepared estimation sample.
 pub struct Stored {
     pub token: u64,
     /// Stata observation (1-based) of every input observation given to `Session::prepare`.
-    pub obs: Vec<i32>,
+    pub obs: ObsList,
     /// `_N` at prepare time (guards against data changes between the calls).
     pub nobs: usize,
     /// Kept observations at prepare time; an estimator that drops more (GLM separation) makes
@@ -25,6 +26,18 @@ pub struct Stored {
     /// Prepare's sample rules (`singletons=`, `sep=fe`), reused by fixlogit's jackknife refits.
     pub drop_singletons: bool,
     pub sep_fe: bool,
+}
+
+impl Drop for Stored {
+    fn drop(&mut self) {
+        let model = std::mem::take(&mut self.model);
+        if !model.is_empty() {
+            par::recycle_f64(model);
+        }
+        if let ObsList::Vec(v) = std::mem::replace(&mut self.obs, ObsList::Vec(Vec::new())) {
+            par::recycle_i32(v);
+        }
+    }
 }
 
 static SESSION: Mutex<Option<Stored>> = Mutex::new(None);

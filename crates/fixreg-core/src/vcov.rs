@@ -266,7 +266,7 @@ pub(crate) fn sandwich(d: &[f64], meat: &[f64], k: usize, scale: f64) -> Vec<f64
 
 /// Adds a*a^T*s into the m x m row-major accumulator (upper triangle only).
 #[inline]
-fn add_outer_upper(acc: &mut [f64], a: &[f64], s: f64, m: usize) {
+pub(crate) fn add_outer_upper(acc: &mut [f64], a: &[f64], s: f64, m: usize) {
     for i in 0..m {
         let ai = a[i] * s;
         if ai == 0.0 {
@@ -279,7 +279,7 @@ fn add_outer_upper(acc: &mut [f64], a: &[f64], s: f64, m: usize) {
     }
 }
 
-fn mirror_upper(acc: &mut [f64], m: usize) {
+pub(crate) fn mirror_upper(acc: &mut [f64], m: usize) {
     for i in 0..m {
         for j in 0..i {
             acc[i * m + j] = acc[j * m + i];
@@ -291,10 +291,12 @@ fn mirror_upper(acc: &mut [f64], m: usize) {
 /// and returns its multiplier m_i (reghdfe: e^2 unweighted, e^2*w for fw, (e*w_v)^2 for aw/pw).
 pub(crate) fn robust_meat(n: usize, m: usize, pool: &Pool, row: impl Fn(usize, &mut [f64]) -> f64 + Sync) -> Vec<f64> {
     let mut acc = par::sum_chunks(pool, n, CHUNK, m * m, |range, acc| {
-        let mut a = vec![0.0; m];
+        let mut a_stack = [0.0f64; 32];
+        let mut a_heap = if m > 32 { vec![0.0; m] } else { Vec::new() };
+        let a: &mut [f64] = if m <= 32 { &mut a_stack[..m] } else { &mut a_heap };
         for i in range {
-            let s = row(i, &mut a);
-            add_outer_upper(acc, &a, s, m);
+            let s = row(i, a);
+            add_outer_upper(acc, a, s, m);
         }
     });
     mirror_upper(&mut acc, m);
@@ -306,7 +308,25 @@ pub(crate) fn robust_meat(n: usize, m: usize, pool: &Pool, row: impl Fn(usize, &
 /// (ascending row within a group): the stable counting sort of the cell structure, whose result
 /// does not depend on the thread count.
 pub(crate) fn group_rows(codes: &[u32], g: usize, pool: &Pool) -> Result<Option<Vec<u32>>, RfError> {
-    if pool.install(|| codes.par_windows(2).all(|w| w[0] <= w[1])) {
+    if codes.len() <= 1 {
+        return Ok(None);
+    }
+    if !codes[..codes.len().min(256)].windows(2).all(|w| w[0] <= w[1]) {
+        return Ok(Some(crate::structure::scatter_by_code(codes, g, pool)?.1));
+    }
+    let non_dec = if codes.len() <= CHUNK || pool.threads() <= 1 {
+        codes[255.min(codes.len() - 1)..].windows(2).all(|w| w[0] <= w[1])
+    } else {
+        let ch = par::chunk_for(codes.len(), pool.threads(), CHUNK);
+        let nc = par::n_chunks(codes.len(), ch);
+        pool.install(|| {
+            (0..nc).into_par_iter().all(|c| {
+                let r = par::chunk_range(c, codes.len(), ch);
+                (r.start == 0 || codes[r.start - 1] <= codes[r.start]) && codes[r].windows(2).all(|w| w[0] <= w[1])
+            })
+        })
+    };
+    if non_dec {
         return Ok(None);
     }
     Ok(Some(crate::structure::scatter_by_code(codes, g, pool)?.1))
@@ -334,30 +354,34 @@ pub(crate) fn cluster_meat(
     }
     let parts: Vec<Part> = par::map_chunks(pool, n, CHUNK, |_, range| {
         let mut local = vec![0.0; m * m];
-        let mut a = vec![0.0; m];
+        let mut a_stack = [0.0f64; 32];
+        let mut cur_stack = [0.0f64; 32];
+        let mut a_heap = if m > 32 { vec![0.0; m] } else { Vec::new() };
+        let mut cur_heap = if m > 32 { vec![0.0; m] } else { Vec::new() };
+        let a: &mut [f64] = if m <= 32 { &mut a_stack[..m] } else { &mut a_heap };
+        let cur: &mut [f64] = if m <= 32 { &mut cur_stack[..m] } else { &mut cur_heap };
         let mut cur_g = codes[at(range.start)];
-        let mut cur = vec![0.0; m];
         let mut first: Option<(u32, Vec<f64>)> = None;
         for pos in range {
             let i = at(pos);
             let gi = codes[i];
             if gi != cur_g {
-                let done = std::mem::replace(&mut cur, vec![0.0; m]);
                 if first.is_none() {
-                    first = Some((cur_g, done));
+                    first = Some((cur_g, cur.to_vec()));
                 } else {
-                    add_outer_upper(&mut local, &done, 1.0, m);
+                    add_outer_upper(&mut local, cur, 1.0, m);
                 }
+                cur.fill(0.0);
                 cur_g = gi;
             }
-            let s = row(i, &mut a);
-            for (c, v) in cur.iter_mut().zip(&a) {
-                *c += s * v;
+            let s = row(i, a);
+            for (c, v) in cur.iter_mut().zip(a.iter()) {
+                *c += s * *v;
             }
         }
         match first {
-            None => Part { local, first: (cur_g, cur), last: None },
-            Some(f) => Part { local, first: f, last: Some((cur_g, cur)) },
+            None => Part { local, first: (cur_g, cur.to_vec()), last: None },
+            Some(f) => Part { local, first: f, last: Some((cur_g, cur.to_vec())) },
         }
     });
     let mut acc_local = vec![0.0; m * m];
@@ -901,6 +925,63 @@ mod tests {
             assert_eq!(a, run(4), "budget {budget}");
             for (x, y) in a.iter().zip(&brute) {
                 assert!((x - y).abs() < 1e-9 * y.abs().max(1.0), "budget {budget}: {x} vs {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn cluster_meat_many_clusters_stack_and_determinism() {
+        let n = 12_000usize;
+        let g = 500usize;
+        // First 100 clusters are singletons; remaining rows scatter across 100..500.
+        let codes: Vec<u32> = (0..n)
+            .map(|i| if i < 100 { i as u32 } else { (100 + ((i * 7919 + 17) % (g - 100))) as u32 })
+            .collect();
+        for m in [5usize, 40usize] {
+            let row = |i: usize, a: &mut [f64]| {
+                for j in 0..m {
+                    a[j] = ((i as f64) * 0.03 * ((j + 1) as f64)).sin() + 0.25 * ((j % 5) as f64);
+                }
+                (i as f64 * 0.17).cos()
+            };
+
+            let mut brute_r = vec![0.0f64; m * m];
+            let mut sums = vec![0.0f64; g * m];
+            let mut a = vec![0.0f64; m];
+            for i in 0..n {
+                let e = row(i, &mut a);
+                for r in 0..m {
+                    for c in 0..m {
+                        brute_r[r * m + c] += e * e * a[r] * a[c];
+                    }
+                    sums[codes[i] as usize * m + r] += e * a[r];
+                }
+            }
+            let mut brute_c = vec![0.0f64; m * m];
+            for s in sums.chunks_exact(m) {
+                for r in 0..m {
+                    for c in 0..m {
+                        brute_c[r * m + c] += s[r] * s[c];
+                    }
+                }
+            }
+
+            let row_rob = |i: usize, a: &mut [f64]| -> f64 {
+                let e = row(i, a);
+                e * e
+            };
+            let rob_1 = par::with_pool(1, |pool| robust_meat(n, m, pool, row_rob)).unwrap();
+            let rob_4 = par::with_pool(4, |pool| robust_meat(n, m, pool, row_rob)).unwrap();
+            assert!(rob_1.iter().zip(&rob_4).all(|(x, y)| x.to_bits() == y.to_bits()), "robust m={m} det");
+            for (x, y) in rob_1.iter().zip(&brute_r) {
+                assert!((x - y).abs() < 1e-8 * y.abs().max(1.0), "robust m={m}: {x} vs {y}");
+            }
+
+            let cl_1 = par::with_pool(1, |pool| cluster_meat(&codes, g, m, pool, row)).unwrap().unwrap();
+            let cl_4 = par::with_pool(4, |pool| cluster_meat(&codes, g, m, pool, row)).unwrap().unwrap();
+            assert!(cl_1.iter().zip(&cl_4).all(|(x, y)| x.to_bits() == y.to_bits()), "cluster m={m} det");
+            for (x, y) in cl_1.iter().zip(&brute_c) {
+                assert!((x - y).abs() < 1e-8 * y.abs().max(1.0), "cluster m={m}: {x} vs {y}");
             }
         }
     }

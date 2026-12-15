@@ -41,6 +41,26 @@ const BOOTSTRAP_MATS: [(&str, &str); 8] = [
     ("ci_bc", "ci_bc"),
 ];
 
+/// Parses `(Stata matrix name, EstResult matrix name)` arguments from `a`.
+pub fn parse_matrices(a: &Args, mat_keys: &[(&str, &'static str)], include_bootstrap: bool) -> Vec<(String, &'static str)> {
+    mat_keys
+        .iter()
+        .chain(if include_bootstrap { BOOTSTRAP_MATS.iter() } else { [].iter() })
+        .filter_map(|(key, res)| a.str_opt(key).map(|name| (name.to_string(), *res)))
+        .collect()
+}
+
+/// Parses comma-separated `cached=` mapping (`0` = read from Stata, `1..=nm` = gather from prepare).
+pub fn parse_cached(a: &Args) -> Result<Vec<usize>, RfError> {
+    match a.str_opt("cached") {
+        None => Ok(Vec::new()),
+        Some(s) => s
+            .split(',')
+            .map(|t| t.parse::<usize>().map_err(|_| RfError::InvalidInput(format!("fixreg plugin: invalid cached `{s}`"))))
+            .collect(),
+    }
+}
+
 /// Parses token, threads/verbose/serialio, rowread, nout, the output positions and `cached`,
 /// plus the matrix-name keys in `mat_keys` (`(key, EstResult matrix name)`) and optional
 /// bootstrap result matrices.
@@ -55,19 +75,21 @@ pub fn keys(a: &Args, mat_keys: &[(&str, &'static str)]) -> Result<EstKeys, RfEr
         groupvar: args::parse_position(a.str_or("groupvar", "0"), nout, "groupvar")?,
         fe: args::parse_positions(a.str_or("fe", "0"), nout, "fe")?,
     };
-    let matrices = mat_keys
-        .iter()
-        .chain(BOOTSTRAP_MATS.iter())
-        .filter_map(|(key, res)| a.str_opt(key).map(|name| (name.to_string(), *res)))
-        .collect();
-    let cached = match a.str_opt("cached") {
-        None => Vec::new(),
-        Some(s) => s
-            .split(',')
-            .map(|t| t.parse::<usize>().map_err(|_| RfError::InvalidInput(format!("fixreg plugin: invalid cached `{s}`"))))
-            .collect::<Result<_, _>>()?,
-    };
+    let matrices = parse_matrices(a, mat_keys, true);
+    let cached = parse_cached(a)?;
     Ok(EstKeys { token, common, mode, nout, outputs, matrices, cached })
+}
+
+/// Prints notes and stores matrices, scalars, and locals/status for `res`.
+pub fn store_mats_and_scalars(res: &EstResult, matrices: &[(String, &'static str)]) -> Result<(), RfError> {
+    io::print_notes(&res.notes);
+    for (stata, name) in matrices {
+        let m = res
+            .matrix(name)
+            .ok_or_else(|| RfError::Internal(format!("estimator returned no matrix `{name}`")))?;
+        io::store_matrix(stata, m.rows, m.cols, &m.data)?;
+    }
+    io::store_scalars_macros(res)
 }
 
 /// Solver/dof keys shared by OLS and IV: `tol maxiter dof noconstant`; the `want_*` flags
@@ -110,25 +132,18 @@ pub fn take_session(k: &EstKeys) -> Result<Stored, RfError> {
 /// (varlist position `out_base`) for observations the estimator dropped after prepare.
 /// `out_base` = number of varlist variables before the first output variable (touse is last).
 pub fn finish(res: &EstResult, k: &EstKeys, stored: &Stored, out_base: usize) -> Result<(), RfError> {
-    io::print_notes(&res.notes);
     if stored.session.n() != stored.n_kept {
         let dropped: Vec<i32> = stored
             .session
             .keep()
             .iter()
-            .zip(&stored.obs)
-            .filter(|(k, _)| !**k)
-            .map(|(_, o)| *o)
+            .enumerate()
+            .filter(|(_, k)| !**k)
+            .map(|(i, _)| stored.obs.get(i))
             .collect();
         crate::spi::store_num(out_base as i32, &dropped, &vec![0.0; dropped.len()], 1)?;
     }
-    for (stata, name) in &k.matrices {
-        let m = res
-            .matrix(name)
-            .ok_or_else(|| RfError::Internal(format!("estimator returned no matrix `{name}`")))?;
-        io::store_matrix(stata, m.rows, m.cols, &m.data)?;
-    }
-    io::store_scalars_macros(res)?;
+    store_mats_and_scalars(res, &k.matrices)?;
 
     let o = &k.outputs;
     if o.resid.is_none() && o.d.is_none() && o.groupvar.is_none() && o.fe.is_empty() {

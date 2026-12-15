@@ -93,7 +93,7 @@ impl DenseAbsorber {
             p,
             d,
             term_slots,
-            term_codes: terms.iter().map(|t| t.codes.clone()).collect(),
+            term_codes: terms.iter().map(|t| t.codes.to_vec()).collect(),
             intercept_only: terms.iter().map(|t| t.intercept && t.slopes.is_empty()).collect(),
             fe1: fe1_index(terms),
             basis: None,
@@ -138,6 +138,10 @@ impl Absorber for DenseAbsorber {
 
     fn row_order(&self) -> &[u32] {
         &self.order
+    }
+
+    fn row_order_is_identity(&self) -> bool {
+        true
     }
 
     fn weights(&self) -> Option<&[f64]> {

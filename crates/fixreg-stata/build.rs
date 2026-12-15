@@ -10,7 +10,7 @@ fn main() {
         .include("c")
         .define("SYSTEM", system)
         .define("SD_FASTMODE", None)
-        .opt_level(2)
+        .opt_level(3)
         .flag_if_supported("-fvisibility=hidden")
         .warnings(true)
         .compile("rfglue");

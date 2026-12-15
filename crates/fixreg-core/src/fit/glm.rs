@@ -64,7 +64,10 @@ pub(crate) fn pyfixest_relu(input: &FitInput, spec: &FitSpec, term_codes: &[Code
         dropped: true,
         absorb: &absorb,
         term_codes: term_codes.to_vec(),
+        term_sorted: None,
+        term_levels_intact: None,
         cluster_codes: Vec::new(),
+        cluster_sorted: None,
         slope_vars: &input.slopes,
         weights: None,
         weight_kind: WeightKind::None,
@@ -459,11 +462,14 @@ pub(crate) fn output(input: &FitInput, spec: &FitSpec, est: Estimated, ctx: &Ctx
     } else {
         let terms = std::mem::take(&mut session.terms);
         Reported {
-            kept: std::mem::take(&mut session.kept_index),
+            kept: session.take_kept_index(),
             w_obs: session.weights.take(),
             terms: terms.iter().map(|t| (t.intercept, t.slopes.len())).collect(),
-            codes: terms.into_iter().map(|t| (Codes { codes: t.codes, n: t.g as u32 }, t.slopes)).collect(),
-            clusters: std::mem::take(&mut session.clusters).into_iter().map(|c| Codes { codes: c.codes, n: c.g as u32 }).collect(),
+            codes: terms.into_iter().map(|t| (Codes { codes: std::sync::Arc::unwrap_or_clone(t.codes), n: t.g as u32 }, t.slopes)).collect(),
+            clusters: std::mem::take(&mut session.clusters)
+                .into_iter()
+                .map(|c| Codes { codes: std::sync::Arc::unwrap_or_clone(c.codes), n: c.g as u32 })
+                .collect(),
             eta: std::mem::take(&mut parts.eta),
             mu: std::mem::take(&mut parts.mu),
             w: std::mem::take(&mut parts.w),

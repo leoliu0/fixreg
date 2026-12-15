@@ -508,3 +508,97 @@ fn comparable_design_eliminates_another_term() {
         assert_eq!(fixreg_core::absorber::fe1_index(p.dense.terms()), Some(0));
     }
 }
+
+/// AKM-like panels with `m_large >= 5_000` trigger eager `k = 0` Eisenstat pre-escalation
+/// under `JointPolicy::Auto`, match the non-Eisenstat Jacobi solver and thread counts bitwise,
+/// and leave `JointPolicy::Always` on the joint Cholesky path.
+#[test]
+fn eager_eisenstat_k0_matches_jacobi_and_joint_always() {
+    let mut rng = SplitMix64::new(0x00A1_B2C3_D4E5_F601);
+    let n_indiv = 18_000usize;
+    let t_years = 6usize;
+    let n = n_indiv * t_years;
+    let n_firms = 5_200usize;
+    let mut f0 = Vec::with_capacity(n);
+    let mut f1 = Vec::with_capacity(n);
+    let mut f2 = Vec::with_capacity(n);
+    for i in 0..n_indiv {
+        let base_firm = ((i * 37) % n_firms) as u32;
+        let firm2 = ((base_firm as usize + 1 + (rng.next_u64() as usize % (n_firms - 1))) % n_firms) as u32;
+        let firm3 = ((base_firm as usize + 1 + (rng.next_u64() as usize % (n_firms - 1))) % n_firms) as u32;
+        for t in 0..t_years {
+            f0.push(i as f64);
+            f1.push(t as f64);
+            // 25% stayers, 50% 2-firm movers, 25% 3-firm movers -> AKM expander graph.
+            let firm = if i % 4 == 0 {
+                base_firm
+            } else if i % 2 == 1 {
+                if t < 3 { base_firm } else { firm2 }
+            } else if t < 2 {
+                base_firm
+            } else if t < 4 {
+                firm2
+            } else {
+                firm3
+            };
+            f2.push(firm as f64);
+        }
+    }
+    let d = Data { factors: vec![f0, f1, f2], terms: vec![vec![0], vec![1], vec![2]], w: None, seed: 9191 };
+    let ctx_d = Ctx::quiet(4);
+    let sess = Session::prepare(prep(&d), &ctx_d).unwrap();
+    let cols = columns(&sess, 2, d.seed);
+    let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+    let terms = sess.terms().to_vec();
+    let split = |rows: &[f64], order: &[u32]| -> Vec<Vec<f64>> {
+        (0..2).map(|j| to_kept_order(order, &(0..order.len()).map(|i| rows[i * 2 + j]).collect::<Vec<_>>())).collect()
+    };
+
+    let cfg_ref = SolverConfig { sparse_chol: false, joint: JointPolicy::Off, ..SolverConfig::default() };
+    let mut ref_solver = with_pool(4, |pool| FeSolver::new(&terms, sess.weights(), sess.n(), cfg_ref, pool, &ctx_d))
+        .unwrap()
+        .unwrap();
+    let ref_rows = with_pool(4, |pool| {
+        let mut r = gather_rows(ref_solver.row_order(), &refs, pool).unwrap();
+        ref_solver.residualize(&mut r, 2, &opts(), None, pool, &ctx_d).unwrap();
+        r
+    })
+    .unwrap();
+    let ref_cols = split(&ref_rows, ref_solver.row_order());
+
+    let mut det = Vec::new();
+    for threads in [1usize, 4] {
+        let ctx = Ctx::quiet(threads);
+        let mut fast = with_pool(threads, |pool| FeSolver::new(&terms, sess.weights(), sess.n(), SolverConfig::default(), pool, &ctx))
+            .unwrap()
+            .unwrap();
+        assert!(fast.structure().akm_panel_like);
+        assert!(fast.structure().m - fast.structure().m_small >= 5_000);
+        let (rows_f, info) = with_pool(threads, |pool| {
+            let mut r = gather_rows(fast.row_order(), &refs, pool).unwrap();
+            let info = fast.residualize(&mut r, 2, &opts(), None, pool, &ctx).unwrap();
+            (r, info)
+        })
+        .unwrap();
+        assert!(info.escalated, "expected eager Eisenstat escalation at T={threads}");
+        let fast_cols = split(&rows_f, fast.row_order());
+        let err = max_rel(&fast_cols, &ref_cols);
+        assert!(err <= 1e-9, "T={threads} rel err={err:e}");
+        det.push(fast_cols);
+    }
+    for j in 0..2 {
+        assert!(det[0][j].iter().zip(&det[1][j]).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    // JointPolicy::Always must still build joint Cholesky rather than eager Eisenstat.
+    let cfg_always = SolverConfig { joint: JointPolicy::Always, ..SolverConfig::default() };
+    let mut fast_j = with_pool(2, |pool| FeSolver::new(&terms, sess.weights(), sess.n(), cfg_always, pool, &Ctx::quiet(2)))
+        .unwrap()
+        .unwrap();
+    with_pool(2, |pool| {
+        let mut r = gather_rows(fast_j.row_order(), &refs, pool).unwrap();
+        fast_j.residualize(&mut r, 2, &opts(), None, pool, &Ctx::quiet(2)).unwrap();
+    })
+    .unwrap();
+    assert_eq!(fast_j.precond_kinds(), vec!["joint"]);
+}

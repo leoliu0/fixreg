@@ -45,7 +45,7 @@ pub fn par_for(k: usize, pool: &Pool) -> Par {
 /// Off-diagonal density (nonzeros / k^2) up to which a sparse factor is tried, and the size
 /// below which the dense factor is always used (its cost is negligible there).
 pub const SPARSE_DENSITY: f64 = 1.0 / 16.0;
-const SPARSE_MIN_K: usize = 256;
+pub const SPARSE_MIN_K: usize = 256;
 /// The sparse factor is kept when its multiply-adds are at most this share of the dense ones
 /// (k^3/3); a supernodal factor runs at a lower flop rate than the dense LDL^T.
 const SPARSE_FLOP_SHARE: f64 = 0.25;
@@ -97,6 +97,24 @@ impl Dense {
         });
         res.map_err(|e| RfError::Internal(format!("dense block factorization failed: {e:?}")))?;
         Ok(Dense { keep, f: Factor::Dense { scale, l } })
+    }
+
+    /// Sparse LDL^T factor directly from an assembled `S_SS` CSR over `keep` when sparse rules
+    /// hold (`nnz <= SPARSE_DENSITY * k^2` and `flops <= SPARSE_FLOP_SHARE * k^3 / 3`). Returns
+    /// `Ok(None)` when the dense factor should be used instead.
+    pub fn factor_sparse_csr(csr: &Csr, keep: Vec<u32>, pool: &Pool) -> Result<Option<Dense>, RfError> {
+        let k = keep.len();
+        if k < SPARSE_MIN_K || (csr.val.len() as f64) > SPARSE_DENSITY * (k * k) as f64 {
+            return Ok(None);
+        }
+        let Some((mut f, vals)) = SparseChol::analyze(csr, pool) else { return Ok(None) };
+        if f.flops() > SPARSE_FLOP_SHARE * (k as f64).powi(3) / 3.0 {
+            return Ok(None);
+        }
+        if !f.factor(&vals, pool)? {
+            return Ok(None);
+        }
+        Ok(Some(Dense { keep, f: Factor::Sparse(Box::new(f)) }))
     }
 
     /// Factored coordinates (indices into the small range): the non-redundant ones with a
