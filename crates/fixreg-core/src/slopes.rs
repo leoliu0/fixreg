@@ -44,8 +44,8 @@ use crate::cg::{self, CgSystem};
 use crate::error::RfError;
 use crate::operator::{BandBlockRaw, Csr, REDUNDANT};
 #[cfg(target_arch = "x86_64")]
-use crate::par::{has_avx2_fma, has_avx512, loadu_pd256, storeu_pd256};
-use crate::par::{self, CHUNK, Pool, alloc_uninit, alloc_vec, assume_init, sum_chunks};
+use crate::par::{loadu_pd256, storeu_pd256};
+use crate::par::{self, CHUNK, Pool, alloc_uninit, alloc_vec, assume_init, has_avx2_fma, has_avx512, sum_chunks};
 use crate::precond::band_chol::BandBorderChol;
 use crate::precond::coupled::{self, BlockFactor, CoupledPrecond, ExplicitOp};
 use crate::precond::dense::Dense;

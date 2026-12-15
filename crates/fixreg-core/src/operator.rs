@@ -16,8 +16,10 @@ use rayon::prelude::*;
 use crate::error::RfError;
 use crate::par::{
     Align32, Align64, CHUNK, MAX_DISPATCH_WIDTH, Pool, alloc_par, alloc_uninit, alloc_vec, assume_init, dispatch_width, has_avx2_fma,
-    has_avx512, loadu_pd256, storeu_pd256, sum_chunks, width,
+    has_avx512, sum_chunks, width,
 };
+#[cfg(target_arch = "x86_64")]
+use crate::par::{loadu_pd256, storeu_pd256};
 use crate::rng::SplitMix64;
 use crate::stats::{self, ColStats, Part};
 use crate::structure::{LevelCells, Structure, split_bounds};
@@ -25329,6 +25331,7 @@ struct Pass3Id10Acc {
     vsxx: [f64; 16],
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Pass3Id10Acc {
     #[inline(always)]
     fn zeroed() -> Self {
