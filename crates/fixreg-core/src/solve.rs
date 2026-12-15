@@ -2067,8 +2067,7 @@ impl CgSystem for System<'_> {
     fn matvec_active(&mut self, p: &[f64], q: &mut [f64], active: &[bool], pool: &Pool) -> Result<(), RfError> {
         let w = self.w;
         let m = self.ops.st.m;
-        if pool.threads() > 1
-            || (self.large_fresh && (self.ops.st.m_small == 0 || self.small_fresh) && self.pre.explicit_op.is_some())
+        if (self.large_fresh && (self.ops.st.m_small == 0 || self.small_fresh) && self.pre.explicit_op.is_some())
             || self.pre.joint.is_some()
             || self.pre.eisenstat.is_some()
             || m == 0

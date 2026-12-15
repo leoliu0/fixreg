@@ -3659,13 +3659,27 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_finish_
     );
 }
 
-static inline __attribute__((target("avx2,fma"))) int rf_stream_3fe_finish_seg_r2_avx2(
+typedef struct {
+    RF_ALIGN32 double wsum[2];
+    double sum_d[2];
+    double sum_d2[2];
+    double sum_raw2[2];
+    double b1sq[2];
+    double g_xx[4];
+    double b1_gram[4];
+    double ss[2];
+    uint32_t dmin_s, dmax_s, dmin_l, dmax_l;
+    int have_seg, non_dense0;
+    uint64_t seg_fe0, seg_k, seg_start_c, g0, c, first_fe0, last_fe0;
+} rf_seg_3fe_r2_state_t;
+
+static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_finish_seg_r2_avx2_cold(
     uint64_t seg_start_c,
     uint64_t seg_k,
     int drop_singletons,
     int want_gram,
-    __m128d vc0,
-    __m128d ss,
+    const double * restrict c0_in,
+    const double * restrict ss_in,
     const double * restrict seg_d2,
     const uint8_t * restrict seg_cs,
     uint32_t * restrict seg_cl,
@@ -3673,28 +3687,30 @@ static inline __attribute__((target("avx2,fma"))) int rf_stream_3fe_finish_seg_r
     int n_next,
     const uint32_t * restrict fu_s,
     const uint32_t * restrict fu_l,
-    double * restrict b1g00,
-    double * restrict b1g01,
-    double * restrict b1g11,
-    __m128d * restrict vb1sq,
+    double * restrict b1g_arr,
+    double * restrict b1sq_arr,
     double * restrict rhs_s,
     double * restrict rhs_l
 ) {
     if (RF_UNLIKELY(drop_singletons && seg_k == 1ULL)) return -1;
+    __m128d vc0 = _mm_loadu_pd(c0_in);
+    __m128d ss = _mm_loadu_pd(ss_in);
+    __m128d vb1sq = _mm_loadu_pd(b1sq_arr);
     double inv_k = 1.0 / (double)seg_k;
     __m128d inv_kv = _mm_set1_pd(inv_k);
     __m128d kdv = _mm_set1_pd((double)seg_k);
     __m128d m = _mm_mul_pd(ss, inv_kv);
     __m128d raw = _mm_fmadd_pd(kdv, vc0, ss);
-    *vb1sq = _mm_fmadd_pd(_mm_mul_pd(inv_kv, raw), raw, *vb1sq);
+    vb1sq = _mm_fmadd_pd(_mm_mul_pd(inv_kv, raw), raw, vb1sq);
+    _mm_storeu_pd(b1sq_arr, vb1sq);
     if (want_gram) {
         double s0 = _mm_cvtsd_f64(ss);
         double s1 = _mm_cvtsd_f64(_mm_unpackhi_pd(ss, ss));
         double m0 = _mm_cvtsd_f64(m);
         double m1 = _mm_cvtsd_f64(_mm_unpackhi_pd(m, m));
-        *b1g00 += m0 * s0;
-        *b1g01 += m0 * s1;
-        *b1g11 += m1 * s1;
+        b1g_arr[0] += m0 * s0;
+        b1g_arr[1] += m0 * s1;
+        b1g_arr[3] += m1 * s1;
     }
     if (seg_k <= 64ULL) {
         int nk = (int)seg_k;
@@ -3755,6 +3771,395 @@ static inline __attribute__((target("avx2,fma"))) int rf_stream_3fe_finish_seg_r
     return 0;
 }
 
+/* Out-of-line FE validation/histogram + fused bmod missingness/in-place centering/stats for r == 2. */
+static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_r2_val_center_avx2(
+    int nb, int want_gram, double mv,
+    const double * restrict bf0, double fb0, uint32_t * restrict fu0_c,
+    const double * restrict bfs, double fb_s, uint32_t span_s, uint32_t * restrict fu_s_c,
+    const double * restrict bfl, double fb_l, uint32_t span_l, uint32_t * restrict fu_l_c,
+    const double * restrict c0_in,
+    double * restrict bmod,
+    double * restrict mo_c,
+    uint32_t * restrict b_c0, uint32_t * restrict b_cs, uint32_t * restrict b_cl,
+    uint32_t * restrict cnt_s, uint32_t * restrict cnt_l,
+    rf_seg_3fe_r2_state_t * restrict st
+) {
+    const __m256d vmv = _mm256_set1_pd(mv);
+    const __m256d vzero = _mm256_setzero_pd();
+    const __m256d vfb0 = _mm256_set1_pd(fb0);
+    const __m256d vfbs = _mm256_set1_pd(fb_s);
+    const __m256d vfbl = _mm256_set1_pd(fb_l);
+    const __m256d vmax_i32 = _mm256_set1_pd(2147483647.0);
+    const __m256d vcaps = _mm256_set1_pd((double)span_s);
+    const __m256d vcapl = _mm256_set1_pd((double)span_l);
+    const __m128i v_ramp4 = _mm_setr_epi32(0, 1, 2, 3);
+    const __m128i v_one4 = _mm_set1_epi32(1);
+    uint32_t dmin_s = st->dmin_s, dmax_s = st->dmax_s, dmin_l = st->dmin_l, dmax_l = st->dmax_l;
+    __m128i vmin_s = _mm_set1_epi32((int)dmin_s), vmax_s = _mm_set1_epi32((int)dmax_s);
+    __m128i vmin_l = _mm_set1_epi32((int)dmin_l), vmax_l = _mm_set1_epi32((int)dmax_l);
+    __m256d macc = _mm256_setzero_pd();
+    int bad = 0;
+    int k = 0;
+    for (; k + 4 <= nb; k += 4) {
+        __m256d v0 = _mm256_load_pd(bf0 + k);
+        __m256d vs = _mm256_load_pd(bfs + k);
+        __m256d vl = _mm256_load_pd(bfl + k);
+        macc = _mm256_or_pd(macc, _mm256_cmp_pd(v0, vmv, _CMP_NLT_UQ));
+        macc = _mm256_or_pd(macc, _mm256_cmp_pd(vs, vmv, _CMP_NLT_UQ));
+        macc = _mm256_or_pd(macc, _mm256_cmp_pd(vl, vmv, _CMP_NLT_UQ));
+
+        __m256d d0 = _mm256_sub_pd(v0, vfb0);
+        __m256d ok0 = _mm256_and_pd(_mm256_cmp_pd(d0, vzero, _CMP_GE_OQ), _mm256_cmp_pd(d0, vmax_i32, _CMP_LT_OQ));
+        __m128i ci0 = _mm256_cvttpd_epi32(d0);
+        ok0 = _mm256_and_pd(ok0, _mm256_cmp_pd(d0, _mm256_cvtepi32_pd(ci0), _CMP_EQ_OQ));
+
+        __m256d ds = _mm256_sub_pd(vs, vfbs);
+        __m256d oks = _mm256_and_pd(_mm256_cmp_pd(ds, vzero, _CMP_GE_OQ), _mm256_cmp_pd(ds, vcaps, _CMP_LT_OQ));
+        __m128i cis = _mm256_cvttpd_epi32(ds);
+        oks = _mm256_and_pd(oks, _mm256_cmp_pd(ds, _mm256_cvtepi32_pd(cis), _CMP_EQ_OQ));
+
+        __m256d dl = _mm256_sub_pd(vl, vfbl);
+        __m256d okl = _mm256_and_pd(_mm256_cmp_pd(dl, vzero, _CMP_GE_OQ), _mm256_cmp_pd(dl, vcapl, _CMP_LT_OQ));
+        __m128i cil = _mm256_cvttpd_epi32(dl);
+        okl = _mm256_and_pd(okl, _mm256_cmp_pd(dl, _mm256_cvtepi32_pd(cil), _CMP_EQ_OQ));
+
+        if (RF_UNLIKELY(_mm256_movemask_pd(_mm256_and_pd(_mm256_and_pd(ok0, oks), okl)) != 0xF)) {
+            return 1;
+        }
+        _mm_store_si128((__m128i *)(b_c0 + k), ci0);
+        _mm_store_si128((__m128i *)(b_cs + k), cis);
+        _mm_store_si128((__m128i *)(b_cl + k), cil);
+        _mm_storeu_si128((__m128i *)(fu0_c + k), ci0);
+        _mm_storeu_si128((__m128i *)(fu_s_c + k), cis);
+        _mm_storeu_si128((__m128i *)(fu_l_c + k), cil);
+        vmin_s = _mm_min_epu32(vmin_s, cis);
+        vmax_s = _mm_max_epu32(vmax_s, cis);
+        vmin_l = _mm_min_epu32(vmin_l, cil);
+        vmax_l = _mm_max_epu32(vmax_l, cil);
+        cnt_s[(uint32_t)_mm_cvtsi128_si32(cis)]++;
+        cnt_s[(uint32_t)_mm_extract_epi32(cis, 1)]++;
+        cnt_s[(uint32_t)_mm_extract_epi32(cis, 2)]++;
+        cnt_s[(uint32_t)_mm_extract_epi32(cis, 3)]++;
+        uint32_t cl0 = (uint32_t)_mm_cvtsi128_si32(cil);
+        if (RF_LIKELY(_mm_movemask_epi8(_mm_cmpeq_epi32(cil, _mm_add_epi32(_mm_set1_epi32((int)cl0), v_ramp4))) == 0xFFFF)) {
+            __m128i vc = _mm_loadu_si128((const __m128i *)(cnt_l + cl0));
+            _mm_storeu_si128((__m128i *)(cnt_l + cl0), _mm_add_epi32(vc, v_one4));
+        } else {
+            cnt_l[cl0]++;
+            cnt_l[(uint32_t)_mm_extract_epi32(cil, 1)]++;
+            cnt_l[(uint32_t)_mm_extract_epi32(cil, 2)]++;
+            cnt_l[(uint32_t)_mm_extract_epi32(cil, 3)]++;
+        }
+    }
+    for (; k < nb; k++) {
+        double v0 = bf0[k], vs = bfs[k], vl = bfl[k];
+        double d0 = v0 - fb0, ds = vs - fb_s, dl = vl - fb_l;
+        if (v0 >= mv || vs >= mv || vl >= mv || isnan(v0) || isnan(vs) || isnan(vl)
+            || !(d0 >= 0.0 && d0 < 4294967294.0) || !(ds >= 0.0 && ds < (double)span_s) || !(dl >= 0.0 && dl < (double)span_l)) {
+            return 1;
+        }
+        uint32_t c0i = (uint32_t)d0, csi = (uint32_t)ds, cli = (uint32_t)dl;
+        if ((double)c0i != d0 || (double)csi != ds || (double)cli != dl) return 1;
+        b_c0[k] = c0i; b_cs[k] = csi; b_cl[k] = cli;
+        fu0_c[k] = c0i; fu_s_c[k] = csi; fu_l_c[k] = cli;
+        cnt_s[csi]++; cnt_l[cli]++;
+        if (csi < dmin_s) dmin_s = csi;
+        if (csi > dmax_s) dmax_s = csi;
+        if (cli < dmin_l) dmin_l = cli;
+        if (cli > dmax_l) dmax_l = cli;
+    }
+    {
+        uint32_t ts[4], tx[4];
+        _mm_storeu_si128((__m128i *)ts, vmin_s);
+        _mm_storeu_si128((__m128i *)tx, vmax_s);
+        for (int t = 0; t < 4; t++) {
+            if (ts[t] < dmin_s) dmin_s = ts[t];
+            if (tx[t] > dmax_s) dmax_s = tx[t];
+        }
+        _mm_storeu_si128((__m128i *)ts, vmin_l);
+        _mm_storeu_si128((__m128i *)tx, vmax_l);
+        for (int t = 0; t < 4; t++) {
+            if (ts[t] < dmin_l) dmin_l = ts[t];
+            if (tx[t] > dmax_l) dmax_l = tx[t];
+        }
+        st->dmin_s = dmin_s; st->dmax_s = dmax_s;
+        st->dmin_l = dmin_l; st->dmax_l = dmax_l;
+    }
+
+    const __m128d vc0_2 = _mm_loadu_pd(c0_in);
+    const __m256d vc0_4 = _mm256_set_m128d(vc0_2, vc0_2);
+    __m128d vw_2 = _mm_loadu_pd(st->wsum);
+    __m128d vd_2 = _mm_loadu_pd(st->sum_d);
+    __m128d v2_2 = _mm_loadu_pd(st->sum_d2);
+    __m128d vr_2 = _mm_loadu_pd(st->sum_raw2);
+    double * restrict zp = bmod;
+    if (want_gram) {
+        __m256d vw_4 = _mm256_setzero_pd(), vr_4 = _mm256_setzero_pd();
+        __m256d vd_4 = _mm256_setzero_pd(), v2_4 = _mm256_setzero_pd(), vg01_4 = _mm256_setzero_pd();
+        int i = 0;
+        for (; i + 2 <= nb; i += 2, zp += 4) {
+            __m256d z = _mm256_load_pd(zp);
+            macc = _mm256_or_pd(macc, _mm256_cmp_pd(z, vmv, _CMP_NLT_UQ));
+            vw_4 = _mm256_add_pd(vw_4, z);
+            vr_4 = _mm256_fmadd_pd(z, z, vr_4);
+            __m256d d = _mm256_sub_pd(z, vc0_4);
+            _mm256_store_pd(zp, d);
+            vd_4 = _mm256_add_pd(vd_4, d);
+            v2_4 = _mm256_fmadd_pd(d, d, v2_4);
+            vg01_4 = _mm256_fmadd_pd(d, _mm256_permute_pd(d, 0x5), vg01_4);
+        }
+        __m128d vgdiag_2 = _mm_set_pd(st->g_xx[3], st->g_xx[0]);
+        double g01_2 = st->g_xx[1];
+        if (nb >= 2) {
+            vw_2 = _mm_add_pd(vw_2, _mm_add_pd(_mm256_castpd256_pd128(vw_4), _mm256_extractf128_pd(vw_4, 1)));
+            vr_2 = _mm_add_pd(vr_2, _mm_add_pd(_mm256_castpd256_pd128(vr_4), _mm256_extractf128_pd(vr_4, 1)));
+            vd_2 = _mm_add_pd(vd_2, _mm_add_pd(_mm256_castpd256_pd128(vd_4), _mm256_extractf128_pd(vd_4, 1)));
+            __m128d f2_2 = _mm_add_pd(_mm256_castpd256_pd128(v2_4), _mm256_extractf128_pd(v2_4, 1));
+            v2_2 = _mm_add_pd(v2_2, f2_2);
+            vgdiag_2 = _mm_add_pd(vgdiag_2, f2_2);
+            g01_2 += _mm_cvtsd_f64(_mm_add_pd(_mm256_castpd256_pd128(vg01_4), _mm256_extractf128_pd(vg01_4, 1)));
+        }
+        for (; i < nb; i++, zp += 2) {
+            bad |= (zp[0] >= mv || isnan(zp[0]) || zp[1] >= mv || isnan(zp[1]));
+            __m128d z = _mm_load_pd(zp);
+            vw_2 = _mm_add_pd(vw_2, z);
+            vr_2 = _mm_fmadd_pd(z, z, vr_2);
+            __m128d d = _mm_sub_pd(z, vc0_2);
+            _mm_store_pd(zp, d);
+            vd_2 = _mm_add_pd(vd_2, d);
+            v2_2 = _mm_fmadd_pd(d, d, v2_2);
+            vgdiag_2 = _mm_fmadd_pd(d, d, vgdiag_2);
+            double d0 = _mm_cvtsd_f64(d);
+            double d1 = _mm_cvtsd_f64(_mm_unpackhi_pd(d, d));
+            g01_2 += d0 * d1;
+        }
+        double gd_tmp[2];
+        _mm_storeu_pd(gd_tmp, vgdiag_2);
+        st->g_xx[0] = gd_tmp[0]; st->g_xx[1] = g01_2; st->g_xx[3] = gd_tmp[1];
+    } else {
+        double * restrict mo = mo_c;
+        __m256d vw_4 = _mm256_setzero_pd(), vr_4 = _mm256_setzero_pd();
+        __m256d vd_4 = _mm256_setzero_pd(), v2_4 = _mm256_setzero_pd();
+        int i = 0;
+        for (; i + 2 <= nb; i += 2, zp += 4, mo += 4) {
+            __m256d z = _mm256_load_pd(zp);
+            macc = _mm256_or_pd(macc, _mm256_cmp_pd(z, vmv, _CMP_NLT_UQ));
+            vw_4 = _mm256_add_pd(vw_4, z);
+            vr_4 = _mm256_fmadd_pd(z, z, vr_4);
+            __m256d d = _mm256_sub_pd(z, vc0_4);
+            _mm256_store_pd(zp, d);
+            _mm256_storeu_pd(mo, d);
+            vd_4 = _mm256_add_pd(vd_4, d);
+            v2_4 = _mm256_fmadd_pd(d, d, v2_4);
+        }
+        if (nb >= 2) {
+            vw_2 = _mm_add_pd(vw_2, _mm_add_pd(_mm256_castpd256_pd128(vw_4), _mm256_extractf128_pd(vw_4, 1)));
+            vr_2 = _mm_add_pd(vr_2, _mm_add_pd(_mm256_castpd256_pd128(vr_4), _mm256_extractf128_pd(vr_4, 1)));
+            vd_2 = _mm_add_pd(vd_2, _mm_add_pd(_mm256_castpd256_pd128(vd_4), _mm256_extractf128_pd(vd_4, 1)));
+            v2_2 = _mm_add_pd(v2_2, _mm_add_pd(_mm256_castpd256_pd128(v2_4), _mm256_extractf128_pd(v2_4, 1)));
+        }
+        for (; i < nb; i++, zp += 2, mo += 2) {
+            bad |= (zp[0] >= mv || isnan(zp[0]) || zp[1] >= mv || isnan(zp[1]));
+            __m128d z = _mm_load_pd(zp);
+            vw_2 = _mm_add_pd(vw_2, z);
+            vr_2 = _mm_fmadd_pd(z, z, vr_2);
+            __m128d d = _mm_sub_pd(z, vc0_2);
+            _mm_store_pd(zp, d);
+            _mm_storeu_pd(mo, d);
+            vd_2 = _mm_add_pd(vd_2, d);
+            v2_2 = _mm_fmadd_pd(d, d, v2_2);
+        }
+    }
+    _mm_storeu_pd(st->wsum, vw_2);
+    _mm_storeu_pd(st->sum_d, vd_2);
+    _mm_storeu_pd(st->sum_d2, v2_2);
+    _mm_storeu_pd(st->sum_raw2, vr_2);
+    bad |= (_mm256_movemask_pd(macc) != 0);
+    return bad ? 1 : 0;
+}
+
+/* Out-of-line segment scan for r == 2 with zero-copy balanced-10 fast path & deferred rhs_s. */
+static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_r2_seg_blk_avx2(
+    int nb, int drop_singletons, int want_gram,
+    const uint32_t * restrict b_c0, const uint32_t * restrict b_cs, uint32_t * restrict b_cl,
+    const double * restrict bmod, const double * restrict c0_in,
+    const uint32_t * restrict fu_s, const uint32_t * restrict fu_l,
+    double * restrict seg_d2, uint8_t * restrict seg_cs, uint32_t * restrict seg_cl,
+    double * restrict rhs_s, double * restrict rhs_l,
+    rf_seg_3fe_r2_state_t * restrict st
+) {
+    _mm_storeu_si128((__m128i *)(b_cl + nb), _mm_setzero_si128());
+    _mm_storeu_si128((__m128i *)(b_cl + nb + 4), _mm_setzero_si128());
+    _mm_storeu_si128((__m128i *)(b_cl + nb + 8), _mm_setzero_si128());
+    _mm_storeu_si128((__m128i *)(b_cl + nb + 12), _mm_setzero_si128());
+
+    const __m128d vc0_2 = _mm_loadu_pd(c0_in);
+    const __m128d vinv10 = _mm_set1_pd(0.1);
+    const __m128d vk10 = _mm_set1_pd(10.0);
+    const __m256i vid07 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+
+    __m128d vb1sq_2 = _mm_loadu_pd(st->b1sq);
+    __m128d ss_2 = _mm_loadu_pd(st->ss);
+    double b1g00 = st->b1_gram[0], b1g01 = st->b1_gram[1], b1g11 = st->b1_gram[3];
+    int have_seg = st->have_seg, non_dense0 = st->non_dense0;
+    uint64_t seg_fe0 = st->seg_fe0, seg_k = st->seg_k, seg_start_c = st->seg_start_c;
+    uint64_t g0 = st->g0, c = st->c, first_fe0 = st->first_fe0, last_fe0 = st->last_fe0;
+
+    __m256d vr01 = _mm256_setzero_pd(), vr23 = _mm256_setzero_pd(), vr45 = _mm256_setzero_pd();
+    __m256d vr67 = _mm256_setzero_pd(), vr89 = _mm256_setzero_pd();
+    __m128d vmean_sub = _mm_setzero_pd();
+    int used_vr = 0;
+
+    if (RF_UNLIKELY(!have_seg && nb > 0)) {
+        have_seg = 1; first_fe0 = (uint64_t)b_c0[0]; seg_fe0 = first_fe0; seg_start_c = c;
+    }
+
+    for (int k = 0; k < nb; ) {
+        if (RF_LIKELY(seg_k == 0ULL && k + 10 < nb && (uint64_t)b_c0[k] == seg_fe0 && (uint64_t)b_c0[k + 10] > seg_fe0)) {
+            uint32_t c0_32 = (uint32_t)seg_fe0;
+            __m256i vt = _mm256_set1_epi32((int)c0_32);
+            __m256i v07 = _mm256_loadu_si256((const __m256i *)(b_c0 + k));
+            if (RF_LIKELY(_mm256_movemask_epi8(_mm256_cmpeq_epi32(v07, vt)) == -1 && b_c0[k + 8] == c0_32 && b_c0[k + 9] == c0_32)) {
+                const double * restrict dp = bmod + (size_t)k * 2u;
+                __m256d d01 = _mm256_loadu_pd(dp);
+                __m256d d23 = _mm256_loadu_pd(dp + 4);
+                __m256d d45 = _mm256_loadu_pd(dp + 8);
+                __m256d d67 = _mm256_loadu_pd(dp + 12);
+                __m256d d89 = _mm256_loadu_pd(dp + 16);
+                __m256d sp = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(d01, d23), _mm256_add_pd(d45, d67)), d89);
+                __m128d s128 = _mm_add_pd(_mm256_castpd256_pd128(sp), _mm256_extractf128_pd(sp, 1));
+                __m128d m = _mm_mul_pd(s128, vinv10);
+                __m128d raw = _mm_fmadd_pd(vk10, vc0_2, s128);
+                vb1sq_2 = _mm_fmadd_pd(_mm_mul_pd(vinv10, raw), raw, vb1sq_2);
+                if (want_gram) {
+                    double s0 = _mm_cvtsd_f64(s128);
+                    double s1 = _mm_cvtsd_f64(_mm_unpackhi_pd(s128, s128));
+                    double m0 = _mm_cvtsd_f64(m);
+                    double m1 = _mm_cvtsd_f64(_mm_unpackhi_pd(m, m));
+                    b1g00 += m0 * s0;
+                    b1g01 += m0 * s1;
+                    b1g11 += m1 * s1;
+                }
+                const uint32_t * restrict cs_p = b_cs + k;
+                const uint32_t * restrict cl_p = b_cl + k;
+                __m256i vcs07 = _mm256_loadu_si256((const __m256i *)cs_p);
+                if (RF_LIKELY(_mm256_movemask_epi8(_mm256_cmpeq_epi32(vcs07, vid07)) == -1 && cs_p[8] == 8u && cs_p[9] == 9u)) {
+                    vr01 = _mm256_add_pd(vr01, d01);
+                    vr23 = _mm256_add_pd(vr23, d23);
+                    vr45 = _mm256_add_pd(vr45, d45);
+                    vr67 = _mm256_add_pd(vr67, d67);
+                    vr89 = _mm256_add_pd(vr89, d89);
+                    vmean_sub = _mm_add_pd(vmean_sub, s128);
+                    used_vr = 1;
+                    uint32_t cl0 = cl_p[0];
+                    __m256i vcl07 = _mm256_loadu_si256((const __m256i *)cl_p);
+                    __m256i vexp = _mm256_add_epi32(_mm256_set1_epi32((int)cl0), vid07);
+                    if (RF_LIKELY(_mm256_movemask_epi8(_mm256_cmpeq_epi32(vcl07, vexp)) == -1 && cl_p[8] == cl0 + 8u && cl_p[9] == cl0 + 9u)) {
+                        const double * restrict rl_pf = rhs_l + (size_t)cl_p[10] * 2u;
+                        _mm_prefetch((const char *)rl_pf, _MM_HINT_T0);
+                        _mm_prefetch((const char *)(rl_pf + 8), _MM_HINT_T0);
+                        _mm_prefetch((const char *)(rl_pf + 16), _MM_HINT_T0);
+                        __m256d m4 = _mm256_set_m128d(m, m);
+                        double * restrict rl = rhs_l + (size_t)cl0 * 2u;
+                        _mm256_storeu_pd(rl,      _mm256_add_pd(_mm256_loadu_pd(rl),      _mm256_sub_pd(_mm256_loadu_pd(dp),      m4)));
+                        _mm256_storeu_pd(rl + 4,  _mm256_add_pd(_mm256_loadu_pd(rl + 4),  _mm256_sub_pd(_mm256_loadu_pd(dp + 4),  m4)));
+                        _mm256_storeu_pd(rl + 8,  _mm256_add_pd(_mm256_loadu_pd(rl + 8),  _mm256_sub_pd(_mm256_loadu_pd(dp + 8),  m4)));
+                        _mm256_storeu_pd(rl + 12, _mm256_add_pd(_mm256_loadu_pd(rl + 12), _mm256_sub_pd(_mm256_loadu_pd(dp + 12), m4)));
+                        _mm256_storeu_pd(rl + 16, _mm256_add_pd(_mm256_loadu_pd(rl + 16), _mm256_sub_pd(_mm256_loadu_pd(dp + 16), m4)));
+                    } else {
+                        for (int p = 0; p < 10; p++) {
+                            _mm_prefetch((const char *)(rhs_l + (size_t)cl_p[p + 16] * 2u), _MM_HINT_T0);
+                            double * restrict rl = rhs_l + (size_t)cl_p[p] * 2u;
+                            __m128d ep = _mm_sub_pd(_mm_loadu_pd(dp + (size_t)p * 2u), m);
+                            _mm_storeu_pd(rl, _mm_add_pd(_mm_loadu_pd(rl), ep));
+                        }
+                    }
+                } else {
+                    for (int p = 0; p < 10; p++) {
+                        _mm_prefetch((const char *)(rhs_l + (size_t)cl_p[p + 16] * 2u), _MM_HINT_T0);
+                        double * restrict rs = rhs_s + (size_t)cs_p[p] * 2u;
+                        double * restrict rl = rhs_l + (size_t)cl_p[p] * 2u;
+                        __m128d ep = _mm_sub_pd(_mm_loadu_pd(dp + (size_t)p * 2u), m);
+                        _mm_storeu_pd(rs, _mm_add_pd(_mm_loadu_pd(rs), ep));
+                        _mm_storeu_pd(rl, _mm_add_pd(_mm_loadu_pd(rl), ep));
+                    }
+                }
+                g0++;
+                last_fe0 = seg_fe0;
+                c += 10ULL;
+                k += 10;
+                uint64_t next0 = (uint64_t)b_c0[k];
+                if (RF_UNLIKELY(next0 > seg_fe0 + 1ULL)) non_dense0 = 1;
+                seg_fe0 = next0;
+                seg_start_c = c;
+                seg_k = 0ULL;
+                ss_2 = _mm_setzero_pd();
+                continue;
+            }
+        }
+        uint64_t code0 = (uint64_t)b_c0[k];
+        uint32_t cs = b_cs[k], cl = b_cl[k];
+        if (RF_UNLIKELY(code0 != seg_fe0)) {
+            if (RF_UNLIKELY(code0 < seg_fe0)) return 1;
+            if (RF_UNLIKELY(code0 > seg_fe0 + 1ULL)) non_dense0 = 1;
+            double ss_tmp[2], b1g_tmp[4], b1sq_tmp[2];
+            _mm_storeu_pd(ss_tmp, ss_2);
+            _mm_storeu_pd(b1sq_tmp, vb1sq_2);
+            b1g_tmp[0] = b1g00; b1g_tmp[1] = b1g01; b1g_tmp[3] = b1g11;
+            if (RF_UNLIKELY(rf_stream_3fe_finish_seg_r2_avx2_cold(
+                seg_start_c, seg_k, drop_singletons, want_gram, c0_in, ss_tmp, seg_d2, seg_cs, seg_cl,
+                b_cl + k, nb - k, fu_s, fu_l, b1g_tmp, b1sq_tmp, rhs_s, rhs_l) != 0)) {
+                return 1;
+            }
+            vb1sq_2 = _mm_loadu_pd(b1sq_tmp);
+            b1g00 = b1g_tmp[0]; b1g01 = b1g_tmp[1]; b1g11 = b1g_tmp[3];
+            g0++; seg_fe0 = code0; seg_start_c = c; seg_k = 0ULL;
+            ss_2 = _mm_setzero_pd();
+            continue;
+        }
+        last_fe0 = code0;
+        __m128d dr = _mm_loadu_pd(bmod + (size_t)k * 2u);
+        ss_2 = _mm_add_pd(ss_2, dr);
+        if (RF_LIKELY(seg_k < 64ULL)) {
+            seg_cs[seg_k] = (uint8_t)cs;
+            seg_cl[seg_k] = cl;
+            _mm_store_pd(seg_d2 + (size_t)seg_k * 2u, dr);
+        } else {
+            if (RF_UNLIKELY(seg_k == 64ULL)) {
+                for (int p = 0; p < 64; p++) {
+                    double * restrict rs = rhs_s + (size_t)seg_cs[p] * 2u;
+                    double * restrict rl = rhs_l + (size_t)seg_cl[p] * 2u;
+                    __m128d x = _mm_load_pd(seg_d2 + (size_t)p * 2u);
+                    _mm_storeu_pd(rs, _mm_add_pd(_mm_loadu_pd(rs), x));
+                    _mm_storeu_pd(rl, _mm_add_pd(_mm_loadu_pd(rl), x));
+                }
+            }
+            double * restrict rs = rhs_s + (size_t)cs * 2u;
+            double * restrict rl = rhs_l + (size_t)cl * 2u;
+            _mm_storeu_pd(rs, _mm_add_pd(_mm_loadu_pd(rs), dr));
+            _mm_storeu_pd(rl, _mm_add_pd(_mm_loadu_pd(rl), dr));
+        }
+        seg_k++; c++; k++;
+    }
+
+    if (used_vr) {
+        __m128d ms = _mm_mul_pd(vmean_sub, vinv10);
+        __m256d ms4 = _mm256_set_m128d(ms, ms);
+        _mm256_storeu_pd(rhs_s,      _mm256_add_pd(_mm256_loadu_pd(rhs_s),      _mm256_sub_pd(vr01, ms4)));
+        _mm256_storeu_pd(rhs_s + 4,  _mm256_add_pd(_mm256_loadu_pd(rhs_s + 4),  _mm256_sub_pd(vr23, ms4)));
+        _mm256_storeu_pd(rhs_s + 8,  _mm256_add_pd(_mm256_loadu_pd(rhs_s + 8),  _mm256_sub_pd(vr45, ms4)));
+        _mm256_storeu_pd(rhs_s + 12, _mm256_add_pd(_mm256_loadu_pd(rhs_s + 12), _mm256_sub_pd(vr67, ms4)));
+        _mm256_storeu_pd(rhs_s + 16, _mm256_add_pd(_mm256_loadu_pd(rhs_s + 16), _mm256_sub_pd(vr89, ms4)));
+    }
+    _mm_storeu_pd(st->b1sq, vb1sq_2);
+    _mm_storeu_pd(st->ss, ss_2);
+    st->b1_gram[0] = b1g00; st->b1_gram[1] = b1g01; st->b1_gram[3] = b1g11;
+    st->have_seg = have_seg; st->non_dense0 = non_dense0;
+    st->seg_fe0 = seg_fe0; st->seg_k = seg_k; st->seg_start_c = seg_start_c;
+    st->g0 = g0; st->c = c; st->first_fe0 = first_fe0; st->last_fe0 = last_fe0;
+    return 0;
+}
+
 static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_ols_3fe_noblock_r2_avx2(
     int o1, int o2,
     int fv0, double fb0, uint32_t *fu0,
@@ -3773,47 +4178,28 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_ols_3fe_nob
     const int b0 = bv_in[0], b1 = bv_in[1];
     const int want_gram = (model_out == NULL);
 
-    RF_ALIGN32 double bf0[64], bfs[64], bfl[64], bmod[64 * 2 + 4];
-    RF_ALIGN32 uint32_t b_c0[64], b_cs[64], b_cl[64];
-    RF_ALIGN32 double gd2[64 * 2];
+    RF_ALIGN32 double bf0[160], bfs[160], bfl[160], bmod[160 * 2 + 4];
+    RF_ALIGN32 uint32_t b_c0[160], b_cs[160], b_cl[180];
     RF_ALIGN32 double seg_d2[64 * 2];
     RF_ALIGN32 uint8_t seg_cs[64];
     RF_ALIGN32 uint32_t seg_cl[68];
 
-    uint32_t dmin_s = span_s, dmax_s = 0u, dmin_l = span_l, dmax_l = 0u;
-    int have_seg = 0, non_dense0 = 0;
-    uint64_t seg_fe0 = 0, seg_k = 0, seg_start_c = 0, g0 = 0, c = 0, first_fe0 = 0, last_fe0 = 0;
-
-    const __m256d vmv = _mm256_set1_pd(mv);
-    const __m256d vzero = _mm256_setzero_pd();
-    const __m256d vfb0 = _mm256_set1_pd(fb0);
-    const __m256d vfbs = _mm256_set1_pd(fb_s);
-    const __m256d vfbl = _mm256_set1_pd(fb_l);
-    const __m256d vmax_i32 = _mm256_set1_pd(2147483647.0);
-    const __m256d vcaps = _mm256_set1_pd((double)span_s);
-    const __m256d vcapl = _mm256_set1_pd((double)span_l);
-    const __m128i v_ramp4 = _mm_setr_epi32(0, 1, 2, 3);
-    const __m128i v_one4 = _mm_set1_epi32(1);
-    __m128i vmin_s = _mm_set1_epi32((int)span_s), vmax_s = _mm_setzero_si128();
-    __m128i vmin_l = _mm_set1_epi32((int)span_l), vmax_l = _mm_setzero_si128();
-
-    const __m128d vc0_r2 = _mm_loadu_pd(c0_in);
-    const __m256d vc0_r2_4 = _mm256_set_m128d(vc0_r2, vc0_r2);
-    __m128d vw_2 = _mm_loadu_pd(wsum);
-    __m128d vd_2 = _mm_loadu_pd(sum_d);
-    __m128d v2_2 = _mm_loadu_pd(sum_d2);
-    __m128d vr_2 = _mm_loadu_pd(sum_raw2);
-    __m128d vb1sq_2 = _mm_loadu_pd(b1sq);
-    __m128d vgdiag_2 = want_gram ? _mm_set_pd(g_xx[3], g_xx[0]) : _mm_setzero_pd();
-    double g01_2 = want_gram ? g_xx[1] : 0.0;
-    double b1g00_2 = want_gram ? b1_gram[0] : 0.0;
-    double b1g01_2 = want_gram ? b1_gram[1] : 0.0;
-    double b1g11_2 = want_gram ? b1_gram[3] : 0.0;
-    __m128d ss_2 = _mm_setzero_pd();
+    rf_seg_3fe_r2_state_t st;
+    memset(&st, 0, sizeof(st));
+    st.wsum[0] = wsum[0]; st.wsum[1] = wsum[1];
+    st.sum_d[0] = sum_d[0]; st.sum_d[1] = sum_d[1];
+    st.sum_d2[0] = sum_d2[0]; st.sum_d2[1] = sum_d2[1];
+    st.sum_raw2[0] = sum_raw2[0]; st.sum_raw2[1] = sum_raw2[1];
+    st.b1sq[0] = b1sq[0]; st.b1sq[1] = b1sq[1];
+    if (want_gram) {
+        st.g_xx[0] = g_xx[0]; st.g_xx[1] = g_xx[1]; st.g_xx[3] = g_xx[3];
+        st.b1_gram[0] = b1_gram[0]; st.b1_gram[1] = b1_gram[1]; st.b1_gram[3] = b1_gram[3];
+    }
+    st.dmin_s = span_s; st.dmax_s = 0u; st.dmin_l = span_l; st.dmax_l = 0u;
 
     for (int o_base = o1; o_base <= o2; ) {
         int rem = o2 - o_base + 1;
-        int nb = (rem > 64) ? 64 : rem;
+        int nb = (rem > 160) ? 160 : rem;
         ST_retcode err_rc = 0;
         {
             double *rp = bmod;
@@ -3838,249 +4224,45 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_ols_3fe_nob
             }
             return -198;
         }
-        int bad = 0;
-        {
-            __m256d macc = _mm256_setzero_pd();
-            int k = 0;
-            for (; k + 4 <= nb; k += 4) {
-                __m256d v0 = _mm256_load_pd(&bf0[k]);
-                __m256d vs = _mm256_load_pd(&bfs[k]);
-                __m256d vl = _mm256_load_pd(&bfl[k]);
-                macc = _mm256_or_pd(macc, _mm256_cmp_pd(v0, vmv, _CMP_NLT_UQ));
-                macc = _mm256_or_pd(macc, _mm256_cmp_pd(vs, vmv, _CMP_NLT_UQ));
-                macc = _mm256_or_pd(macc, _mm256_cmp_pd(vl, vmv, _CMP_NLT_UQ));
-
-                __m256d d0 = _mm256_sub_pd(v0, vfb0);
-                __m256d ok0 = _mm256_and_pd(_mm256_cmp_pd(d0, vzero, _CMP_GE_OQ), _mm256_cmp_pd(d0, vmax_i32, _CMP_LT_OQ));
-                __m128i ci0 = _mm256_cvttpd_epi32(d0);
-                ok0 = _mm256_and_pd(ok0, _mm256_cmp_pd(d0, _mm256_cvtepi32_pd(ci0), _CMP_EQ_OQ));
-
-                __m256d ds = _mm256_sub_pd(vs, vfbs);
-                __m256d oks = _mm256_and_pd(_mm256_cmp_pd(ds, vzero, _CMP_GE_OQ), _mm256_cmp_pd(ds, vcaps, _CMP_LT_OQ));
-                __m128i cis = _mm256_cvttpd_epi32(ds);
-                oks = _mm256_and_pd(oks, _mm256_cmp_pd(ds, _mm256_cvtepi32_pd(cis), _CMP_EQ_OQ));
-
-                __m256d dl = _mm256_sub_pd(vl, vfbl);
-                __m256d okl = _mm256_and_pd(_mm256_cmp_pd(dl, vzero, _CMP_GE_OQ), _mm256_cmp_pd(dl, vcapl, _CMP_LT_OQ));
-                __m128i cil = _mm256_cvttpd_epi32(dl);
-                okl = _mm256_and_pd(okl, _mm256_cmp_pd(dl, _mm256_cvtepi32_pd(cil), _CMP_EQ_OQ));
-
-                if (RF_UNLIKELY(_mm256_movemask_pd(_mm256_and_pd(_mm256_and_pd(ok0, oks), okl)) != 0xF)) {
-                    bad = 1; break;
-                }
-                _mm_store_si128((__m128i *)(b_c0 + k), ci0);
-                _mm_store_si128((__m128i *)(b_cs + k), cis);
-                _mm_store_si128((__m128i *)(b_cl + k), cil);
-                _mm_storeu_si128((__m128i *)(fu0 + c + k), ci0);
-                _mm_storeu_si128((__m128i *)(fu_s + c + k), cis);
-                _mm_storeu_si128((__m128i *)(fu_l + c + k), cil);
-                vmin_s = _mm_min_epu32(vmin_s, cis);
-                vmax_s = _mm_max_epu32(vmax_s, cis);
-                vmin_l = _mm_min_epu32(vmin_l, cil);
-                vmax_l = _mm_max_epu32(vmax_l, cil);
-                cnt_s[(uint32_t)_mm_cvtsi128_si32(cis)]++;
-                cnt_s[(uint32_t)_mm_extract_epi32(cis, 1)]++;
-                cnt_s[(uint32_t)_mm_extract_epi32(cis, 2)]++;
-                cnt_s[(uint32_t)_mm_extract_epi32(cis, 3)]++;
-                uint32_t cl0 = (uint32_t)_mm_cvtsi128_si32(cil);
-                if (RF_LIKELY(_mm_movemask_epi8(_mm_cmpeq_epi32(cil, _mm_add_epi32(_mm_set1_epi32((int)cl0), v_ramp4))) == 0xFFFF)) {
-                    __m128i vc = _mm_loadu_si128((const __m128i *)(cnt_l + cl0));
-                    _mm_storeu_si128((__m128i *)(cnt_l + cl0), _mm_add_epi32(vc, v_one4));
-                } else {
-                    cnt_l[cl0]++;
-                    cnt_l[(uint32_t)_mm_extract_epi32(cil, 1)]++;
-                    cnt_l[(uint32_t)_mm_extract_epi32(cil, 2)]++;
-                    cnt_l[(uint32_t)_mm_extract_epi32(cil, 3)]++;
-                }
-            }
-            if (!bad) {
-                for (; k < nb; k++) {
-                    double v0 = bf0[k], vs = bfs[k], vl = bfl[k];
-                    double d0 = v0 - fb0, ds = vs - fb_s, dl = vl - fb_l;
-                    if (v0 >= mv || vs >= mv || vl >= mv || isnan(v0) || isnan(vs) || isnan(vl)
-                        || !(d0 >= 0.0 && d0 < 4294967294.0) || !(ds >= 0.0 && ds < (double)span_s) || !(dl >= 0.0 && dl < (double)span_l)) {
-                        bad = 1; break;
-                    }
-                    uint32_t c0i = (uint32_t)d0, csi = (uint32_t)ds, cli = (uint32_t)dl;
-                    if ((double)c0i != d0 || (double)csi != ds || (double)cli != dl) { bad = 1; break; }
-                    b_c0[k] = c0i; b_cs[k] = csi; b_cl[k] = cli;
-                    fu0[c + k] = c0i; fu_s[c + k] = csi; fu_l[c + k] = cli;
-                    cnt_s[csi]++; cnt_l[cli]++;
-                    if (csi < dmin_s) dmin_s = csi;
-                    if (csi > dmax_s) dmax_s = csi;
-                    if (cli < dmin_l) dmin_l = cli;
-                    if (cli > dmax_l) dmax_l = cli;
-                }
-                int tot_dbl = nb * 2, i = 0;
-                __m256d macc1 = _mm256_setzero_pd(), macc2 = _mm256_setzero_pd(), macc3 = _mm256_setzero_pd();
-                for (; i + 16 <= tot_dbl; i += 16) {
-                    macc  = _mm256_or_pd(macc,  _mm256_cmp_pd(_mm256_loadu_pd(bmod + i), vmv, _CMP_NLT_UQ));
-                    macc1 = _mm256_or_pd(macc1, _mm256_cmp_pd(_mm256_loadu_pd(bmod + i + 4), vmv, _CMP_NLT_UQ));
-                    macc2 = _mm256_or_pd(macc2, _mm256_cmp_pd(_mm256_loadu_pd(bmod + i + 8), vmv, _CMP_NLT_UQ));
-                    macc3 = _mm256_or_pd(macc3, _mm256_cmp_pd(_mm256_loadu_pd(bmod + i + 12), vmv, _CMP_NLT_UQ));
-                }
-                macc = _mm256_or_pd(_mm256_or_pd(macc, macc1), _mm256_or_pd(macc2, macc3));
-                for (; i + 4 <= tot_dbl; i += 4) {
-                    macc = _mm256_or_pd(macc, _mm256_cmp_pd(_mm256_loadu_pd(bmod + i), vmv, _CMP_NLT_UQ));
-                }
-                for (; i < tot_dbl; i++) bad |= (bmod[i] >= mv || isnan(bmod[i]));
-                bad |= (_mm256_movemask_pd(macc) != 0);
-            }
+        if (RF_UNLIKELY(rf_stream_3fe_r2_val_center_avx2(
+            nb, want_gram, mv,
+            bf0, fb0, fu0 + st.c,
+            bfs, fb_s, span_s, fu_s + st.c,
+            bfl, fb_l, span_l, fu_l + st.c,
+            c0_in, bmod, want_gram ? NULL : (model_out + (size_t)st.c * 2u),
+            b_c0, b_cs, b_cl, cnt_s, cnt_l, &st) != 0)) {
+            *fault_out = 1; return 0;
         }
-        if (RF_UNLIKELY(bad)) { *fault_out = 1; return 0; }
-
-        const double * restrict zp = bmod;
-        double * restrict dp = gd2;
-        if (want_gram) {
-            __m256d vw_4 = _mm256_setzero_pd(), vr_4 = _mm256_setzero_pd();
-            __m256d vd_4 = _mm256_setzero_pd(), v2_4 = _mm256_setzero_pd(), vg01_4 = _mm256_setzero_pd();
-            int k = 0;
-            for (; k + 2 <= nb; k += 2, zp += 4, dp += 4) {
-                __m256d z = _mm256_loadu_pd(zp);
-                vw_4 = _mm256_add_pd(vw_4, z);
-                vr_4 = _mm256_fmadd_pd(z, z, vr_4);
-                __m256d d = _mm256_sub_pd(z, vc0_r2_4);
-                vd_4 = _mm256_add_pd(vd_4, d);
-                v2_4 = _mm256_fmadd_pd(d, d, v2_4);
-                vg01_4 = _mm256_fmadd_pd(d, _mm256_permute_pd(d, 0x5), vg01_4);
-                _mm256_store_pd(dp, d);
-            }
-            if (nb >= 2) {
-                vw_2 = _mm_add_pd(vw_2, _mm_add_pd(_mm256_castpd256_pd128(vw_4), _mm256_extractf128_pd(vw_4, 1)));
-                vr_2 = _mm_add_pd(vr_2, _mm_add_pd(_mm256_castpd256_pd128(vr_4), _mm256_extractf128_pd(vr_4, 1)));
-                vd_2 = _mm_add_pd(vd_2, _mm_add_pd(_mm256_castpd256_pd128(vd_4), _mm256_extractf128_pd(vd_4, 1)));
-                __m128d f2_2 = _mm_add_pd(_mm256_castpd256_pd128(v2_4), _mm256_extractf128_pd(v2_4, 1));
-                v2_2 = _mm_add_pd(v2_2, f2_2);
-                vgdiag_2 = _mm_add_pd(vgdiag_2, f2_2);
-                g01_2 += _mm_cvtsd_f64(_mm_add_pd(_mm256_castpd256_pd128(vg01_4), _mm256_extractf128_pd(vg01_4, 1)));
-            }
-            for (; k < nb; k++, zp += 2, dp += 2) {
-                __m128d z = _mm_loadu_pd(zp);
-                vw_2 = _mm_add_pd(vw_2, z);
-                vr_2 = _mm_fmadd_pd(z, z, vr_2);
-                __m128d d = _mm_sub_pd(z, vc0_r2);
-                vd_2 = _mm_add_pd(vd_2, d);
-                v2_2 = _mm_fmadd_pd(d, d, v2_2);
-                vgdiag_2 = _mm_fmadd_pd(d, d, vgdiag_2);
-                double d0 = _mm_cvtsd_f64(d);
-                double d1 = _mm_cvtsd_f64(_mm_unpackhi_pd(d, d));
-                g01_2 += d0 * d1;
-                _mm_store_pd(dp, d);
-            }
-        } else {
-            double * restrict mo = model_out + (size_t)c * 2u;
-            __m256d vw_4 = _mm256_setzero_pd(), vr_4 = _mm256_setzero_pd();
-            __m256d vd_4 = _mm256_setzero_pd(), v2_4 = _mm256_setzero_pd();
-            int k = 0;
-            for (; k + 2 <= nb; k += 2, zp += 4, dp += 4, mo += 4) {
-                __m256d z = _mm256_loadu_pd(zp);
-                vw_4 = _mm256_add_pd(vw_4, z);
-                vr_4 = _mm256_fmadd_pd(z, z, vr_4);
-                __m256d d = _mm256_sub_pd(z, vc0_r2_4);
-                vd_4 = _mm256_add_pd(vd_4, d);
-                v2_4 = _mm256_fmadd_pd(d, d, v2_4);
-                _mm256_store_pd(dp, d);
-                _mm256_storeu_pd(mo, d);
-            }
-            if (nb >= 2) {
-                vw_2 = _mm_add_pd(vw_2, _mm_add_pd(_mm256_castpd256_pd128(vw_4), _mm256_extractf128_pd(vw_4, 1)));
-                vr_2 = _mm_add_pd(vr_2, _mm_add_pd(_mm256_castpd256_pd128(vr_4), _mm256_extractf128_pd(vr_4, 1)));
-                vd_2 = _mm_add_pd(vd_2, _mm_add_pd(_mm256_castpd256_pd128(vd_4), _mm256_extractf128_pd(vd_4, 1)));
-                v2_2 = _mm_add_pd(v2_2, _mm_add_pd(_mm256_castpd256_pd128(v2_4), _mm256_extractf128_pd(v2_4, 1)));
-            }
-            for (; k < nb; k++, zp += 2, dp += 2, mo += 2) {
-                __m128d z = _mm_loadu_pd(zp);
-                vw_2 = _mm_add_pd(vw_2, z);
-                vr_2 = _mm_fmadd_pd(z, z, vr_2);
-                __m128d d = _mm_sub_pd(z, vc0_r2);
-                vd_2 = _mm_add_pd(vd_2, d);
-                v2_2 = _mm_fmadd_pd(d, d, v2_2);
-                _mm_store_pd(dp, d);
-                _mm_storeu_pd(mo, d);
-            }
-        }
-        if (RF_UNLIKELY(!have_seg)) {
-            have_seg = 1; first_fe0 = (uint64_t)b_c0[0]; seg_fe0 = first_fe0; seg_start_c = c;
-        }
-        for (int k = 0; k < nb; k++) {
-            uint64_t code0 = (uint64_t)b_c0[k];
-            uint32_t cs = b_cs[k], cl = b_cl[k];
-            if (RF_UNLIKELY(code0 != seg_fe0)) {
-                if (RF_UNLIKELY(code0 < seg_fe0)) {
-                    *fault_out = 1; return 0;
-                }
-                if (RF_UNLIKELY(code0 > seg_fe0 + 1ULL)) non_dense0 = 1;
-                if (RF_UNLIKELY(rf_stream_3fe_finish_seg_r2_avx2(
-                    seg_start_c, seg_k, drop_singletons, want_gram, vc0_r2, ss_2, seg_d2, seg_cs, seg_cl,
-                    b_cl + k, nb - k, fu_s, fu_l, &b1g00_2, &b1g01_2, &b1g11_2, &vb1sq_2, rhs_s, rhs_l) != 0)) {
-                    *fault_out = 1; return 0;
-                }
-                g0++; seg_fe0 = code0; seg_start_c = c; seg_k = 0;
-                ss_2 = _mm_setzero_pd();
-            }
-            last_fe0 = code0;
-            __m128d dr = _mm_load_pd(gd2 + (size_t)k * 2u);
-            ss_2 = _mm_add_pd(ss_2, dr);
-            if (RF_LIKELY(seg_k < 64ULL)) {
-                seg_cs[seg_k] = (uint8_t)cs;
-                seg_cl[seg_k] = cl;
-                _mm_store_pd(seg_d2 + (size_t)seg_k * 2u, dr);
-            } else {
-                if (RF_UNLIKELY(seg_k == 64ULL)) {
-                    for (int p = 0; p < 64; p++) {
-                        double * restrict rs = rhs_s + (size_t)seg_cs[p] * 2u;
-                        double * restrict rl = rhs_l + (size_t)seg_cl[p] * 2u;
-                        __m128d x = _mm_load_pd(seg_d2 + (size_t)p * 2u);
-                        _mm_storeu_pd(rs, _mm_add_pd(_mm_loadu_pd(rs), x));
-                        _mm_storeu_pd(rl, _mm_add_pd(_mm_loadu_pd(rl), x));
-                    }
-                }
-                double * restrict rs = rhs_s + (size_t)cs * 2u;
-                double * restrict rl = rhs_l + (size_t)cl * 2u;
-                _mm_storeu_pd(rs, _mm_add_pd(_mm_loadu_pd(rs), dr));
-                _mm_storeu_pd(rl, _mm_add_pd(_mm_loadu_pd(rl), dr));
-            }
-            seg_k++; c++;
+        if (RF_UNLIKELY(rf_stream_3fe_r2_seg_blk_avx2(
+            nb, drop_singletons, want_gram,
+            b_c0, b_cs, b_cl, bmod, c0_in,
+            fu_s, fu_l, seg_d2, seg_cs, seg_cl,
+            rhs_s, rhs_l, &st) != 0)) {
+            *fault_out = 1; return 0;
         }
         o_base += nb;
     }
-    if (have_seg) {
-        if (RF_UNLIKELY(rf_stream_3fe_finish_seg_r2_avx2(
-            seg_start_c, seg_k, drop_singletons, want_gram, vc0_r2, ss_2, seg_d2, seg_cs, seg_cl,
-            NULL, 0, fu_s, fu_l, &b1g00_2, &b1g01_2, &b1g11_2, &vb1sq_2, rhs_s, rhs_l) != 0)) {
+    if (st.have_seg && st.seg_k > 0ULL) {
+        if (RF_UNLIKELY(rf_stream_3fe_finish_seg_r2_avx2_cold(
+            st.seg_start_c, st.seg_k, drop_singletons, want_gram, c0_in, st.ss, seg_d2, seg_cs, seg_cl,
+            NULL, 0, fu_s, fu_l, st.b1_gram, st.b1sq, rhs_s, rhs_l) != 0)) {
             *fault_out = 1; return 0;
         }
-        g0++;
+        st.g0++;
     }
-    _mm_storeu_pd(wsum, vw_2);
-    _mm_storeu_pd(sum_d, vd_2);
-    _mm_storeu_pd(sum_d2, v2_2);
-    _mm_storeu_pd(sum_raw2, vr_2);
-    _mm_storeu_pd(b1sq, vb1sq_2);
+    wsum[0] = st.wsum[0]; wsum[1] = st.wsum[1];
+    sum_d[0] = st.sum_d[0]; sum_d[1] = st.sum_d[1];
+    sum_d2[0] = st.sum_d2[0]; sum_d2[1] = st.sum_d2[1];
+    sum_raw2[0] = st.sum_raw2[0]; sum_raw2[1] = st.sum_raw2[1];
+    b1sq[0] = st.b1sq[0]; b1sq[1] = st.b1sq[1];
     if (want_gram) {
-        double gd_tmp[2];
-        _mm_storeu_pd(gd_tmp, vgdiag_2);
-        g_xx[0] = gd_tmp[0]; g_xx[1] = g01_2; g_xx[3] = gd_tmp[1];
-        b1_gram[0] = b1g00_2; b1_gram[1] = b1g01_2; b1_gram[3] = b1g11_2;
+        g_xx[0] = st.g_xx[0]; g_xx[1] = st.g_xx[1]; g_xx[3] = st.g_xx[3];
+        b1_gram[0] = st.b1_gram[0]; b1_gram[1] = st.b1_gram[1]; b1_gram[3] = st.b1_gram[3];
     }
-    {
-        uint32_t ts[4], tx[4];
-        _mm_storeu_si128((__m128i *)ts, vmin_s);
-        _mm_storeu_si128((__m128i *)tx, vmax_s);
-        for (int t = 0; t < 4; t++) {
-            if (ts[t] < dmin_s) dmin_s = ts[t];
-            if (tx[t] > dmax_s) dmax_s = tx[t];
-        }
-        _mm_storeu_si128((__m128i *)ts, vmin_l);
-        _mm_storeu_si128((__m128i *)tx, vmax_l);
-        for (int t = 0; t < 4; t++) {
-            if (ts[t] < dmin_l) dmin_l = ts[t];
-            if (tx[t] > dmax_l) dmax_l = tx[t];
-        }
-    }
-    minmax_s[0] = dmin_s; minmax_s[1] = dmax_s;
-    minmax_l[0] = dmin_l; minmax_l[1] = dmax_l;
-    *n_obs_out = c; *g0_out = g0; *first_fe0_out = first_fe0; *last_fe0_out = last_fe0; *non_dense0_out = non_dense0;
+    minmax_s[0] = st.dmin_s; minmax_s[1] = st.dmax_s;
+    minmax_l[0] = st.dmin_l; minmax_l[1] = st.dmax_l;
+    *n_obs_out = st.c; *g0_out = st.g0; *first_fe0_out = st.first_fe0;
+    *last_fe0_out = st.last_fe0; *non_dense0_out = st.non_dense0;
     return 0;
 }
 
@@ -4572,6 +4754,8 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r6_
 ) {
     _mm_storeu_si128((__m128i *)(b_cl + nb), _mm_setzero_si128());
     _mm_storeu_si128((__m128i *)(b_cl + nb + 4), _mm_setzero_si128());
+    _mm_storeu_si128((__m128i *)(b_cl + nb + 8), _mm_setzero_si128());
+    _mm_storeu_si128((__m128i *)(b_cl + nb + 12), _mm_setzero_si128());
     const __m256d vzero = _mm256_setzero_pd();
     const __m256d vinv10 = _mm256_set1_pd(0.1);
     const __m256d vk10 = _mm256_set1_pd(10.0);
@@ -4614,7 +4798,7 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r6_
                 const uint32_t * restrict cs_p = b_cs + k;
                 const uint32_t * restrict cl_p = b_cl + k;
                 for (int p = 0; p < 10; p++) {
-                    _mm_prefetch((const char *)(rhs_l + (size_t)cl_p[p + 8] * 8u), _MM_HINT_T0);
+                    _mm_prefetch((const char *)(rhs_l + (size_t)cl_p[p + 16] * 8u), _MM_HINT_T0);
                     double * restrict rs = rhs_s + (size_t)cs_p[p] * 8u;
                     double * restrict rl = rhs_l + (size_t)cl_p[p] * 8u;
                     const double * restrict dp = dp0 + (size_t)p * 12u;
@@ -4662,9 +4846,11 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r6_
                 }
                 d_src = seg_d; cs_src = seg_cs32; cl_src = seg_cl;
             }
-            if (RF_UNLIKELY(rf_stream_3fe_finish_seg_avx2(
+            _mm256_store_pd(st->ss, ss0);
+            _mm256_store_pd(st->ss + 4, ss1);
+            if (RF_UNLIKELY(rf_stream_3fe_finish_seg_avx2_cold(
                 seg_start_c, seg_k, drop_singletons, 0, 6, 8, c0p,
-                ss0, ss1, vzero, d_src, cs_src, cl_src,
+                st->ss, d_src, cs_src, cl_src,
                 fu_s, fu_l, b1g_pad, b1sq_p, rhs_s, rhs_l) != 0)) {
                 return 1;
             }
@@ -4772,9 +4958,12 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_gen
                 }
                 d_src = seg_d; cs_src = seg_cs32; cl_src = seg_cl;
             }
-            if (RF_UNLIKELY(rf_stream_3fe_finish_seg_avx2(
+            _mm256_store_pd(st->ss, ss0);
+            if (r > 4) _mm256_store_pd(st->ss + 4, ss1);
+            if (r > 8) _mm256_store_pd(st->ss + 8, ss2);
+            if (RF_UNLIKELY(rf_stream_3fe_finish_seg_avx2_cold(
                 seg_start_c, seg_k, drop_singletons, want_gram, r, r_pad, c0p,
-                ss0, ss1, ss2, d_src, cs_src, cl_src,
+                st->ss, d_src, cs_src, cl_src,
                 fu_s, fu_l, b1g_pad, b1sq_p, rhs_s, rhs_l) != 0)) {
                 return 1;
             }
@@ -4956,7 +5145,7 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_ols_3fe_nob
     }
 
     RF_ALIGN32 double bf0[100], bfs[100], bfl[100], bmod[100 * 12 + 12];
-    RF_ALIGN32 uint32_t b_c0[100], b_cs[100], b_cl[108];
+    RF_ALIGN32 uint32_t b_c0[100], b_cs[100], b_cl[120];
     RF_ALIGN32 double gd_buf[100 * 12];
     RF_ALIGN32 double seg_d[100 * 12];
     uint8_t seg_cs[100];

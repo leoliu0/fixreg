@@ -406,7 +406,7 @@ pub(crate) fn pcg_with_residual(
     'restart: loop {
         // r = rhs - S x, z = M^-1 r, p = z, rho = r'z.
         let mut x_col_nz = vec![false; w];
-        let x_nonzero = if w <= 1 || pool.threads() > 1 {
+        let x_nonzero = if w <= 1 {
             let nz = if n <= CHUNK || pool.threads() <= 1 {
                 x.iter().any(|v| *v != 0.0)
             } else {
@@ -416,6 +416,33 @@ pub(crate) fn pcg_with_residual(
                 x_col_nz.fill(true);
             }
             nz
+        } else if pool.threads() > 1 && n > CHUNK * w {
+            let parts: Vec<Vec<bool>> = pool.install(|| {
+                x.par_chunks(CHUNK * w)
+                    .map(|chunk| {
+                        let mut loc = vec![false; w];
+                        let mut rem = w;
+                        for row in chunk.chunks_exact(w) {
+                            for j in 0..w {
+                                if !loc[j] && row[j] != 0.0 {
+                                    loc[j] = true;
+                                    rem -= 1;
+                                    if rem == 0 {
+                                        return loc;
+                                    }
+                                }
+                            }
+                        }
+                        loc
+                    })
+                    .collect()
+            });
+            for loc in parts {
+                for j in 0..w {
+                    x_col_nz[j] |= loc[j];
+                }
+            }
+            x_col_nz.iter().any(|&v| v)
         } else {
             let mut rem = w;
             for row in x.chunks_exact(w) {

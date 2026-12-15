@@ -3677,7 +3677,7 @@ unsafe fn run_panel_same_part_k10_avx512<const R: usize, S: NodeSink<R>, U: UfSi
                 b &= b - 1;
                 vr = _mm_add_pd(vr, _mm_loadu_pd(dptr.add(t * 2)));
             }
-            vr = _mm_fnmadd_pd(_mm_set1_pd(mp), vsm, vr);
+            vr = _mm_sub_pd(vr, _mm_mul_pd(_mm_set1_pd(mp), vsm));
             _mm_storeu_pd(rhs_p.add(p).cast::<f64>(), vr);
             *ord1_p.add(p) = (*u1_id.get_unchecked(p), p as u8);
             *ord2_p.add(p) = (*u2_id.get_unchecked(p), p as u8);
@@ -3814,7 +3814,7 @@ unsafe fn run_panel_same_part_k10_avx2<const R: usize, S: NodeSink<R>, U: UfSink
                 b &= b - 1;
                 vr = _mm_add_pd(vr, _mm_loadu_pd(dptr.add(t * 2)));
             }
-            vr = _mm_fnmadd_pd(_mm_set1_pd(mp), vsm, vr);
+            vr = _mm_sub_pd(vr, _mm_mul_pd(_mm_set1_pd(mp), vsm));
             _mm_storeu_pd(rhs_p.add(p).cast::<f64>(), vr);
             *ord1_p.add(p) = (*u1_id.get_unchecked(p), p as u8);
             *ord2_p.add(p) = (*u2_id.get_unchecked(p), p as u8);
@@ -5332,7 +5332,7 @@ unsafe fn single_split_rhs_k10_avx512<const R: usize>(
     unsafe {
         let mk0 = (1u32 << split) - 1;
         let sum0 = subset_sum_k10_r2_avx512(mk0, d0, d1, d2);
-        let vr0 = _mm_fnmadd_pd(_mm_set1_pd(*M_K10_LUT.get_unchecked(split)), vmean, sum0);
+        let vr0 = _mm_sub_pd(sum0, _mm_mul_pd(_mm_set1_pd(*M_K10_LUT.get_unchecked(split)), vmean));
         let vr1 = _mm_sub_pd(_mm_setzero_pd(), vr0);
         _mm_storeu_pd(r0.as_mut_ptr(), vr0);
         _mm_storeu_pd(r1.as_mut_ptr(), vr1);
@@ -5362,11 +5362,9 @@ unsafe fn sort_u64_small_ptr(p: *mut u64, n: usize) {
 unsafe fn subset_sum_k10_r2_avx2(mask: u32, dptr: *const f64) -> std::arch::x86_64::__m128d {
     use std::arch::x86_64::*;
     let mut b = mask;
-    let t0 = b.trailing_zeros() as usize;
-    b &= b - 1;
     // SAFETY: caller guarantees `mask != 0` with bits in `0..10` and `dptr` covers 20 `f64`s.
     unsafe {
-        let mut vr = _mm_loadu_pd(dptr.add(t0 * 2));
+        let mut vr = _mm_setzero_pd();
         while b != 0 {
             let t = b.trailing_zeros() as usize;
             b &= b - 1;
@@ -5880,22 +5878,14 @@ unsafe fn run_panel_fast10_chunk_avx512<const R: usize, const HAS_L2: bool, S: N
                 let d1 = std::arch::x86_64::_mm512_load_pd(dptr.add(8));
                 let d2 = std::arch::x86_64::_mm256_load_pd(dptr.add(16));
                 let vmean = std::arch::x86_64::_mm_set_pd(m1, m0);
-                let vsum = std::arch::x86_64::_mm_set_pd(s1, s0);
 
                 if h1 >= 2 {
-                    let mut vr_rem = vsum;
                     for p in 0..h1 {
-                        let vr = if p + 1 < h1 {
-                            let v = subset_sum_k10_r2_avx512(*u1_mask.get_unchecked(p), d0, d1, d2);
-                            vr_rem = std::arch::x86_64::_mm_sub_pd(vr_rem, v);
-                            v
-                        } else {
-                            vr_rem
-                        };
+                        let vr = subset_sum_k10_r2_avx512(*u1_mask.get_unchecked(p), d0, d1, d2);
                         let mp = *M_K10_LUT.get_unchecked(usize::from(*u1_cnt.get_unchecked(p)));
                         std::arch::x86_64::_mm_storeu_pd(
                             rhs1.get_unchecked_mut(p).as_mut_ptr(),
-                            std::arch::x86_64::_mm_fnmadd_pd(std::arch::x86_64::_mm_set1_pd(mp), vmean, vr),
+                            std::arch::x86_64::_mm_sub_pd(vr, std::arch::x86_64::_mm_mul_pd(std::arch::x86_64::_mm_set1_pd(mp), vmean)),
                         );
                     }
                 }
@@ -5980,19 +5970,12 @@ unsafe fn run_panel_fast10_chunk_avx512<const R: usize, const HAS_L2: bool, S: N
                         }
                     }
                     if HAS_L2 && h2 >= 2 {
-                        let mut vr_rem = vsum;
                         for q in 0..h2 {
-                            let vr = if q + 1 < h2 {
-                                let v = subset_sum_k10_r2_avx512(*u2_mask.get_unchecked(q), d0, d1, d2);
-                                vr_rem = std::arch::x86_64::_mm_sub_pd(vr_rem, v);
-                                v
-                            } else {
-                                vr_rem
-                            };
+                            let vr = subset_sum_k10_r2_avx512(*u2_mask.get_unchecked(q), d0, d1, d2);
                             let mq = *M_K10_LUT.get_unchecked(usize::from(*u2_cnt.get_unchecked(q)));
                             std::arch::x86_64::_mm_storeu_pd(
                                 rhs2.get_unchecked_mut(q).as_mut_ptr(),
-                                std::arch::x86_64::_mm_fnmadd_pd(std::arch::x86_64::_mm_set1_pd(mq), vmean, vr),
+                                std::arch::x86_64::_mm_sub_pd(vr, std::arch::x86_64::_mm_mul_pd(std::arch::x86_64::_mm_set1_pd(mq), vmean)),
                             );
                         }
                         for p in 0..h2 {
@@ -6261,6 +6244,471 @@ unsafe fn run_panel_fast10_chunk_avx512<const R: usize, const HAS_L2: bool, S: N
 }
 
 #[cfg(target_arch = "x86_64")]
+struct Fast10MultiCtx {
+    fu_l1_ptr: *const u32,
+    fl2_ptr: *const u32,
+    map_l1_ptr: *const u32,
+    map_l1_len: usize,
+    ml2_ptr: *const u32,
+    ml2_len: usize,
+    model_ptr: *const f64,
+    rhs_s_ptr: *mut f64,
+    g_l1: usize,
+    task_pair_limit: u64,
+    c0_0: f64,
+    c0_1: f64,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[repr(align(32))]
+struct Fast10MultiAcc {
+    tot_d: [f64; 2],
+    tot_r2: [f64; 2],
+    tot_gd: [f64; 2],
+    tot_g01: f64,
+    b1sq_0: f64,
+    b1sq_1: f64,
+    b1g_00: f64,
+    b1g_01: f64,
+    b1g_11: f64,
+    vbal_0: f64,
+    vbal_1: f64,
+    cnt_loc: u64,
+    rp_loc: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_panel_fast10_multi_avx2<const R: usize, const HAS_L2: bool, S: NodeSink<R>, U: UfSink>(
+    ctx: &Fast10MultiCtx,
+    r0: usize,
+    chg1: u32,
+    chg2: u32,
+    multi1: bool,
+    multi2: bool,
+    acc: &mut Fast10MultiAcc,
+    node_sink: &mut S,
+    pair_sink: &mut PanelPairSink<'_>,
+    l1l2_uf: &mut Option<&mut U>,
+) -> bool {
+    use std::arch::x86_64::*;
+
+    debug_assert_eq!(R, 2);
+    let inv_k = INV_K_LUT[10];
+    let fl1_p = unsafe { ctx.fu_l1_ptr.add(r0) };
+    let fl2_ptr = ctx.fl2_ptr;
+    let map_l1_ptr = ctx.map_l1_ptr;
+    let map_l1_len = ctx.map_l1_len;
+    let ml2_ptr = ctx.ml2_ptr;
+    let ml2_len = ctx.ml2_len;
+    let model_ptr = ctx.model_ptr;
+    let rhs_s_ptr = ctx.rhs_s_ptr;
+    let g_l1 = ctx.g_l1;
+    let task_pair_limit = ctx.task_pair_limit;
+    let c0_0 = ctx.c0_0;
+    let c0_1 = ctx.c0_1;
+
+    let mut d_a_buf = par::Align32([0.0f64; 24]);
+    let dptr = d_a_buf.0.as_mut_ptr();
+    let mut u1_id = [0u32; 16];
+    let mut u1_cnt = [0u8; 16];
+    let mut u1_mask = [0u32; 16];
+    let mut u2_id = [0u32; 16];
+    let mut u2_cnt = [0u8; 16];
+    let mut u2_mask = [0u32; 16];
+    let mut ord1 = [0u64; 10];
+    let mut ord2 = [0u64; 10];
+    let mut rhs1 = [[0.0f64; R]; 10];
+    let mut rhs2 = [[0.0f64; R]; 10];
+
+    // SAFETY: caller verified slice bounds up to `r0 + 10` and `rhs_s.len() >= 20`.
+    unsafe {
+        let h1 = if chg1 == 0 {
+            let r_a = *fl1_p as usize;
+            if r_a >= map_l1_len {
+                return false;
+            }
+            *u1_id.get_unchecked_mut(0) = *map_l1_ptr.add(r_a);
+            *u1_cnt.get_unchecked_mut(0) = 10;
+            *u1_mask.get_unchecked_mut(0) = 0x3FFu32;
+            1usize
+        } else if !multi1 {
+            let split1 = chg1.trailing_zeros() as usize + 1;
+            let r_a = *fl1_p as usize;
+            let r_b = *fl1_p.add(split1) as usize;
+            if r_a >= map_l1_len || r_b >= map_l1_len {
+                return false;
+            }
+            let a = *map_l1_ptr.add(r_a);
+            let b = *map_l1_ptr.add(r_b);
+            if a == b {
+                return false;
+            }
+            *u1_id.get_unchecked_mut(0) = a;
+            *u1_id.get_unchecked_mut(1) = b;
+            node_sink.prefetch_l1(a as usize);
+            node_sink.prefetch_l1(b as usize);
+            *u1_cnt.get_unchecked_mut(0) = split1 as u8;
+            *u1_cnt.get_unchecked_mut(1) = (10 - split1) as u8;
+            let m0 = (1u32 << split1) - 1;
+            *u1_mask.get_unchecked_mut(0) = m0;
+            *u1_mask.get_unchecked_mut(1) = 0x3FFu32 ^ m0;
+            2usize
+        } else {
+            let hm = k10_decode_panel_multi_runs_avx2(
+                fl1_p,
+                *fl1_p,
+                chg1,
+                map_l1_ptr,
+                map_l1_len,
+                |u| node_sink.prefetch_l1(u),
+                &mut u1_id,
+                &mut u1_cnt,
+                &mut u1_mask,
+            );
+            if hm == usize::MAX {
+                return false;
+            }
+            hm
+        };
+        let h2 = if !HAS_L2 {
+            0usize
+        } else if chg2 == 0 {
+            let fl2_p = fl2_ptr.add(r0);
+            let r_a = *fl2_p as usize;
+            if r_a >= ml2_len {
+                return false;
+            }
+            *u2_id.get_unchecked_mut(0) = *ml2_ptr.add(r_a);
+            *u2_cnt.get_unchecked_mut(0) = 10;
+            *u2_mask.get_unchecked_mut(0) = 0x3FFu32;
+            1usize
+        } else if !multi2 {
+            let fl2_p = fl2_ptr.add(r0);
+            let split2 = chg2.trailing_zeros() as usize + 1;
+            let r_a = *fl2_p as usize;
+            let r_b = *fl2_p.add(split2) as usize;
+            if r_a >= ml2_len || r_b >= ml2_len {
+                return false;
+            }
+            let a = *ml2_ptr.add(r_a);
+            let b = *ml2_ptr.add(r_b);
+            if a == b {
+                return false;
+            }
+            *u2_id.get_unchecked_mut(0) = a;
+            *u2_id.get_unchecked_mut(1) = b;
+            node_sink.prefetch_l2(a as usize);
+            node_sink.prefetch_l2(b as usize);
+            *u2_cnt.get_unchecked_mut(0) = split2 as u8;
+            *u2_cnt.get_unchecked_mut(1) = (10 - split2) as u8;
+            let m0 = (1u32 << split2) - 1;
+            *u2_mask.get_unchecked_mut(0) = m0;
+            *u2_mask.get_unchecked_mut(1) = 0x3FFu32 ^ m0;
+            2usize
+        } else {
+            let fl2_p = fl2_ptr.add(r0);
+            let hm = k10_decode_panel_multi_runs_avx2(
+                fl2_p,
+                *fl2_p,
+                chg2,
+                ml2_ptr,
+                ml2_len,
+                |u| node_sink.prefetch_l2(u),
+                &mut u2_id,
+                &mut u2_cnt,
+                &mut u2_mask,
+            );
+            if hm == usize::MAX {
+                return false;
+            }
+            hm
+        };
+
+        let p1_cnt = h1.saturating_sub(1) * h1 / 2;
+        let p2_cnt = if HAS_L2 { h2.saturating_sub(1) * h2 / 2 } else { 0 };
+        let px_cnt = if HAS_L2 && h1 >= 2 && h2 >= 2 { h1 * h2 } else { 0 };
+        let add_pairs = (p1_cnt + p2_cnt + px_cnt) as u64;
+        if acc.rp_loc + add_pairs > task_pair_limit {
+            return false;
+        }
+
+        let mut room_ok = true;
+        if h1 >= 2 {
+            let need_p1 = p1_cnt + px_cnt;
+            for p in 0..h1 {
+                let u = *u1_id.get_unchecked(p);
+                let uu = u as usize;
+                if !node_sink.fast10_room_l1(uu, h1) || !pair_sink.has_room_l1(uu, need_p1) {
+                    room_ok = false;
+                    break;
+                }
+                *ord1.get_unchecked_mut(p) = (u64::from(u) << 32) | (u64::from(*u1_cnt.get_unchecked(p)) << 8) | (p as u64);
+            }
+            if room_ok {
+                sort_u64_small_ptr(ord1.as_mut_ptr(), h1);
+                for p in 1..h1 {
+                    if (*ord1.get_unchecked(p) >> 32) == (*ord1.get_unchecked(p - 1) >> 32) {
+                        room_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if room_ok && HAS_L2 && h2 >= 2 {
+            for q in 0..h2 {
+                let u = *u2_id.get_unchecked(q);
+                let uu = u as usize;
+                if !node_sink.fast10_room_l2(uu, h2) || !pair_sink.has_room_l2_node(uu, p2_cnt) {
+                    room_ok = false;
+                    break;
+                }
+                *ord2.get_unchecked_mut(q) = (u64::from(u) << 32) | (u64::from(*u2_cnt.get_unchecked(q)) << 8) | (q as u64);
+            }
+            if room_ok {
+                sort_u64_small_ptr(ord2.as_mut_ptr(), h2);
+                for q in 1..h2 {
+                    if (*ord2.get_unchecked(q) >> 32) == (*ord2.get_unchecked(q - 1) >> 32) {
+                        room_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !room_ok {
+            return false;
+        }
+
+        let same_part = if HAS_L2 && h1 == h2 {
+            let mut diff = 0u32;
+            for idx in 0..h1 {
+                diff |= *u1_mask.get_unchecked(idx) ^ *u2_mask.get_unchecked(idx);
+            }
+            diff == 0
+        } else {
+            false
+        };
+        if HAS_L2 {
+            if let Some(uf) = l1l2_uf.as_deref_mut() {
+                if !uf.is_done() {
+                    let mut uf_ok = true;
+                    if same_part {
+                        for p in 0..h1 {
+                            if !uf.try_union_edge_nocall(*u1_id.get_unchecked(p) as usize, *u2_id.get_unchecked(p) as usize) {
+                                uf_ok = false;
+                                break;
+                            }
+                        }
+                    } else if h1 == 1 {
+                        let u1_0 = *u1_id.get_unchecked(0) as usize;
+                        for q in 0..h2 {
+                            if !uf.try_union_edge_nocall(u1_0, *u2_id.get_unchecked(q) as usize) {
+                                uf_ok = false;
+                                break;
+                            }
+                        }
+                    } else if h2 == 1 {
+                        let u2_0 = *u2_id.get_unchecked(0) as usize;
+                        for p in 0..h1 {
+                            if !uf.try_union_edge_nocall(*u1_id.get_unchecked(p) as usize, u2_0) {
+                                uf_ok = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        'uf_scan: for p in 0..h1 {
+                            let m1p = *u1_mask.get_unchecked(p);
+                            let u1p = *u1_id.get_unchecked(p) as usize;
+                            for q in 0..h2 {
+                                if (m1p & *u2_mask.get_unchecked(q)) != 0
+                                    && !uf.try_union_edge_nocall(u1p, *u2_id.get_unchecked(q) as usize)
+                                {
+                                    uf_ok = false;
+                                    break 'uf_scan;
+                                }
+                            }
+                        }
+                    }
+                    if !uf_ok {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        let vc0_2 = _mm_set_pd(c0_1, c0_0);
+        let vc0_4 = _mm256_set_m128d(vc0_2, vc0_2);
+        let mptr = model_ptr.add(r0 * 2);
+        let mut vs = _mm256_setzero_pd();
+        let mut vgdiag = _mm256_setzero_pd();
+        let mut vg01 = _mm256_setzero_pd();
+        let mut vsr2 = _mm256_setzero_pd();
+        let mut t = 0usize;
+        while t < 10 {
+            let vz = _mm256_loadu_pd(mptr.add(t * 2));
+            let vd = _mm256_sub_pd(vz, vc0_4);
+            let rp = rhs_s_ptr.add(t * 2);
+            _mm256_storeu_pd(rp, _mm256_add_pd(_mm256_loadu_pd(rp), vd));
+            _mm256_store_pd(dptr.add(t * 2), vd);
+            vs = _mm256_add_pd(vs, vd);
+            vsr2 = _mm256_fmadd_pd(vz, vz, vsr2);
+            vgdiag = _mm256_fmadd_pd(vd, vd, vgdiag);
+            vg01 = _mm256_fmadd_pd(vd, _mm256_permute_pd::<0b0101>(vd), vg01);
+            t += 2;
+        }
+        let vs_2 = _mm_add_pd(_mm256_castpd256_pd128(vs), _mm256_extractf128_pd::<1>(vs));
+        let vsr2_2 = _mm_add_pd(_mm256_castpd256_pd128(vsr2), _mm256_extractf128_pd::<1>(vsr2));
+        let vgdiag_2 = _mm_add_pd(_mm256_castpd256_pd128(vgdiag), _mm256_extractf128_pd::<1>(vgdiag));
+        _mm_storeu_pd(acc.tot_d.as_mut_ptr(), _mm_add_pd(_mm_loadu_pd(acc.tot_d.as_ptr()), vs_2));
+        _mm_storeu_pd(acc.tot_r2.as_mut_ptr(), _mm_add_pd(_mm_loadu_pd(acc.tot_r2.as_ptr()), vsr2_2));
+        _mm_storeu_pd(acc.tot_gd.as_mut_ptr(), _mm_add_pd(_mm_loadu_pd(acc.tot_gd.as_ptr()), vgdiag_2));
+        acc.tot_g01 += _mm_cvtsd_f64(_mm256_castpd256_pd128(vg01)) + _mm_cvtsd_f64(_mm256_extractf128_pd::<1>(vg01));
+
+        let mut seg_sum = [0.0f64; 2];
+        _mm_storeu_pd(seg_sum.as_mut_ptr(), vs_2);
+        let s0 = seg_sum[0];
+        let s1 = seg_sum[1];
+        let m0 = s0 * inv_k;
+        let m1 = s1 * inv_k;
+        let rb0 = 10.0 * c0_0 + s0;
+        let rb1 = 10.0 * c0_1 + s1;
+        acc.b1sq_0 += (rb0 * rb0) * inv_k;
+        acc.b1sq_1 += (rb1 * rb1) * inv_k;
+        acc.vbal_0 += m0;
+        acc.vbal_1 += m1;
+        acc.b1g_00 += m0 * s0;
+        acc.b1g_01 += m0 * s1;
+        acc.b1g_11 += m1 * s1;
+        acc.cnt_loc += 1;
+        acc.rp_loc += add_pairs;
+
+        let vmean = _mm_set_pd(m1, m0);
+        if h1 >= 2 {
+            for p in 0..h1 {
+                let vr = subset_sum_k10_r2_avx2(*u1_mask.get_unchecked(p), dptr);
+                let mp = *M_K10_LUT.get_unchecked(usize::from(*u1_cnt.get_unchecked(p)));
+                _mm_storeu_pd(
+                    rhs1.get_unchecked_mut(p).as_mut_ptr(),
+                    _mm_sub_pd(vr, _mm_mul_pd(_mm_set1_pd(mp), vmean)),
+                );
+            }
+        }
+        if same_part {
+            for p in 0..h1 {
+                let e1 = *ord1.get_unchecked(p);
+                let u1 = (e1 >> 32) as usize;
+                let cnt1 = ((e1 >> 8) & 0xFF) as usize;
+                let op = (e1 & 0xFF) as usize;
+                let mk = *u1_mask.get_unchecked(op) as u16;
+                let mp = *M_K10_LUT.get_unchecked(cnt1);
+                let diag = *DIAG_K10_LUT.get_unchecked(cnt1);
+                node_sink.push_node_l1_k10_avx2(u1, diag, *rhs1.get_unchecked(op), mk);
+                let mp_inv = mp * inv_k;
+                for q in (p + 1)..h1 {
+                    let eq = *ord1.get_unchecked(q);
+                    let uq = (eq >> 32) as usize;
+                    let mq = *M_K10_LUT.get_unchecked(((eq >> 8) & 0xFF) as usize);
+                    pair_sink.push_l1_unchecked(u1, uq, -mp_inv * mq);
+                }
+                for q in 0..h1 {
+                    let e2 = *ord2.get_unchecked(q);
+                    let u2 = (e2 >> 32) as usize;
+                    let op2 = (e2 & 0xFF) as usize;
+                    let co = if op == op2 { mp } else { 0.0 };
+                    let mq = *M_K10_LUT.get_unchecked(((e2 >> 8) & 0xFF) as usize);
+                    let val = co - mp_inv * mq;
+                    if val != 0.0 {
+                        pair_sink.push_l1_unchecked(u1, g_l1 + u2, val);
+                    }
+                }
+            }
+            for p in 0..h1 {
+                let e2 = *ord2.get_unchecked(p);
+                let u2 = (e2 >> 32) as usize;
+                let cnt2 = ((e2 >> 8) & 0xFF) as usize;
+                let op = (e2 & 0xFF) as usize;
+                let mk = *u1_mask.get_unchecked(op) as u16;
+                let mp = *M_K10_LUT.get_unchecked(cnt2);
+                let diag = *DIAG_K10_LUT.get_unchecked(cnt2);
+                node_sink.push_node_l2_k10_avx2(u2, diag, *rhs1.get_unchecked(op), mk);
+                let mp_inv = mp * inv_k;
+                for q in (p + 1)..h1 {
+                    let eq = *ord2.get_unchecked(q);
+                    let u2q = (eq >> 32) as usize;
+                    let mq = *M_K10_LUT.get_unchecked(((eq >> 8) & 0xFF) as usize);
+                    pair_sink.push_l2_unchecked(u2, u2q, -mp_inv * mq);
+                }
+            }
+        } else {
+            if h1 >= 2 {
+                for p in 0..h1 {
+                    let e1 = *ord1.get_unchecked(p);
+                    let u1 = (e1 >> 32) as usize;
+                    let cnt1 = ((e1 >> 8) & 0xFF) as usize;
+                    let op = (e1 & 0xFF) as usize;
+                    let mk1 = *u1_mask.get_unchecked(op);
+                    let mp = *M_K10_LUT.get_unchecked(cnt1);
+                    let diag = *DIAG_K10_LUT.get_unchecked(cnt1);
+                    node_sink.push_node_l1_k10_avx2(u1, diag, *rhs1.get_unchecked(op), mk1 as u16);
+                    let mp_inv = mp * inv_k;
+                    for q in (p + 1)..h1 {
+                        let eq = *ord1.get_unchecked(q);
+                        let uq = (eq >> 32) as usize;
+                        let mq = *M_K10_LUT.get_unchecked(((eq >> 8) & 0xFF) as usize);
+                        pair_sink.push_l1_unchecked(u1, uq, -mp_inv * mq);
+                    }
+                    if HAS_L2 && h2 >= 2 {
+                        for q in 0..h2 {
+                            let e2 = *ord2.get_unchecked(q);
+                            let u2 = (e2 >> 32) as usize;
+                            let op2 = (e2 & 0xFF) as usize;
+                            let mk2 = *u2_mask.get_unchecked(op2);
+                            let co = (mk1 & mk2).count_ones();
+                            let mq = *M_K10_LUT.get_unchecked(((e2 >> 8) & 0xFF) as usize);
+                            let val = f64::from(co) - mp_inv * mq;
+                            if val != 0.0 {
+                                pair_sink.push_l1_unchecked(u1, g_l1 + u2, val);
+                            }
+                        }
+                    }
+                }
+            }
+            if HAS_L2 && h2 >= 2 {
+                for q in 0..h2 {
+                    let vr = subset_sum_k10_r2_avx2(*u2_mask.get_unchecked(q), dptr);
+                    let mq = *M_K10_LUT.get_unchecked(usize::from(*u2_cnt.get_unchecked(q)));
+                    _mm_storeu_pd(
+                        rhs2.get_unchecked_mut(q).as_mut_ptr(),
+                        _mm_sub_pd(vr, _mm_mul_pd(_mm_set1_pd(mq), vmean)),
+                    );
+                }
+                for p in 0..h2 {
+                    let e2 = *ord2.get_unchecked(p);
+                    let u2 = (e2 >> 32) as usize;
+                    let cnt2 = ((e2 >> 8) & 0xFF) as usize;
+                    let op = (e2 & 0xFF) as usize;
+                    let mk2 = *u2_mask.get_unchecked(op) as u16;
+                    let mp = *M_K10_LUT.get_unchecked(cnt2);
+                    let diag = *DIAG_K10_LUT.get_unchecked(cnt2);
+                    node_sink.push_node_l2_k10_avx2(u2, diag, *rhs2.get_unchecked(op), mk2);
+                    let mp_inv = mp * inv_k;
+                    for q in (p + 1)..h2 {
+                        let eq = *ord2.get_unchecked(q);
+                        let u2q = (eq >> 32) as usize;
+                        let mq = *M_K10_LUT.get_unchecked(((eq >> 8) & 0xFF) as usize);
+                        pair_sink.push_l2_unchecked(u2, u2q, -mp_inv * mq);
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -6334,16 +6782,20 @@ unsafe fn run_panel_fast10_chunk_avx2<const R: usize, const HAS_L2: bool, S: Nod
 
     let mut d_a_buf = par::Align32([0.0f64; 24]);
     let dptr = d_a_buf.0.as_mut_ptr();
-    let mut u1_id = [0u32; 16];
-    let mut u1_cnt = [0u8; 16];
-    let mut u1_mask = [0u32; 16];
-    let mut u2_id = [0u32; 16];
-    let mut u2_cnt = [0u8; 16];
-    let mut u2_mask = [0u32; 16];
-    let mut ord1 = [0u64; 10];
-    let mut ord2 = [0u64; 10];
-    let mut rhs1 = [[0.0f64; R]; 10];
-    let mut rhs2 = [[0.0f64; R]; 10];
+    let multi_ctx = Fast10MultiCtx {
+        fu_l1_ptr,
+        fl2_ptr,
+        map_l1_ptr,
+        map_l1_len,
+        ml2_ptr,
+        ml2_len,
+        model_ptr,
+        rhs_s_ptr,
+        g_l1,
+        task_pair_limit,
+        c0_0,
+        c0_1,
+    };
 
     // SAFETY: all slice bounds up to `seg_end`/`row_end` verified above; node/pair room checked before every unchecked write.
     unsafe {
@@ -6353,6 +6805,11 @@ unsafe fn run_panel_fast10_chunk_avx2<const R: usize, const HAS_L2: bool, S: Nod
         let mut tot_r2 = _mm_loadu_pd(loc_sum_raw2.as_ptr());
         let mut tot_gd = _mm_set_pd(loc_g_xx[1][1], loc_g_xx[0][0]);
         let mut tot_g01 = loc_g_xx[0][1];
+        let mut vrhs0 = _mm256_loadu_pd(rhs_s_ptr);
+        let mut vrhs1 = _mm256_loadu_pd(rhs_s_ptr.add(4));
+        let mut vrhs2 = _mm256_loadu_pd(rhs_s_ptr.add(8));
+        let mut vrhs3 = _mm256_loadu_pd(rhs_s_ptr.add(12));
+        let mut vrhs4 = _mm256_loadu_pd(rhs_s_ptr.add(16));
 
         while s < seg_end {
             let k = *seg_cnt_ptr.add(s) as usize;
@@ -6430,395 +6887,63 @@ unsafe fn run_panel_fast10_chunk_avx2<const R: usize, const HAS_L2: bool, S: Nod
             let multi1 = (chg1 & chg1.wrapping_sub(1)) != 0;
             let multi2 = HAS_L2 && (chg2 & chg2.wrapping_sub(1)) != 0;
             if multi1 || multi2 {
-                let h1 = if chg1 == 0 {
-                    let r_a = *fl1_p as usize;
-                    if r_a >= map_l1_len {
-                        break;
-                    }
-                    *u1_id.get_unchecked_mut(0) = *map_l1_ptr.add(r_a);
-                    *u1_cnt.get_unchecked_mut(0) = 10;
-                    *u1_mask.get_unchecked_mut(0) = 0x3FFu32;
-                    1usize
-                } else if !multi1 {
-                    let split1 = chg1.trailing_zeros() as usize + 1;
-                    let r_a = *fl1_p as usize;
-                    let r_b = *fl1_p.add(split1) as usize;
-                    if r_a >= map_l1_len || r_b >= map_l1_len {
-                        break;
-                    }
-                    let a = *map_l1_ptr.add(r_a);
-                    let b = *map_l1_ptr.add(r_b);
-                    if a == b {
-                        break;
-                    }
-                    *u1_id.get_unchecked_mut(0) = a;
-                    *u1_id.get_unchecked_mut(1) = b;
-                    node_sink.prefetch_l1(a as usize);
-                    node_sink.prefetch_l1(b as usize);
-                    *u1_cnt.get_unchecked_mut(0) = split1 as u8;
-                    *u1_cnt.get_unchecked_mut(1) = (10 - split1) as u8;
-                    let m0 = (1u32 << split1) - 1;
-                    *u1_mask.get_unchecked_mut(0) = m0;
-                    *u1_mask.get_unchecked_mut(1) = 0x3FFu32 ^ m0;
-                    2usize
-                } else {
-                    let hm = k10_decode_panel_multi_runs_avx2(
-                        fl1_p,
-                        *fl1_p,
-                        chg1,
-                        map_l1_ptr,
-                        map_l1_len,
-                        |u| node_sink.prefetch_l1(u),
-                        &mut u1_id,
-                        &mut u1_cnt,
-                        &mut u1_mask,
-                    );
-                    if hm == usize::MAX {
-                        break;
-                    }
-                    hm
+                // Flush in-order accumulators & `vrhs0..4` so multi-mover preserves exact segment-order
+                // floating-point addition across `T=1/4/8/16` (independent of sink break points).
+                _mm256_storeu_pd(rhs_s_ptr, vrhs0);
+                _mm256_storeu_pd(rhs_s_ptr.add(4), vrhs1);
+                _mm256_storeu_pd(rhs_s_ptr.add(8), vrhs2);
+                _mm256_storeu_pd(rhs_s_ptr.add(12), vrhs3);
+                _mm256_storeu_pd(rhs_s_ptr.add(16), vrhs4);
+                let mut m_acc = Fast10MultiAcc {
+                    tot_d: [0.0; 2],
+                    tot_r2: [0.0; 2],
+                    tot_gd: [0.0; 2],
+                    tot_g01,
+                    b1sq_0,
+                    b1sq_1,
+                    b1g_00,
+                    b1g_01,
+                    b1g_11,
+                    vbal_0,
+                    vbal_1,
+                    cnt_loc,
+                    rp_loc,
                 };
-                let h2 = if !HAS_L2 {
-                    0usize
-                } else if chg2 == 0 {
-                    let fl2_p = fl2_ptr.add(r0);
-                    let r_a = *fl2_p as usize;
-                    if r_a >= ml2_len {
-                        break;
-                    }
-                    *u2_id.get_unchecked_mut(0) = *ml2_ptr.add(r_a);
-                    *u2_cnt.get_unchecked_mut(0) = 10;
-                    *u2_mask.get_unchecked_mut(0) = 0x3FFu32;
-                    1usize
-                } else if !multi2 {
-                    let fl2_p = fl2_ptr.add(r0);
-                    let split2 = chg2.trailing_zeros() as usize + 1;
-                    let r_a = *fl2_p as usize;
-                    let r_b = *fl2_p.add(split2) as usize;
-                    if r_a >= ml2_len || r_b >= ml2_len {
-                        break;
-                    }
-                    let a = *ml2_ptr.add(r_a);
-                    let b = *ml2_ptr.add(r_b);
-                    if a == b {
-                        break;
-                    }
-                    *u2_id.get_unchecked_mut(0) = a;
-                    *u2_id.get_unchecked_mut(1) = b;
-                    node_sink.prefetch_l2(a as usize);
-                    node_sink.prefetch_l2(b as usize);
-                    *u2_cnt.get_unchecked_mut(0) = split2 as u8;
-                    *u2_cnt.get_unchecked_mut(1) = (10 - split2) as u8;
-                    let m0 = (1u32 << split2) - 1;
-                    *u2_mask.get_unchecked_mut(0) = m0;
-                    *u2_mask.get_unchecked_mut(1) = 0x3FFu32 ^ m0;
-                    2usize
-                } else {
-                    let fl2_p = fl2_ptr.add(r0);
-                    let hm = k10_decode_panel_multi_runs_avx2(
-                        fl2_p,
-                        *fl2_p,
-                        chg2,
-                        ml2_ptr,
-                        ml2_len,
-                        |u| node_sink.prefetch_l2(u),
-                        &mut u2_id,
-                        &mut u2_cnt,
-                        &mut u2_mask,
-                    );
-                    if hm == usize::MAX {
-                        break;
-                    }
-                    hm
-                };
-
-                let p1_cnt = h1.saturating_sub(1) * h1 / 2;
-                let p2_cnt = if HAS_L2 { h2.saturating_sub(1) * h2 / 2 } else { 0 };
-                let px_cnt = if HAS_L2 && h1 >= 2 && h2 >= 2 { h1 * h2 } else { 0 };
-                let add_pairs = (p1_cnt + p2_cnt + px_cnt) as u64;
-                if rp_loc + add_pairs > task_pair_limit {
+                _mm_storeu_pd(m_acc.tot_d.as_mut_ptr(), tot_d);
+                _mm_storeu_pd(m_acc.tot_r2.as_mut_ptr(), tot_r2);
+                _mm_storeu_pd(m_acc.tot_gd.as_mut_ptr(), tot_gd);
+                let ok = run_panel_fast10_multi_avx2::<R, HAS_L2, S, U>(
+                    &multi_ctx,
+                    r0,
+                    chg1,
+                    chg2,
+                    multi1,
+                    multi2,
+                    &mut m_acc,
+                    node_sink,
+                    pair_sink,
+                    l1l2_uf,
+                );
+                vrhs0 = _mm256_loadu_pd(rhs_s_ptr);
+                vrhs1 = _mm256_loadu_pd(rhs_s_ptr.add(4));
+                vrhs2 = _mm256_loadu_pd(rhs_s_ptr.add(8));
+                vrhs3 = _mm256_loadu_pd(rhs_s_ptr.add(12));
+                vrhs4 = _mm256_loadu_pd(rhs_s_ptr.add(16));
+                tot_d = _mm_loadu_pd(m_acc.tot_d.as_ptr());
+                tot_r2 = _mm_loadu_pd(m_acc.tot_r2.as_ptr());
+                tot_gd = _mm_loadu_pd(m_acc.tot_gd.as_ptr());
+                tot_g01 = m_acc.tot_g01;
+                b1sq_0 = m_acc.b1sq_0;
+                b1sq_1 = m_acc.b1sq_1;
+                b1g_00 = m_acc.b1g_00;
+                b1g_01 = m_acc.b1g_01;
+                b1g_11 = m_acc.b1g_11;
+                vbal_0 = m_acc.vbal_0;
+                vbal_1 = m_acc.vbal_1;
+                cnt_loc = m_acc.cnt_loc;
+                rp_loc = m_acc.rp_loc;
+                if !ok {
                     break;
-                }
-
-                let mut room_ok = true;
-                if h1 >= 2 {
-                    let need_p1 = p1_cnt + px_cnt;
-                    for p in 0..h1 {
-                        let u = *u1_id.get_unchecked(p);
-                        let uu = u as usize;
-                        if !node_sink.fast10_room_l1(uu, h1) || !pair_sink.has_room_l1(uu, need_p1) {
-                            room_ok = false;
-                            break;
-                        }
-                        *ord1.get_unchecked_mut(p) = (u64::from(u) << 32) | (u64::from(*u1_cnt.get_unchecked(p)) << 8) | (p as u64);
-                    }
-                    if room_ok {
-                        sort_u64_small_ptr(ord1.as_mut_ptr(), h1);
-                        for p in 1..h1 {
-                            if (*ord1.get_unchecked(p) >> 32) == (*ord1.get_unchecked(p - 1) >> 32) {
-                                room_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if room_ok && HAS_L2 && h2 >= 2 {
-                    for q in 0..h2 {
-                        let u = *u2_id.get_unchecked(q);
-                        let uu = u as usize;
-                        if !node_sink.fast10_room_l2(uu, h2) || !pair_sink.has_room_l2_node(uu, p2_cnt) {
-                            room_ok = false;
-                            break;
-                        }
-                        *ord2.get_unchecked_mut(q) = (u64::from(u) << 32) | (u64::from(*u2_cnt.get_unchecked(q)) << 8) | (q as u64);
-                    }
-                    if room_ok {
-                        sort_u64_small_ptr(ord2.as_mut_ptr(), h2);
-                        for q in 1..h2 {
-                            if (*ord2.get_unchecked(q) >> 32) == (*ord2.get_unchecked(q - 1) >> 32) {
-                                room_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if !room_ok {
-                    break;
-                }
-
-                let same_part = if HAS_L2 && h1 == h2 {
-                    let mut diff = 0u32;
-                    for idx in 0..h1 {
-                        diff |= *u1_mask.get_unchecked(idx) ^ *u2_mask.get_unchecked(idx);
-                    }
-                    diff == 0
-                } else {
-                    false
-                };
-                if HAS_L2 {
-                    if let Some(uf) = l1l2_uf.as_deref_mut() {
-                        if !uf.is_done() {
-                            let mut uf_ok = true;
-                            if same_part {
-                                for p in 0..h1 {
-                                    if !uf.try_union_edge_nocall(*u1_id.get_unchecked(p) as usize, *u2_id.get_unchecked(p) as usize) {
-                                        uf_ok = false;
-                                        break;
-                                    }
-                                }
-                            } else if h1 == 1 {
-                                let u1_0 = *u1_id.get_unchecked(0) as usize;
-                                for q in 0..h2 {
-                                    if !uf.try_union_edge_nocall(u1_0, *u2_id.get_unchecked(q) as usize) {
-                                        uf_ok = false;
-                                        break;
-                                    }
-                                }
-                            } else if h2 == 1 {
-                                let u2_0 = *u2_id.get_unchecked(0) as usize;
-                                for p in 0..h1 {
-                                    if !uf.try_union_edge_nocall(*u1_id.get_unchecked(p) as usize, u2_0) {
-                                        uf_ok = false;
-                                        break;
-                                    }
-                                }
-                            } else {
-                                'uf_scan: for p in 0..h1 {
-                                    let m1p = *u1_mask.get_unchecked(p);
-                                    let u1p = *u1_id.get_unchecked(p) as usize;
-                                    for q in 0..h2 {
-                                        if (m1p & *u2_mask.get_unchecked(q)) != 0
-                                            && !uf.try_union_edge_nocall(u1p, *u2_id.get_unchecked(q) as usize)
-                                        {
-                                            uf_ok = false;
-                                            break 'uf_scan;
-                                        }
-                                    }
-                                }
-                            }
-                            if !uf_ok {
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                let mptr = model_ptr.add(r0 * 2);
-                let mut vs = _mm256_setzero_pd();
-                let mut vgdiag = _mm256_setzero_pd();
-                let mut vg01 = _mm256_setzero_pd();
-                let mut vsr2 = _mm256_setzero_pd();
-                let mut t = 0usize;
-                while t < 10 {
-                    let vz = _mm256_loadu_pd(mptr.add(t * 2));
-                    let vd = _mm256_sub_pd(vz, vc0_4);
-                    let rp = rhs_s_ptr.add(t * 2);
-                    _mm256_storeu_pd(rp, _mm256_add_pd(_mm256_loadu_pd(rp), vd));
-                    _mm256_store_pd(dptr.add(t * 2), vd);
-                    vs = _mm256_add_pd(vs, vd);
-                    vsr2 = _mm256_fmadd_pd(vz, vz, vsr2);
-                    vgdiag = _mm256_fmadd_pd(vd, vd, vgdiag);
-                    vg01 = _mm256_fmadd_pd(vd, _mm256_permute_pd::<0b0101>(vd), vg01);
-                    t += 2;
-                }
-                let vs_2 = _mm_add_pd(_mm256_castpd256_pd128(vs), _mm256_extractf128_pd::<1>(vs));
-                let vsr2_2 = _mm_add_pd(_mm256_castpd256_pd128(vsr2), _mm256_extractf128_pd::<1>(vsr2));
-                let vgdiag_2 = _mm_add_pd(_mm256_castpd256_pd128(vgdiag), _mm256_extractf128_pd::<1>(vgdiag));
-                tot_d = _mm_add_pd(tot_d, vs_2);
-                tot_r2 = _mm_add_pd(tot_r2, vsr2_2);
-                tot_gd = _mm_add_pd(tot_gd, vgdiag_2);
-                tot_g01 += _mm_cvtsd_f64(_mm256_castpd256_pd128(vg01)) + _mm_cvtsd_f64(_mm256_extractf128_pd::<1>(vg01));
-
-                let mut seg_sum = [0.0f64; 2];
-                _mm_storeu_pd(seg_sum.as_mut_ptr(), vs_2);
-                let s0 = seg_sum[0];
-                let s1 = seg_sum[1];
-                let m0 = s0 * inv_k;
-                let m1 = s1 * inv_k;
-                let rb0 = 10.0 * c0_0 + s0;
-                let rb1 = 10.0 * c0_1 + s1;
-                b1sq_0 += (rb0 * rb0) * inv_k;
-                b1sq_1 += (rb1 * rb1) * inv_k;
-                vbal_0 += m0;
-                vbal_1 += m1;
-                b1g_00 += m0 * s0;
-                b1g_01 += m0 * s1;
-                b1g_11 += m1 * s1;
-                cnt_loc += 1;
-                rp_loc += add_pairs;
-
-                let vmean = _mm_set_pd(m1, m0);
-                if h1 >= 2 {
-                    let mut vr_rem = vs_2;
-                    for p in 0..h1 {
-                        let vr = if p + 1 < h1 {
-                            let v = subset_sum_k10_r2_avx2(*u1_mask.get_unchecked(p), dptr);
-                            vr_rem = _mm_sub_pd(vr_rem, v);
-                            v
-                        } else {
-                            vr_rem
-                        };
-                        let mp = *M_K10_LUT.get_unchecked(usize::from(*u1_cnt.get_unchecked(p)));
-                        _mm_storeu_pd(
-                            rhs1.get_unchecked_mut(p).as_mut_ptr(),
-                            _mm_fnmadd_pd(_mm_set1_pd(mp), vmean, vr),
-                        );
-                    }
-                }
-                if same_part {
-                    for p in 0..h1 {
-                        let e1 = *ord1.get_unchecked(p);
-                        let u1 = (e1 >> 32) as usize;
-                        let cnt1 = ((e1 >> 8) & 0xFF) as usize;
-                        let op = (e1 & 0xFF) as usize;
-                        let mk = *u1_mask.get_unchecked(op) as u16;
-                        let mp = *M_K10_LUT.get_unchecked(cnt1);
-                        let diag = *DIAG_K10_LUT.get_unchecked(cnt1);
-                        node_sink.push_node_l1_k10_avx2(u1, diag, *rhs1.get_unchecked(op), mk);
-                        let mp_inv = mp * inv_k;
-                        for q in (p + 1)..h1 {
-                            let eq = *ord1.get_unchecked(q);
-                            let uq = (eq >> 32) as usize;
-                            let mq = *M_K10_LUT.get_unchecked(((eq >> 8) & 0xFF) as usize);
-                            pair_sink.push_l1_unchecked(u1, uq, -mp_inv * mq);
-                        }
-                        for q in 0..h1 {
-                            let e2 = *ord2.get_unchecked(q);
-                            let u2 = (e2 >> 32) as usize;
-                            let op2 = (e2 & 0xFF) as usize;
-                            let co = if op == op2 { mp } else { 0.0 };
-                            let mq = *M_K10_LUT.get_unchecked(((e2 >> 8) & 0xFF) as usize);
-                            let val = co - mp_inv * mq;
-                            if val != 0.0 {
-                                pair_sink.push_l1_unchecked(u1, g_l1 + u2, val);
-                            }
-                        }
-                    }
-                    for p in 0..h1 {
-                        let e2 = *ord2.get_unchecked(p);
-                        let u2 = (e2 >> 32) as usize;
-                        let cnt2 = ((e2 >> 8) & 0xFF) as usize;
-                        let op = (e2 & 0xFF) as usize;
-                        let mk = *u1_mask.get_unchecked(op) as u16;
-                        let mp = *M_K10_LUT.get_unchecked(cnt2);
-                        let diag = *DIAG_K10_LUT.get_unchecked(cnt2);
-                        node_sink.push_node_l2_k10_avx2(u2, diag, *rhs1.get_unchecked(op), mk);
-                        let mp_inv = mp * inv_k;
-                        for q in (p + 1)..h1 {
-                            let eq = *ord2.get_unchecked(q);
-                            let u2q = (eq >> 32) as usize;
-                            let mq = *M_K10_LUT.get_unchecked(((eq >> 8) & 0xFF) as usize);
-                            pair_sink.push_l2_unchecked(u2, u2q, -mp_inv * mq);
-                        }
-                    }
-                } else {
-                    if h1 >= 2 {
-                        for p in 0..h1 {
-                            let e1 = *ord1.get_unchecked(p);
-                            let u1 = (e1 >> 32) as usize;
-                            let cnt1 = ((e1 >> 8) & 0xFF) as usize;
-                            let op = (e1 & 0xFF) as usize;
-                            let mk1 = *u1_mask.get_unchecked(op);
-                            let mp = *M_K10_LUT.get_unchecked(cnt1);
-                            let diag = *DIAG_K10_LUT.get_unchecked(cnt1);
-                            node_sink.push_node_l1_k10_avx2(u1, diag, *rhs1.get_unchecked(op), mk1 as u16);
-                            let mp_inv = mp * inv_k;
-                            for q in (p + 1)..h1 {
-                                let eq = *ord1.get_unchecked(q);
-                                let uq = (eq >> 32) as usize;
-                                let mq = *M_K10_LUT.get_unchecked(((eq >> 8) & 0xFF) as usize);
-                                pair_sink.push_l1_unchecked(u1, uq, -mp_inv * mq);
-                            }
-                            if HAS_L2 && h2 >= 2 {
-                                for q in 0..h2 {
-                                    let e2 = *ord2.get_unchecked(q);
-                                    let u2 = (e2 >> 32) as usize;
-                                    let op2 = (e2 & 0xFF) as usize;
-                                    let mk2 = *u2_mask.get_unchecked(op2);
-                                    let co = (mk1 & mk2).count_ones();
-                                    let mq = *M_K10_LUT.get_unchecked(((e2 >> 8) & 0xFF) as usize);
-                                    let val = f64::from(co) - mp_inv * mq;
-                                    if val != 0.0 {
-                                        pair_sink.push_l1_unchecked(u1, g_l1 + u2, val);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if HAS_L2 && h2 >= 2 {
-                        let mut vr_rem = vs_2;
-                        for q in 0..h2 {
-                            let vr = if q + 1 < h2 {
-                                let v = subset_sum_k10_r2_avx2(*u2_mask.get_unchecked(q), dptr);
-                                vr_rem = _mm_sub_pd(vr_rem, v);
-                                v
-                            } else {
-                                vr_rem
-                            };
-                            let mq = *M_K10_LUT.get_unchecked(usize::from(*u2_cnt.get_unchecked(q)));
-                            _mm_storeu_pd(
-                                rhs2.get_unchecked_mut(q).as_mut_ptr(),
-                                _mm_fnmadd_pd(_mm_set1_pd(mq), vmean, vr),
-                            );
-                        }
-                        for p in 0..h2 {
-                            let e2 = *ord2.get_unchecked(p);
-                            let u2 = (e2 >> 32) as usize;
-                            let cnt2 = ((e2 >> 8) & 0xFF) as usize;
-                            let op = (e2 & 0xFF) as usize;
-                            let mk2 = *u2_mask.get_unchecked(op) as u16;
-                            let mp = *M_K10_LUT.get_unchecked(cnt2);
-                            let diag = *DIAG_K10_LUT.get_unchecked(cnt2);
-                            node_sink.push_node_l2_k10_avx2(u2, diag, *rhs2.get_unchecked(op), mk2);
-                            let mp_inv = mp * inv_k;
-                            for q in (p + 1)..h2 {
-                                let eq = *ord2.get_unchecked(q);
-                                let u2q = (eq >> 32) as usize;
-                                let mq = *M_K10_LUT.get_unchecked(((eq >> 8) & 0xFF) as usize);
-                                pair_sink.push_l2_unchecked(u2, u2q, -mp_inv * mq);
-                            }
-                        }
-                    }
                 }
                 s += 1;
                 continue;
@@ -6845,18 +6970,22 @@ unsafe fn run_panel_fast10_chunk_avx2<const R: usize, const HAS_L2: bool, S: Nod
                 let mut vgdiag = _mm256_setzero_pd();
                 let mut vg01 = _mm256_setzero_pd();
                 let mut vsr2 = _mm256_setzero_pd();
-                let mut t = 0usize;
-                while t < 10 {
-                    let vz = _mm256_loadu_pd(mptr.add(t * 2));
-                    let vd = _mm256_sub_pd(vz, vc0_4);
-                    let rp = rhs_s_ptr.add(t * 2);
-                    _mm256_storeu_pd(rp, _mm256_add_pd(_mm256_loadu_pd(rp), vd));
-                    vs = _mm256_add_pd(vs, vd);
-                    vsr2 = _mm256_fmadd_pd(vz, vz, vsr2);
-                    vgdiag = _mm256_fmadd_pd(vd, vd, vgdiag);
-                    vg01 = _mm256_fmadd_pd(vd, _mm256_permute_pd::<0b0101>(vd), vg01);
-                    t += 2;
+                macro_rules! step_stayer_pair {
+                    ($off:expr, $vrhs:ident) => {{
+                        let vz = _mm256_loadu_pd(mptr.add($off));
+                        let vd = _mm256_sub_pd(vz, vc0_4);
+                        $vrhs = _mm256_add_pd($vrhs, vd);
+                        vs = _mm256_add_pd(vs, vd);
+                        vsr2 = _mm256_fmadd_pd(vz, vz, vsr2);
+                        vgdiag = _mm256_fmadd_pd(vd, vd, vgdiag);
+                        vg01 = _mm256_fmadd_pd(vd, _mm256_permute_pd::<0b0101>(vd), vg01);
+                    }};
                 }
+                step_stayer_pair!(0, vrhs0);
+                step_stayer_pair!(4, vrhs1);
+                step_stayer_pair!(8, vrhs2);
+                step_stayer_pair!(12, vrhs3);
+                step_stayer_pair!(16, vrhs4);
                 let vs_2 = _mm_add_pd(_mm256_castpd256_pd128(vs), _mm256_extractf128_pd::<1>(vs));
                 let vsr2_2 = _mm_add_pd(_mm256_castpd256_pd128(vsr2), _mm256_extractf128_pd::<1>(vsr2));
                 let vgdiag_2 = _mm_add_pd(_mm256_castpd256_pd128(vgdiag), _mm256_extractf128_pd::<1>(vgdiag));
@@ -6981,25 +7110,29 @@ unsafe fn run_panel_fast10_chunk_avx2<const R: usize, const HAS_L2: bool, S: Nod
                 }
             }
 
-            // Single-pass AVX2 accumulate into `rhs_s` and `dptr` for mover.
+            // Single-pass AVX2 accumulate into register-resident `vrhs0..vrhs4` and `dptr` for 1-switch mover.
             let mptr = model_ptr.add(r0 * 2);
             let mut vs = _mm256_setzero_pd();
             let mut vgdiag = _mm256_setzero_pd();
             let mut vg01 = _mm256_setzero_pd();
             let mut vsr2 = _mm256_setzero_pd();
-            let mut t = 0usize;
-            while t < 10 {
-                let vz = _mm256_loadu_pd(mptr.add(t * 2));
-                let vd = _mm256_sub_pd(vz, vc0_4);
-                let rp = rhs_s_ptr.add(t * 2);
-                _mm256_storeu_pd(rp, _mm256_add_pd(_mm256_loadu_pd(rp), vd));
-                _mm256_store_pd(dptr.add(t * 2), vd);
-                vs = _mm256_add_pd(vs, vd);
-                vsr2 = _mm256_fmadd_pd(vz, vz, vsr2);
-                vgdiag = _mm256_fmadd_pd(vd, vd, vgdiag);
-                vg01 = _mm256_fmadd_pd(vd, _mm256_permute_pd::<0b0101>(vd), vg01);
-                t += 2;
+            macro_rules! step_mover_pair {
+                ($off:expr, $vrhs:ident) => {{
+                    let vz = _mm256_loadu_pd(mptr.add($off));
+                    let vd = _mm256_sub_pd(vz, vc0_4);
+                    $vrhs = _mm256_add_pd($vrhs, vd);
+                    _mm256_store_pd(dptr.add($off), vd);
+                    vs = _mm256_add_pd(vs, vd);
+                    vsr2 = _mm256_fmadd_pd(vz, vz, vsr2);
+                    vgdiag = _mm256_fmadd_pd(vd, vd, vgdiag);
+                    vg01 = _mm256_fmadd_pd(vd, _mm256_permute_pd::<0b0101>(vd), vg01);
+                }};
             }
+            step_mover_pair!(0, vrhs0);
+            step_mover_pair!(4, vrhs1);
+            step_mover_pair!(8, vrhs2);
+            step_mover_pair!(12, vrhs3);
+            step_mover_pair!(16, vrhs4);
             let vs_2 = _mm_add_pd(_mm256_castpd256_pd128(vs), _mm256_extractf128_pd::<1>(vs));
             let vsr2_2 = _mm_add_pd(_mm256_castpd256_pd128(vsr2), _mm256_extractf128_pd::<1>(vsr2));
             let vgdiag_2 = _mm_add_pd(_mm256_castpd256_pd128(vgdiag), _mm256_extractf128_pd::<1>(vgdiag));
@@ -7099,6 +7232,11 @@ unsafe fn run_panel_fast10_chunk_avx2<const R: usize, const HAS_L2: bool, S: Nod
             s += 1;
         }
 
+        _mm256_storeu_pd(rhs_s_ptr, vrhs0);
+        _mm256_storeu_pd(rhs_s_ptr.add(4), vrhs1);
+        _mm256_storeu_pd(rhs_s_ptr.add(8), vrhs2);
+        _mm256_storeu_pd(rhs_s_ptr.add(12), vrhs3);
+        _mm256_storeu_pd(rhs_s_ptr.add(16), vrhs4);
         _mm_storeu_pd(loc_sum_d.as_mut_ptr(), tot_d);
         _mm_storeu_pd(loc_sum_raw2.as_mut_ptr(), tot_r2);
         let mut gtmp = [0.0f64; 2];

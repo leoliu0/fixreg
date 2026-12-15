@@ -943,6 +943,11 @@ impl Structure {
     pub(crate) fn seg_contig10_bits(&self, pool: &Pool) -> Option<&[u64]> {
         self.seg_contig10_bits.get_or_init(|| self.build_seg_contig10_bits(pool)).as_deref()
     }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn seg_contig10_bits_cached(&self) -> Option<&[u64]> {
+        self.seg_contig10_bits.get().and_then(|o| o.as_deref())
+    }
 }
 
 impl Drop for Structure {

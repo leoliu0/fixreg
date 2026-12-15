@@ -7117,48 +7117,50 @@ unsafe fn ic0_spmv_chunk_w2_avx512(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[repr(align(32))]
-struct Ic0Ks1State {
-    qs0: [f64; 12],
-    qs1: [f64; 12],
-    pq: [f64; 4],
-}
-
-#[cfg(target_arch = "x86_64")]
-struct Ic0LuCtx {
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+unsafe fn ic0_spmv_chunk_w2_avx2_inner<const KS_MODE: usize, const PREF_P: bool, const P_N: usize, const Q_N: usize>(
+    v0: usize,
+    v1: usize,
+    ks: usize,
+    ks_pad: usize,
     l_ptr: *const u32,
     l_col: *const u32,
     l_val: *const f64,
     u_ptr: *const u32,
     u_col: *const u32,
     u_val: *const f64,
+    s_ls_bar: *const f64,
     p_ptr: *const f64,
+    ps_ptr: *const f64,
     q_ptr: *mut f64,
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline(never)]
-unsafe fn ic0_spmv_lu_tile_w2_avx2<const PREF_P: bool, const ACC_PQ: bool>(
-    t0: usize,
-    t1: usize,
-    ctx: &Ic0LuCtx,
+    qs_dst: *mut f64,
     pq_dst: *mut f64,
 ) {
     use std::arch::x86_64::*;
-
-    let l_ptr = ctx.l_ptr;
-    let l_col = ctx.l_col;
-    let l_val = ctx.l_val;
-    let u_ptr = ctx.u_ptr;
-    let u_col = ctx.u_col;
-    let u_val = ctx.u_val;
-    let p_ptr = ctx.p_ptr;
-    let q_ptr = ctx.q_ptr;
-
-    // SAFETY: caller guarantees valid bounds over `t0..t1`, 16-sentinel padding on `l_col`/`u_col`.
+    // SAFETY: caller ensures valid bounds over `v0..v1`, 16-sentinel padding on `l_col`/`u_col`, `ks_pad`-aligned `s_ls_bar`.
     unsafe {
+        let mut ps0_arr = [0.0f64; P_N];
+        let mut ps1_arr = [0.0f64; P_N];
+        let mut qs0_arr = [0.0f64; Q_N];
+        let mut qs1_arr = [0.0f64; Q_N];
+        if KS_MODE != 0 {
+            for a in 0..ks {
+                *ps0_arr.get_unchecked_mut(a) = *ps_ptr.add(a * 2);
+                *ps1_arr.get_unchecked_mut(a) = *ps_ptr.add(a * 2 + 1);
+            }
+        }
         let mut pq_v = _mm_setzero_pd();
+        let mut qs0_0 = _mm256_setzero_pd();
+        let mut qs0_1 = _mm256_setzero_pd();
+        let mut qs0_89 = _mm_setzero_pd();
+        let mut qs1_0 = _mm256_setzero_pd();
+        let mut qs1_1 = _mm256_setzero_pd();
+        let mut qs1_89 = _mm_setzero_pd();
+        let ps0_p = ps0_arr.as_ptr();
+        let ps1_p = ps1_arr.as_ptr();
+
         macro_rules! spmv_4edges_avx2 {
             ($col:expr, $val:expr, $e:expr, $sa0:ident, $sa1:ident) => {
                 if PREF_P {
@@ -7181,7 +7183,14 @@ unsafe fn ic0_spmv_lu_tile_w2_avx2<const PREF_P: bool, const ACC_PQ: bool>(
             };
         }
 
-        for i in t0..t1 {
+        for i in v0..v1 {
+            if KS_MODE != 0 && i + 4 < v1 {
+                let prow = s_ls_bar.add((i + 4) * ks_pad);
+                _mm_prefetch(prow.cast::<i8>(), _MM_HINT_T0);
+                if KS_MODE == 1 || ks_pad > 8 {
+                    _mm_prefetch(prow.add(8).cast::<i8>(), _MM_HINT_T0);
+                }
+            }
             let pi = _mm_loadu_pd(p_ptr.add(i * 2));
             let mut s0 = _mm256_set_m128d(_mm_setzero_pd(), pi);
             let mut s1 = _mm256_setzero_pd();
@@ -7237,222 +7246,81 @@ unsafe fn ic0_spmv_lu_tile_w2_avx2<const PREF_P: bool, const ACC_PQ: bool>(
                 q_rem = _mm_fmadd_pd(_mm_loaddup_pd(u_val.add(e)), _mm_loadu_pd(p_ptr.add(c * 2)), q_rem);
             }
             let s01 = _mm256_add_pd(s0, s1);
-            let qv = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(s01), _mm256_extractf128_pd::<1>(s01)), q_rem);
-            _mm_storeu_pd(q_ptr.add(i * 2), qv);
-            if ACC_PQ {
-                pq_v = _mm_fmadd_pd(pi, qv, pq_v);
-            }
-        }
-        if ACC_PQ {
-            _mm_storeu_pd(pq_dst, pq_v);
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline(never)]
-unsafe fn ic0_spmv_ks1_tile_w2_avx2(
-    t0: usize,
-    t1: usize,
-    s_ls_bar: *const f64,
-    p_ptr: *const f64,
-    q_ptr: *mut f64,
-    ps0_p: *const f64,
-    ps1_p: *const f64,
-    st: &mut Ic0Ks1State,
-) {
-    use std::arch::x86_64::*;
-
-    // SAFETY: caller guarantees valid bounds over `t0..t1`, stride-10 `s_ls_bar`, 12-elem `ps0_p`/`ps1_p`.
-    unsafe {
-        let mut qs0_0 = _mm256_load_pd(st.qs0.as_ptr());
-        let mut qs0_1 = _mm256_load_pd(st.qs0.as_ptr().add(4));
-        let mut qs0_89 = _mm_load_pd(st.qs0.as_ptr().add(8));
-        let mut qs1_0 = _mm256_load_pd(st.qs1.as_ptr());
-        let mut qs1_1 = _mm256_load_pd(st.qs1.as_ptr().add(4));
-        let mut qs1_89 = _mm_load_pd(st.qs1.as_ptr().add(8));
-        let mut pq_v = _mm_load_pd(st.pq.as_ptr());
-
-        for i in t0..t1 {
-            if i + 4 < t1 {
-                let prow = s_ls_bar.add((i + 4) * 10);
-                _mm_prefetch(prow.cast::<i8>(), _MM_HINT_T0);
-                _mm_prefetch(prow.add(8).cast::<i8>(), _MM_HINT_T0);
-            }
-            let pi = _mm_loadu_pd(p_ptr.add(i * 2));
-            let pi0 = _mm256_broadcast_sd(&*p_ptr.add(i * 2));
-            let pi1 = _mm256_broadcast_sd(&*p_ptr.add(i * 2 + 1));
-            let row = s_ls_bar.add(i * 10);
-            let sv0 = _mm256_loadu_pd(row);
-            let sv1 = _mm256_loadu_pd(row.add(4));
-            let sv2 = _mm_loadu_pd(row.add(8));
-            let d0 = _mm256_fmadd_pd(sv1, _mm256_loadu_pd(ps0_p.add(4)), _mm256_mul_pd(sv0, _mm256_loadu_pd(ps0_p)));
-            let d1 = _mm256_fmadd_pd(sv1, _mm256_loadu_pd(ps1_p.add(4)), _mm256_mul_pd(sv0, _mm256_loadu_pd(ps1_p)));
-            qs0_0 = _mm256_fmadd_pd(sv0, pi0, qs0_0);
-            qs1_0 = _mm256_fmadd_pd(sv0, pi1, qs1_0);
-            qs0_1 = _mm256_fmadd_pd(sv1, pi0, qs0_1);
-            qs1_1 = _mm256_fmadd_pd(sv1, pi1, qs1_1);
-            qs0_89 = _mm_fmadd_pd(sv2, _mm256_castpd256_pd128(pi0), qs0_89);
-            qs1_89 = _mm_fmadd_pd(sv2, _mm256_castpd256_pd128(pi1), qs1_89);
-            let h = _mm256_add_pd(_mm256_unpacklo_pd(d0, d1), _mm256_unpackhi_pd(d0, d1));
-            let h128 = _mm_add_pd(_mm256_castpd256_pd128(h), _mm256_extractf128_pd::<1>(h));
-            let t0_v = _mm_mul_pd(sv2, _mm_loadu_pd(ps0_p.add(8)));
-            let t1_v = _mm_mul_pd(sv2, _mm_loadu_pd(ps1_p.add(8)));
-            let t128 = _mm_add_pd(_mm_unpacklo_pd(t0_v, t1_v), _mm_unpackhi_pd(t0_v, t1_v));
-            let qp = q_ptr.add(i * 2);
-            let qv = _mm_add_pd(_mm_loadu_pd(qp), _mm_add_pd(h128, t128));
-            _mm_storeu_pd(qp, qv);
-            pq_v = _mm_fmadd_pd(pi, qv, pq_v);
-        }
-
-        _mm256_store_pd(st.qs0.as_mut_ptr(), qs0_0);
-        _mm256_store_pd(st.qs0.as_mut_ptr().add(4), qs0_1);
-        _mm_store_pd(st.qs0.as_mut_ptr().add(8), qs0_89);
-        _mm256_store_pd(st.qs1.as_mut_ptr(), qs1_0);
-        _mm256_store_pd(st.qs1.as_mut_ptr().add(4), qs1_1);
-        _mm_store_pd(st.qs1.as_mut_ptr().add(8), qs1_89);
-        _mm_store_pd(st.pq.as_mut_ptr(), pq_v);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-unsafe fn ic0_spmv_ks2_tile_w2_avx2(
-    t0: usize,
-    t1: usize,
-    ks_pad: usize,
-    s_ls_bar: *const f64,
-    p_ptr: *const f64,
-    q_ptr: *mut f64,
-    ps0_p: *const f64,
-    ps1_p: *const f64,
-    qs0_p: *mut f64,
-    qs1_p: *mut f64,
-    pq_p: *mut f64,
-) {
-    use std::arch::x86_64::*;
-
-    // SAFETY: caller guarantees valid bounds over `t0..t1`, `ks_pad`-strided `s_ls_bar`, valid `ps`/`qs`/`pq` buffers.
-    unsafe {
-        let mut pq_v = _mm_loadu_pd(pq_p);
-        for i in t0..t1 {
-            if i + 4 < t1 {
-                let prow = s_ls_bar.add((i + 4) * ks_pad);
-                _mm_prefetch(prow.cast::<i8>(), _MM_HINT_T0);
-                if ks_pad > 8 {
-                    _mm_prefetch(prow.add(8).cast::<i8>(), _MM_HINT_T0);
+            let mut qv = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(s01), _mm256_extractf128_pd::<1>(s01)), q_rem);
+            if KS_MODE == 1 {
+                let row = s_ls_bar.add(i * 10);
+                let pi0 = _mm256_broadcast_sd(&*p_ptr.add(i * 2));
+                let pi1 = _mm256_broadcast_sd(&*p_ptr.add(i * 2 + 1));
+                let sv0 = _mm256_loadu_pd(row);
+                let sv1 = _mm256_loadu_pd(row.add(4));
+                let sv2 = _mm_loadu_pd(row.add(8));
+                let d0 = _mm256_fmadd_pd(sv1, _mm256_loadu_pd(ps0_p.add(4)), _mm256_mul_pd(sv0, _mm256_loadu_pd(ps0_p)));
+                let d1 = _mm256_fmadd_pd(sv1, _mm256_loadu_pd(ps1_p.add(4)), _mm256_mul_pd(sv0, _mm256_loadu_pd(ps1_p)));
+                qs0_0 = _mm256_fmadd_pd(sv0, pi0, qs0_0);
+                qs1_0 = _mm256_fmadd_pd(sv0, pi1, qs1_0);
+                qs0_1 = _mm256_fmadd_pd(sv1, pi0, qs0_1);
+                qs1_1 = _mm256_fmadd_pd(sv1, pi1, qs1_1);
+                qs0_89 = _mm_fmadd_pd(sv2, _mm256_castpd256_pd128(pi0), qs0_89);
+                qs1_89 = _mm_fmadd_pd(sv2, _mm256_castpd256_pd128(pi1), qs1_89);
+                let h = _mm256_add_pd(_mm256_unpacklo_pd(d0, d1), _mm256_unpackhi_pd(d0, d1));
+                let h128 = _mm_add_pd(_mm256_castpd256_pd128(h), _mm256_extractf128_pd::<1>(h));
+                let t0 = _mm_mul_pd(sv2, _mm_loadu_pd(ps0_p.add(8)));
+                let t1 = _mm_mul_pd(sv2, _mm_loadu_pd(ps1_p.add(8)));
+                let t128 = _mm_add_pd(_mm_unpacklo_pd(t0, t1), _mm_unpackhi_pd(t0, t1));
+                qv = _mm_add_pd(qv, _mm_add_pd(h128, t128));
+            } else if KS_MODE == 2 {
+                let row = s_ls_bar.add(i * ks_pad);
+                let pi0 = _mm256_broadcast_sd(&*p_ptr.add(i * 2));
+                let pi1 = _mm256_broadcast_sd(&*p_ptr.add(i * 2 + 1));
+                let mut d0 = _mm256_setzero_pd();
+                let mut d1 = _mm256_setzero_pd();
+                let mut a = 0usize;
+                while a + 4 <= ks_pad {
+                    let sv = _mm256_loadu_pd(row.add(a));
+                    d0 = _mm256_fmadd_pd(sv, _mm256_loadu_pd(ps0_p.add(a)), d0);
+                    d1 = _mm256_fmadd_pd(sv, _mm256_loadu_pd(ps1_p.add(a)), d1);
+                    let q0_p = qs0_arr.as_mut_ptr().add(a);
+                    let q1_p = qs1_arr.as_mut_ptr().add(a);
+                    _mm256_storeu_pd(q0_p, _mm256_fmadd_pd(sv, pi0, _mm256_loadu_pd(q0_p)));
+                    _mm256_storeu_pd(q1_p, _mm256_fmadd_pd(sv, pi1, _mm256_loadu_pd(q1_p)));
+                    a += 4;
+                }
+                if a > 0 {
+                    let h = _mm256_add_pd(_mm256_unpacklo_pd(d0, d1), _mm256_unpackhi_pd(d0, d1));
+                    qv = _mm_add_pd(qv, _mm_add_pd(_mm256_castpd256_pd128(h), _mm256_extractf128_pd::<1>(h)));
+                }
+                if a + 2 <= ks_pad {
+                    let sv2 = _mm_loadu_pd(row.add(a));
+                    let t0 = _mm_mul_pd(sv2, _mm_loadu_pd(ps0_p.add(a)));
+                    let t1 = _mm_mul_pd(sv2, _mm_loadu_pd(ps1_p.add(a)));
+                    qv = _mm_add_pd(qv, _mm_add_pd(_mm_unpacklo_pd(t0, t1), _mm_unpackhi_pd(t0, t1)));
+                    let q0_p = qs0_arr.as_mut_ptr().add(a);
+                    let q1_p = qs1_arr.as_mut_ptr().add(a);
+                    _mm_storeu_pd(q0_p, _mm_fmadd_pd(sv2, _mm256_castpd256_pd128(pi0), _mm_loadu_pd(q0_p)));
+                    _mm_storeu_pd(q1_p, _mm_fmadd_pd(sv2, _mm256_castpd256_pd128(pi1), _mm_loadu_pd(q1_p)));
                 }
             }
-            let pi = _mm_loadu_pd(p_ptr.add(i * 2));
-            let qp = q_ptr.add(i * 2);
-            let mut qv = _mm_loadu_pd(qp);
-            let row = s_ls_bar.add(i * ks_pad);
-            let pi0 = _mm256_broadcast_sd(&*p_ptr.add(i * 2));
-            let pi1 = _mm256_broadcast_sd(&*p_ptr.add(i * 2 + 1));
-            let mut d0 = _mm256_setzero_pd();
-            let mut d1 = _mm256_setzero_pd();
-            let mut a = 0usize;
-            while a + 4 <= ks_pad {
-                let sv = _mm256_loadu_pd(row.add(a));
-                d0 = _mm256_fmadd_pd(sv, _mm256_loadu_pd(ps0_p.add(a)), d0);
-                d1 = _mm256_fmadd_pd(sv, _mm256_loadu_pd(ps1_p.add(a)), d1);
-                let q0_p = qs0_p.add(a);
-                let q1_p = qs1_p.add(a);
-                _mm256_storeu_pd(q0_p, _mm256_fmadd_pd(sv, pi0, _mm256_loadu_pd(q0_p)));
-                _mm256_storeu_pd(q1_p, _mm256_fmadd_pd(sv, pi1, _mm256_loadu_pd(q1_p)));
-                a += 4;
-            }
-            if a > 0 {
-                let h = _mm256_add_pd(_mm256_unpacklo_pd(d0, d1), _mm256_unpackhi_pd(d0, d1));
-                qv = _mm_add_pd(qv, _mm_add_pd(_mm256_castpd256_pd128(h), _mm256_extractf128_pd::<1>(h)));
-            }
-            if a + 2 <= ks_pad {
-                let sv2 = _mm_loadu_pd(row.add(a));
-                let t0_v = _mm_mul_pd(sv2, _mm_loadu_pd(ps0_p.add(a)));
-                let t1_v = _mm_mul_pd(sv2, _mm_loadu_pd(ps1_p.add(a)));
-                qv = _mm_add_pd(qv, _mm_add_pd(_mm_unpacklo_pd(t0_v, t1_v), _mm_unpackhi_pd(t0_v, t1_v)));
-                let q0_p = qs0_p.add(a);
-                let q1_p = qs1_p.add(a);
-                _mm_storeu_pd(q0_p, _mm_fmadd_pd(sv2, _mm256_castpd256_pd128(pi0), _mm_loadu_pd(q0_p)));
-                _mm_storeu_pd(q1_p, _mm_fmadd_pd(sv2, _mm256_castpd256_pd128(pi1), _mm_loadu_pd(q1_p)));
-            }
-            _mm_storeu_pd(qp, qv);
+            _mm_storeu_pd(q_ptr.add(i * 2), qv);
             pq_v = _mm_fmadd_pd(pi, qv, pq_v);
         }
-        _mm_storeu_pd(pq_p, pq_v);
-    }
-}
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-unsafe fn ic0_spmv_chunk_w2_avx2_inner<const KS_MODE: usize, const PREF_P: bool, const P_N: usize, const Q_N: usize>(
-    v0: usize,
-    v1: usize,
-    ks: usize,
-    ks_pad: usize,
-    l_ptr: *const u32,
-    l_col: *const u32,
-    l_val: *const f64,
-    u_ptr: *const u32,
-    u_col: *const u32,
-    u_val: *const f64,
-    s_ls_bar: *const f64,
-    p_ptr: *const f64,
-    ps_ptr: *const f64,
-    q_ptr: *mut f64,
-    qs_dst: *mut f64,
-    pq_dst: *mut f64,
-) {
-    // SAFETY: caller ensures valid bounds over `v0..v1`, 16-sentinel padding on `l_col`/`u_col`, `ks_pad`-aligned `s_ls_bar`.
-    unsafe {
-        let lu_ctx = Ic0LuCtx { l_ptr, l_col, l_val, u_ptr, u_col, u_val, p_ptr, q_ptr };
-        if KS_MODE == 0 {
-            ic0_spmv_lu_tile_w2_avx2::<PREF_P, true>(v0, v1, &lu_ctx, pq_dst);
-            return;
-        }
-        let mut ps0_arr = [0.0f64; P_N];
-        let mut ps1_arr = [0.0f64; P_N];
-        for a in 0..ks {
-            *ps0_arr.get_unchecked_mut(a) = *ps_ptr.add(a * 2);
-            *ps1_arr.get_unchecked_mut(a) = *ps_ptr.add(a * 2 + 1);
-        }
-        const TILE: usize = 128;
+        _mm_storeu_pd(pq_dst, pq_v);
         if KS_MODE == 1 {
-            let mut st = Ic0Ks1State { qs0: [0.0; 12], qs1: [0.0; 12], pq: [0.0; 4] };
-            let mut t = v0;
-            while t < v1 {
-                let te = (t + TILE).min(v1);
-                ic0_spmv_lu_tile_w2_avx2::<PREF_P, false>(t, te, &lu_ctx, std::ptr::null_mut());
-                ic0_spmv_ks1_tile_w2_avx2(t, te, s_ls_bar, p_ptr, q_ptr, ps0_arr.as_ptr(), ps1_arr.as_ptr(), &mut st);
-                t = te;
-            }
-            *pq_dst = st.pq[0];
-            *pq_dst.add(1) = st.pq[1];
+            let mut q0_out = std::mem::MaybeUninit::<[f64; 10]>::uninit();
+            let mut q1_out = std::mem::MaybeUninit::<[f64; 10]>::uninit();
+            let q0p = q0_out.as_mut_ptr().cast::<f64>();
+            let q1p = q1_out.as_mut_ptr().cast::<f64>();
+            _mm256_storeu_pd(q0p, qs0_0);
+            _mm256_storeu_pd(q0p.add(4), qs0_1);
+            _mm_storeu_pd(q0p.add(8), qs0_89);
+            _mm256_storeu_pd(q1p, qs1_0);
+            _mm256_storeu_pd(q1p.add(4), qs1_1);
+            _mm_storeu_pd(q1p.add(8), qs1_89);
             for a in 0..ks {
-                *qs_dst.add(a * 2) = *st.qs0.get_unchecked(a);
-                *qs_dst.add(a * 2 + 1) = *st.qs1.get_unchecked(a);
+                *qs_dst.add(a * 2) = *q0p.add(a);
+                *qs_dst.add(a * 2 + 1) = *q1p.add(a);
             }
-        } else {
-            let mut qs0_arr = [0.0f64; Q_N];
-            let mut qs1_arr = [0.0f64; Q_N];
-            let mut pq_arr = [0.0f64; 2];
-            let mut t = v0;
-            while t < v1 {
-                let te = (t + TILE).min(v1);
-                ic0_spmv_lu_tile_w2_avx2::<PREF_P, false>(t, te, &lu_ctx, std::ptr::null_mut());
-                ic0_spmv_ks2_tile_w2_avx2(
-                    t, te, ks_pad, s_ls_bar, p_ptr, q_ptr, ps0_arr.as_ptr(), ps1_arr.as_ptr(),
-                    qs0_arr.as_mut_ptr(), qs1_arr.as_mut_ptr(), pq_arr.as_mut_ptr(),
-                );
-                t = te;
-            }
-            *pq_dst = pq_arr[0];
-            *pq_dst.add(1) = pq_arr[1];
+        } else if KS_MODE == 2 {
             for a in 0..ks {
                 *qs_dst.add(a * 2) = *qs0_arr.get_unchecked(a);
                 *qs_dst.add(a * 2 + 1) = *qs1_arr.get_unchecked(a);
@@ -14809,7 +14677,8 @@ unsafe fn vec_update_dot_chunk_avx2_w2(
     use std::arch::x86_64::*;
     // SAFETY: caller guarantees valid `v0..v1` ranges with stride 2.
     unsafe {
-        let gv = _mm256_broadcast_pd(&*(gamma.as_ptr().cast::<__m128d>()));
+        let g2 = _mm_loadu_pd(gamma.as_ptr());
+        let gv = _mm256_set_m128d(g2, g2);
         let mut tb_v = _mm256_setzero_pd();
         let mut rn_v = _mm256_setzero_pd();
         let mut j = v0;
@@ -14879,7 +14748,8 @@ unsafe fn update_p_chunk_avx2_w2(v0: usize, v1: usize, p_ptr: *mut f64, r_ptr: *
     use std::arch::x86_64::*;
     // SAFETY: caller guarantees valid `v0..v1` ranges with stride 2.
     unsafe {
-        let bv = _mm256_broadcast_pd(&*(beta.as_ptr().cast::<__m128d>()));
+        let b2 = _mm_loadu_pd(beta.as_ptr());
+        let bv = _mm256_set_m128d(b2, b2);
         let mut j = v0;
         while j + 2 <= v1 {
             let off = j * 2;

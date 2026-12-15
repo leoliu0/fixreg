@@ -673,9 +673,12 @@ unsafe fn mu_dev_exp_blk_avx2<const WITH_PREV: bool>(
             }
             let ev0 = crate::par::loadu_pd256(eta_p.add(a));
             let ev1 = crate::par::loadu_pd256(eta_p.add(a + 4));
+            // Update `vmin_all` before `exp` so `ev0`/`ev1` die immediately in range reduction (zero YMM spills).
+            // Operand order `min(min(ev0, ev1), vmin_all)` preserves `vmin_all` if `min(ev0, ev1)` is NaN
+            // (x86 `vminpd` returns src2 when src1 is NaN), and any non-normal block re-checks in `CHECK_FIN=true`.
+            vmin_all = _mm256_min_pd(_mm256_min_pd(ev0, ev1), vmin_all);
             let (ee0, ee1, normal) = super::family::exp_pd_avx2_x2_fast(ev0, ev1);
             let (m0, m1) = if normal {
-                vmin_all = _mm256_min_pd(vmin_all, _mm256_min_pd(ev0, ev1));
                 (_mm256_max_pd(ee0, mu_min), _mm256_max_pd(ee1, mu_min))
             } else {
                 blk_all_normal = false;
