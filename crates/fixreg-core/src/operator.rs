@@ -10216,7 +10216,7 @@ unsafe fn apply_nb2_r1_m10_id10_u16_avx2<
             }};
         }
 
-        let pref_guard = if UNIT { 40usize } else { 250usize };
+        let pref_guard = if UNIT { 30usize } else { 330usize };
         let s_fast_end = if PREFETCH && c1_len >= pref_guard {
             s_end.min((c1_len - pref_guard) / 10 + 1)
         } else {
@@ -10226,7 +10226,7 @@ unsafe fn apply_nb2_r1_m10_id10_u16_avx2<
             let s_start = s * 10;
             let cs = c1_ptr.add(s_start);
             if PREFETCH {
-                let nxt = cs.add(30);
+                let nxt = cs.add(20);
                 for j in 0..10 {
                     let c1 = *nxt.add(j) as usize;
                     if PA_S == 2 {
@@ -10237,8 +10237,8 @@ unsafe fn apply_nb2_r1_m10_id10_u16_avx2<
                     }
                 }
                 if !UNIT {
-                    _mm_prefetch::<_MM_HINT_NTA>(cw_base.add(s_start + 240).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_NTA>(cw_base.add(s_start + 248).cast::<i8>());
+                    _mm_prefetch::<_MM_HINT_NTA>(cw_base.add(s_start + 320).cast::<i8>());
+                    _mm_prefetch::<_MM_HINT_NTA>(cw_base.add(s_start + 328).cast::<i8>());
                 }
             }
             step_r1_u16_seg!(s, s_start, cs);
@@ -11702,7 +11702,7 @@ unsafe fn apply_nb2_r2_m10_id10_u16_avx2<
             }};
         }
 
-        let pref_guard = if UNIT { 40usize } else { 250usize };
+        let pref_guard = if UNIT { 30usize } else { 330usize };
         let s_fast_end = if PREFETCH && c1_len >= pref_guard {
             s_end.min((c1_len - pref_guard) / 10 + 1)
         } else {
@@ -11712,7 +11712,7 @@ unsafe fn apply_nb2_r2_m10_id10_u16_avx2<
             let s_start = s * 10;
             let cs = c1_ptr.add(s_start);
             if PREFETCH {
-                let nxt = cs.add(30);
+                let nxt = cs.add(20);
                 for j in 0..10 {
                     let c1 = *nxt.add(j) as usize;
                     if PA_S == 4 {
@@ -11723,8 +11723,8 @@ unsafe fn apply_nb2_r2_m10_id10_u16_avx2<
                     }
                 }
                 if !UNIT {
-                    _mm_prefetch::<_MM_HINT_NTA>(cw_base.add(s_start + 240).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_NTA>(cw_base.add(s_start + 248).cast::<i8>());
+                    _mm_prefetch::<_MM_HINT_NTA>(cw_base.add(s_start + 320).cast::<i8>());
+                    _mm_prefetch::<_MM_HINT_NTA>(cw_base.add(s_start + 328).cast::<i8>());
                 }
             }
             step_r2_u16_seg!(s, s_start, cs);
@@ -27510,11 +27510,12 @@ unsafe fn coupled_pass3_nb2_r2_id10_avx2<
         }
         // For `$c10 == true` (CONTIG10 sequential firm blocks, e.g. D10M), single-pass keeps `w0/1/2, rw0/1/2, wx0/1/2`
         // live in registers across Pass A -> Pass B with `pref_c = 40`, eliminating the reload/recompute of `w/x/y/rw/wx`.
-        // For `$c10 == false` (random firms, e.g. S10M), two-pass L1-resident Pass A -> Pass B with `pref_c = 60` stays faster.
+        // For `$c10 == false` (random firms, e.g. S10M), two-pass L1-resident Pass A -> Pass B with `pref_c = 40` and
+        // non-temporal streaming prefetches (`_MM_HINT_NTA`) on `y/x/w` keeps `acc1_ptr` hot in L2/L3.
         macro_rules! process_seg_k_body {
             ($c10:expr, $sr_k:expr, $seg_c:expr, $w_k:expr, $inv:expr) => {{
                 let seg_c = $seg_c;
-                let pref_c: usize = if $c10 { 40 } else { 60 };
+                let pref_c: usize = 40;
                 if DO_PREFETCH && seg_c + pref_c + 9 < ncells {
                     if $c10 {
                         let r0_n = if USE_C16 {
@@ -27536,6 +27537,17 @@ unsafe fn coupled_pass3_nb2_r2_id10_avx2<
                                 (*pk_ptr.add(seg_c + pref_c + off) as usize) >> 8
                             };
                             _mm_prefetch::<_MM_HINT_T0>(acc1_ptr.add(c1_n * 4).cast::<i8>());
+                        }
+                        if seg_c + 256 <= ncells {
+                            _mm_prefetch::<_MM_HINT_NTA>(y_all_ptr.add(seg_c + 240).cast::<i8>());
+                            _mm_prefetch::<_MM_HINT_NTA>(y_all_ptr.add(seg_c + 248).cast::<i8>());
+                            _mm_prefetch::<_MM_HINT_NTA>(x_all_ptr.add(seg_c + 240).cast::<i8>());
+                            _mm_prefetch::<_MM_HINT_NTA>(x_all_ptr.add(seg_c + 248).cast::<i8>());
+                        }
+                        if ALL_ID10 && ($sr_k) + 25 < sr_hi {
+                            let w_pf = ($w_k).add(240);
+                            _mm_prefetch::<_MM_HINT_NTA>(w_pf.cast::<i8>());
+                            _mm_prefetch::<_MM_HINT_NTA>(w_pf.add(8).cast::<i8>());
                         }
                     }
                 }

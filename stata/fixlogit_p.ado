@@ -1,4 +1,4 @@
-*! version 0.6.0  fixlogit: predict
+*! version 0.6.1  fixlogit: predict
 program define fixlogit_p
 	version 16
 	_assert "`e(cmd)'" == "fixlogit"

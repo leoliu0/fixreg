@@ -384,7 +384,6 @@ impl BandBorderChol {
                 i += 1;
             }
         }
-        self.l_band.fill(0.0);
         self.l_bi.fill(0.0);
         self.s_bb.fill(0.0);
         self.has_border.fill(0);
@@ -400,6 +399,8 @@ impl BandBorderChol {
         }
 
         // SAFETY: all slices bounded above; zero-check via `_CMP_NEQ_UQ` preserves IEEE `v != 0.0` (including NaN).
+        // Because `orig_to_new` is strictly increasing on interior vertices `0..nb`, every interior row `n_lo`
+        // is initialized/overwritten at `lo` before any `+=` from `out_pairs` (same row or earlier rows) touches it.
         unsafe {
             let zero = _mm256_setzero_pd();
             let scatter = |a: usize, b: usize, vs: f64| -> bool {
@@ -424,37 +425,81 @@ impl BandBorderChol {
             for lo in 0..n {
                 let n_lo = *o2n_p.add(lo) as usize;
                 let s_lo = *scale_p.add(n_lo);
-                let max_d = (n - 1 - lo).min(raw_bw);
                 let row_p = rband_p.add(lo * raw_bw);
-                let mut d = 0usize;
-                while d + 4 <= max_d {
-                    let v = loadu_pd256(row_p.add(d));
-                    let mut m = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_NEQ_UQ>(v, zero)) as u32;
-                    while m != 0 {
-                        let bit = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        let dd = d + bit;
-                        let vs = *row_p.add(dd);
-                        let hi = lo + 1 + dd;
-                        let n_hi = *o2n_p.add(hi) as usize;
-                        let scaled = vs * s_lo * *scale_p.add(n_hi);
-                        if !scatter(n_lo, n_hi, scaled) {
+                if eff_bw <= raw_bw
+                    && n_lo + raw_bw < nb
+                    && lo + raw_bw < n
+                    && *o2n_p.add(lo + raw_bw) as usize == n_lo + raw_bw
+                {
+                    let dst_p = l_band_p.add(n_lo * eff_bw);
+                    let sc_p = scale_p.add(n_lo + 1);
+                    let vs_lo = _mm256_set1_pd(s_lo);
+                    if eff_bw == 9 {
+                        let v0 = loadu_pd256(row_p);
+                        let sc0 = loadu_pd256(sc_p);
+                        storeu_pd256(dst_p, _mm256_mul_pd(_mm256_mul_pd(v0, vs_lo), sc0));
+                        let v1 = loadu_pd256(row_p.add(4));
+                        let sc1 = loadu_pd256(sc_p.add(4));
+                        storeu_pd256(dst_p.add(4), _mm256_mul_pd(_mm256_mul_pd(v1, vs_lo), sc1));
+                        *dst_p.add(8) = (*row_p.add(8) * s_lo) * *sc_p.add(8);
+                    } else {
+                        let mut d = 0usize;
+                        while d + 4 <= eff_bw {
+                            let v = loadu_pd256(row_p.add(d));
+                            let sc = loadu_pd256(sc_p.add(d));
+                            storeu_pd256(dst_p.add(d), _mm256_mul_pd(_mm256_mul_pd(v, vs_lo), sc));
+                            d += 4;
+                        }
+                        if d + 2 <= eff_bw {
+                            let v = _mm_loadu_pd(row_p.add(d));
+                            let sc = _mm_loadu_pd(sc_p.add(d));
+                            _mm_storeu_pd(dst_p.add(d), _mm_mul_pd(_mm_mul_pd(v, _mm256_castpd256_pd128(vs_lo)), sc));
+                            d += 2;
+                        }
+                        if d < eff_bw {
+                            *dst_p.add(d) = (*row_p.add(d) * s_lo) * *sc_p.add(d);
+                        }
+                    }
+                    for d in eff_bw..raw_bw {
+                        if *row_p.add(d) != 0.0 {
                             return false;
                         }
                     }
-                    d += 4;
-                }
-                while d < max_d {
-                    let v = *row_p.add(d);
-                    if v != 0.0 {
-                        let hi = lo + 1 + d;
-                        let n_hi = *o2n_p.add(hi) as usize;
-                        let scaled = v * s_lo * *scale_p.add(n_hi);
-                        if !scatter(n_lo, n_hi, scaled) {
-                            return false;
-                        }
+                } else {
+                    if n_lo < nb {
+                        std::ptr::write_bytes(l_band_p.add(n_lo * eff_bw), 0, eff_bw);
                     }
-                    d += 1;
+                    let max_d = (n - 1 - lo).min(raw_bw);
+                    let mut d = 0usize;
+                    while d + 4 <= max_d {
+                        let v = loadu_pd256(row_p.add(d));
+                        let mut m = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_NEQ_UQ>(v, zero)) as u32;
+                        while m != 0 {
+                            let bit = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let dd = d + bit;
+                            let vs = *row_p.add(dd);
+                            let hi = lo + 1 + dd;
+                            let n_hi = *o2n_p.add(hi) as usize;
+                            let scaled = vs * s_lo * *scale_p.add(n_hi);
+                            if !scatter(n_lo, n_hi, scaled) {
+                                return false;
+                            }
+                        }
+                        d += 4;
+                    }
+                    while d < max_d {
+                        let v = *row_p.add(d);
+                        if v != 0.0 {
+                            let hi = lo + 1 + d;
+                            let n_hi = *o2n_p.add(hi) as usize;
+                            let scaled = v * s_lo * *scale_p.add(n_hi);
+                            if !scatter(n_lo, n_hi, scaled) {
+                                return false;
+                            }
+                        }
+                        d += 1;
+                    }
                 }
                 if has_out {
                     let o0 = raw.out_off[lo] as usize;
@@ -583,6 +628,82 @@ impl BandBorderChol {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
+    #[inline(never)]
+    unsafe fn syrk_sbb_p8_avx2(nb: usize, l_bi_p: *const f64, wd_p: *const f64, hb_p: *const u8, s_bb_p: *mut f64) {
+        use std::arch::x86_64::*;
+
+        // Decoupled 12-YMM register-resident 8x8 upper-triangular Schur complement update:
+        // `s_bb[b1, b2] -= sum_{j: hb[j]!=0} u_bi[j, b1] * (u_bi[j, b2] * dj)`.
+        // 12 YMM accumulators + 3 scratch YMMs = 15 YMMs -> zero register spills on Zen 3.
+        unsafe {
+            let mut s0_lo = loadu_pd256(s_bb_p);
+            let mut s0_hi = loadu_pd256(s_bb_p.add(4));
+            let mut s1_lo = loadu_pd256(s_bb_p.add(8));
+            let mut s1_hi = loadu_pd256(s_bb_p.add(12));
+            let mut s2_lo = loadu_pd256(s_bb_p.add(16));
+            let mut s2_hi = loadu_pd256(s_bb_p.add(20));
+            let mut s3_lo = loadu_pd256(s_bb_p.add(24));
+            let mut s3_hi = loadu_pd256(s_bb_p.add(28));
+            let mut s4_hi = loadu_pd256(s_bb_p.add(36));
+            let mut s5_hi = loadu_pd256(s_bb_p.add(44));
+            let mut s6_hi = loadu_pd256(s_bb_p.add(52));
+            let mut s7_hi = loadu_pd256(s_bb_p.add(60));
+
+            for j in 0..nb {
+                if *hb_p.add(j) == 0 {
+                    continue;
+                }
+                let bi_p = l_bi_p.add(j * 8);
+                let vdj = _mm256_broadcast_sd(&*wd_p.add(j));
+                let f03 = _mm256_mul_pd(loadu_pd256(bi_p), vdj);
+                let f47 = _mm256_mul_pd(loadu_pd256(bi_p.add(4)), vdj);
+
+                let u0 = _mm256_broadcast_sd(&*bi_p);
+                s0_lo = _mm256_fnmadd_pd(u0, f03, s0_lo);
+                s0_hi = _mm256_fnmadd_pd(u0, f47, s0_hi);
+
+                let u1 = _mm256_broadcast_sd(&*bi_p.add(1));
+                s1_lo = _mm256_fnmadd_pd(u1, f03, s1_lo);
+                s1_hi = _mm256_fnmadd_pd(u1, f47, s1_hi);
+
+                let u2 = _mm256_broadcast_sd(&*bi_p.add(2));
+                s2_lo = _mm256_fnmadd_pd(u2, f03, s2_lo);
+                s2_hi = _mm256_fnmadd_pd(u2, f47, s2_hi);
+
+                let u3 = _mm256_broadcast_sd(&*bi_p.add(3));
+                s3_lo = _mm256_fnmadd_pd(u3, f03, s3_lo);
+                s3_hi = _mm256_fnmadd_pd(u3, f47, s3_hi);
+
+                s4_hi = _mm256_fnmadd_pd(_mm256_broadcast_sd(&*bi_p.add(4)), f47, s4_hi);
+                s5_hi = _mm256_fnmadd_pd(_mm256_broadcast_sd(&*bi_p.add(5)), f47, s5_hi);
+                s6_hi = _mm256_fnmadd_pd(_mm256_broadcast_sd(&*bi_p.add(6)), f47, s6_hi);
+                s7_hi = _mm256_fnmadd_pd(_mm256_broadcast_sd(&*bi_p.add(7)), f47, s7_hi);
+            }
+
+            let mut tmp = Align32([0.0f64; 64]);
+            let tp = tmp.0.as_mut_ptr();
+            _mm256_store_pd(tp, s0_lo);
+            _mm256_store_pd(tp.add(4), s0_hi);
+            _mm256_store_pd(tp.add(8), s1_lo);
+            _mm256_store_pd(tp.add(12), s1_hi);
+            _mm256_store_pd(tp.add(16), s2_lo);
+            _mm256_store_pd(tp.add(20), s2_hi);
+            _mm256_store_pd(tp.add(24), s3_lo);
+            _mm256_store_pd(tp.add(28), s3_hi);
+            _mm256_store_pd(tp.add(36), s4_hi);
+            _mm256_store_pd(tp.add(44), s5_hi);
+            _mm256_store_pd(tp.add(52), s6_hi);
+            _mm256_store_pd(tp.add(60), s7_hi);
+            for b1 in 0..8usize {
+                for b2 in b1..8usize {
+                    *s_bb_p.add(b1 * 8 + b2) = *tp.add(b1 * 8 + b2);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
     unsafe fn factor_in_place_avx2(&mut self) {
         use std::arch::x86_64::*;
 
@@ -611,25 +732,25 @@ impl BandBorderChol {
 
         // SAFETY: exact buffer bounds verified by `assert!` above.
         unsafe {
-            for j in 0..nb {
-                let dj = *wd_p.add(j);
-                let m_j = bw.min(nb - 1 - j);
-                let row_p = l_band_p.add(j * bw);
-                let hb = p > 0 && *hb_p.add(j) != 0;
-                if !dj.is_finite() || dj <= PIVOT_TOL {
-                    *inv_d_p.add(j) = 1.0 / GROUND;
-                    std::ptr::write_bytes(row_p, 0, m_j);
-                    if hb {
-                        std::ptr::write_bytes(l_bi_p.add(j * p), 0, p);
-                        *hb_p.add(j) = 0;
+            if bw == 9 && p == 8 {
+                let nb_main = nb.saturating_sub(9);
+                for j in 0..nb_main {
+                    let dj = *wd_p.add(j);
+                    let row_p = l_band_p.add(j * 9);
+                    let hb = *hb_p.add(j) != 0;
+                    if !dj.is_finite() || dj <= PIVOT_TOL {
+                        *inv_d_p.add(j) = 1.0 / GROUND;
+                        std::ptr::write_bytes(row_p, 0, 9);
+                        if hb {
+                            std::ptr::write_bytes(l_bi_p.add(j * 8), 0, 8);
+                            *hb_p.add(j) = 0;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                let inv = 1.0 / dj;
-                *inv_d_p.add(j) = inv;
-                let vinv = _mm256_set1_pd(inv);
-                if bw == 9 && m_j == 9 {
-                    // Register-resident bw == 9 elimination: zero branches, zero stack STLF stalls.
+                    let inv = 1.0 / dj;
+                    *inv_d_p.add(j) = inv;
+                    let vinv = _mm256_set1_pd(inv);
+
                     let f03 = loadu_pd256(row_p);
                     let f47 = loadu_pd256(row_p.add(4));
                     let f8 = *row_p.add(8);
@@ -698,21 +819,57 @@ impl BandBorderChol {
                     let k8 = row_p.add(72);
                     let u7_s = _mm_cvtsd_f64(_mm_unpackhi_pd(u67, u67));
                     *k8 = u7_s.mul_add(-f8, *k8);
-                } else {
-                    let mut t = 0usize;
-                    while t + 4 <= m_j {
-                        let fv = loadu_pd256(row_p.add(t));
-                        _mm256_store_pd(f_p.add(t), fv);
-                        storeu_pd256(row_p.add(t), _mm256_mul_pd(fv, vinv));
-                        t += 4;
+
+                    if hb {
+                        let bi_p = l_bi_p.add(j * 8);
+                        let b03 = loadu_pd256(bi_p);
+                        let b47 = loadu_pd256(bi_p.add(4));
+                        storeu_pd256(bi_p, _mm256_mul_pd(b03, vinv));
+                        storeu_pd256(bi_p.add(4), _mm256_mul_pd(b47, vinv));
+                        hb_p.add(j + 1).cast::<u64>().write_unaligned(0x0101_0101_0101_0101u64);
+                        *hb_p.add(j + 9) = 1;
+
+                        macro_rules! upd_bi_p8 {
+                            ($off:expr, $vu:expr) => {{
+                                let kp = bi_p.add($off);
+                                let vu = $vu;
+                                storeu_pd256(kp, _mm256_fnmadd_pd(vu, b03, loadu_pd256(kp)));
+                                storeu_pd256(kp.add(4), _mm256_fnmadd_pd(vu, b47, loadu_pd256(kp.add(4))));
+                            }};
+                        }
+                        upd_bi_p8!(8, _mm256_permute4x64_pd::<0x00>(u03));
+                        upd_bi_p8!(16, _mm256_permute4x64_pd::<0x55>(u03));
+                        upd_bi_p8!(24, _mm256_permute4x64_pd::<0xaa>(u03));
+                        upd_bi_p8!(32, _mm256_permute4x64_pd::<0xff>(u03));
+                        upd_bi_p8!(40, _mm256_permute4x64_pd::<0x00>(u47));
+                        upd_bi_p8!(48, _mm256_permute4x64_pd::<0x55>(u47));
+                        upd_bi_p8!(56, _mm256_permute4x64_pd::<0xaa>(u47));
+                        upd_bi_p8!(64, _mm256_permute4x64_pd::<0xff>(u47));
+                        upd_bi_p8!(72, _mm256_set1_pd(u8));
                     }
-                    while t < m_j {
+                }
+                for j in nb_main..nb {
+                    let dj = *wd_p.add(j);
+                    let m_j = 9usize.min(nb - 1 - j);
+                    let row_p = l_band_p.add(j * 9);
+                    let hb = *hb_p.add(j) != 0;
+                    if !dj.is_finite() || dj <= PIVOT_TOL {
+                        *inv_d_p.add(j) = 1.0 / GROUND;
+                        std::ptr::write_bytes(row_p, 0, m_j);
+                        if hb {
+                            std::ptr::write_bytes(l_bi_p.add(j * 8), 0, 8);
+                            *hb_p.add(j) = 0;
+                        }
+                        continue;
+                    }
+                    let inv = 1.0 / dj;
+                    *inv_d_p.add(j) = inv;
+                    let vinv = _mm256_set1_pd(inv);
+                    for t in 0..m_j {
                         let fv = *row_p.add(t);
                         *f_p.add(t) = fv;
                         *row_p.add(t) = fv * inv;
-                        t += 1;
                     }
-
                     for t in 0..m_j {
                         let fv = *f_p.add(t);
                         if fv == 0.0 {
@@ -723,89 +880,230 @@ impl BandBorderChol {
                         *wd_p.add(k) = ut.mul_add(-fv, *wd_p.add(k));
                         let rem = m_j - 1 - t;
                         if rem > 0 {
-                            let k_p = l_band_p.add(k * bw);
+                            let k_p = l_band_p.add(k * 9);
                             let src_p = f_p.add(t + 1);
-                            let vut = _mm256_set1_pd(ut);
-                            let mut r = 0usize;
-                            while r + 4 <= rem {
-                                let cur = loadu_pd256(k_p.add(r));
-                                let fb = loadu_pd256(src_p.add(r));
-                                storeu_pd256(k_p.add(r), _mm256_fnmadd_pd(vut, fb, cur));
-                                r += 4;
-                            }
-                            if r + 2 <= rem {
-                                let cur = _mm_loadu_pd(k_p.add(r));
-                                let fb = _mm_loadu_pd(src_p.add(r));
-                                _mm_storeu_pd(k_p.add(r), _mm_fnmadd_pd(_mm256_castpd256_pd128(vut), fb, cur));
-                                r += 2;
-                            }
-                            if r < rem {
+                            for r in 0..rem {
                                 *k_p.add(r) = ut.mul_add(-*src_p.add(r), *k_p.add(r));
                             }
                         }
                     }
-                }
-
-                if hb {
-                    let bi_p = l_bi_p.add(j * p);
-                    let mut b = 0usize;
-                    while b + 4 <= p {
-                        let fb = loadu_pd256(bi_p.add(b));
-                        _mm256_store_pd(b_p.add(b), fb);
-                        storeu_pd256(bi_p.add(b), _mm256_mul_pd(fb, vinv));
-                        b += 4;
-                    }
-                    while b < p {
-                        let fb = *bi_p.add(b);
-                        *b_p.add(b) = fb;
-                        *bi_p.add(b) = fb * inv;
-                        b += 1;
-                    }
-                    for t in 0..m_j {
-                        let ut = *row_p.add(t);
-                        if ut != 0.0 {
-                            let k = j + 1 + t;
-                            *hb_p.add(k) = 1;
-                            let k_p = l_bi_p.add(k * p);
-                            let vut = _mm256_set1_pd(ut);
-                            let mut b = 0usize;
-                            while b + 4 <= p {
-                                let cur = loadu_pd256(k_p.add(b));
-                                let bb = _mm256_load_pd(b_p.add(b));
-                                storeu_pd256(k_p.add(b), _mm256_fnmadd_pd(vut, bb, cur));
-                                b += 4;
-                            }
-                            if b + 2 <= p {
-                                let cur = _mm_loadu_pd(k_p.add(b));
-                                let bb = _mm_loadu_pd(b_p.add(b));
-                                _mm_storeu_pd(k_p.add(b), _mm_fnmadd_pd(_mm256_castpd256_pd128(vut), bb, cur));
-                                b += 2;
-                            }
-                            if b < p {
-                                *k_p.add(b) = ut.mul_add(-*b_p.add(b), *k_p.add(b));
+                    if hb {
+                        let bi_p = l_bi_p.add(j * 8);
+                        let b03 = loadu_pd256(bi_p);
+                        let b47 = loadu_pd256(bi_p.add(4));
+                        storeu_pd256(bi_p, _mm256_mul_pd(b03, vinv));
+                        storeu_pd256(bi_p.add(4), _mm256_mul_pd(b47, vinv));
+                        for t in 0..m_j {
+                            let ut = *row_p.add(t);
+                            if ut != 0.0 {
+                                let k = j + 1 + t;
+                                *hb_p.add(k) = 1;
+                                let kp = l_bi_p.add(k * 8);
+                                let vut = _mm256_set1_pd(ut);
+                                storeu_pd256(kp, _mm256_fnmadd_pd(vut, b03, loadu_pd256(kp)));
+                                storeu_pd256(kp.add(4), _mm256_fnmadd_pd(vut, b47, loadu_pd256(kp.add(4))));
                             }
                         }
                     }
-                    for b1 in 0..p {
-                        let wb1 = *bi_p.add(b1);
-                        if wb1 != 0.0 {
-                            let s_p = s_bb_p.add(b1 * p);
-                            let vw = _mm256_set1_pd(wb1);
-                            let mut b2 = b1;
-                            while b2 + 4 <= p {
-                                let cur = loadu_pd256(s_p.add(b2));
-                                let bb = loadu_pd256(b_p.add(b2));
-                                storeu_pd256(s_p.add(b2), _mm256_fnmadd_pd(vw, bb, cur));
-                                b2 += 4;
+                }
+                Self::syrk_sbb_p8_avx2(nb, l_bi_p, wd_p, hb_p, s_bb_p);
+            } else {
+                for j in 0..nb {
+                    let dj = *wd_p.add(j);
+                    let m_j = bw.min(nb - 1 - j);
+                    let row_p = l_band_p.add(j * bw);
+                    let hb = p > 0 && *hb_p.add(j) != 0;
+                    if !dj.is_finite() || dj <= PIVOT_TOL {
+                        *inv_d_p.add(j) = 1.0 / GROUND;
+                        std::ptr::write_bytes(row_p, 0, m_j);
+                        if hb {
+                            std::ptr::write_bytes(l_bi_p.add(j * p), 0, p);
+                            *hb_p.add(j) = 0;
+                        }
+                        continue;
+                    }
+                    let inv = 1.0 / dj;
+                    *inv_d_p.add(j) = inv;
+                    let vinv = _mm256_set1_pd(inv);
+                    if bw == 9 && m_j == 9 {
+                        // Register-resident bw == 9 elimination: zero branches, zero stack STLF stalls.
+                        let f03 = loadu_pd256(row_p);
+                        let f47 = loadu_pd256(row_p.add(4));
+                        let f8 = *row_p.add(8);
+                        let u03 = _mm256_mul_pd(f03, vinv);
+                        let u47 = _mm256_mul_pd(f47, vinv);
+                        let u8 = f8 * inv;
+                        storeu_pd256(row_p, u03);
+                        storeu_pd256(row_p.add(4), u47);
+                        *row_p.add(8) = u8;
+
+                        let wj1 = wd_p.add(j + 1);
+                        storeu_pd256(wj1, _mm256_fnmadd_pd(u03, f03, loadu_pd256(wj1)));
+                        storeu_pd256(wj1.add(4), _mm256_fnmadd_pd(u47, f47, loadu_pd256(wj1.add(4))));
+                        *wj1.add(8) = u8.mul_add(-f8, *wj1.add(8));
+
+                        let f25 = _mm256_permute2f128_pd::<0x21>(f03, f47);
+                        let f67_128 = _mm256_extractf128_pd::<1>(f47);
+                        let f67_8z = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(f67_128), _mm_set_sd(f8));
+                        let f14 = _mm256_shuffle_pd::<0x5>(f03, f25);
+                        let f58 = _mm256_shuffle_pd::<0x5>(f47, f67_8z);
+                        let f36 = _mm256_shuffle_pd::<0x5>(f25, f47);
+                        let f78_128 = _mm256_extractf128_pd::<1>(f58);
+
+                        let u01 = _mm256_castpd256_pd128(u03);
+                        let u23 = _mm256_extractf128_pd::<1>(u03);
+                        let u45 = _mm256_castpd256_pd128(u47);
+                        let u67 = _mm256_extractf128_pd::<1>(u47);
+
+                        let k1 = row_p.add(9);
+                        let vu0 = _mm256_broadcastsd_pd(u01);
+                        storeu_pd256(k1, _mm256_fnmadd_pd(vu0, f14, loadu_pd256(k1)));
+                        storeu_pd256(k1.add(4), _mm256_fnmadd_pd(vu0, f58, loadu_pd256(k1.add(4))));
+
+                        let k2 = row_p.add(18);
+                        let u1_s = _mm_cvtsd_f64(_mm_unpackhi_pd(u01, u01));
+                        let vu1 = _mm256_set1_pd(u1_s);
+                        storeu_pd256(k2, _mm256_fnmadd_pd(vu1, f25, loadu_pd256(k2)));
+                        _mm_storeu_pd(k2.add(4), _mm_fnmadd_pd(_mm256_castpd256_pd128(vu1), f67_128, _mm_loadu_pd(k2.add(4))));
+                        *k2.add(6) = u1_s.mul_add(-f8, *k2.add(6));
+
+                        let k3 = row_p.add(27);
+                        let vu2 = _mm256_broadcastsd_pd(u23);
+                        storeu_pd256(k3, _mm256_fnmadd_pd(vu2, f36, loadu_pd256(k3)));
+                        _mm_storeu_pd(k3.add(4), _mm_fnmadd_pd(_mm256_castpd256_pd128(vu2), f78_128, _mm_loadu_pd(k3.add(4))));
+
+                        let k4 = row_p.add(36);
+                        let u3_s = _mm_cvtsd_f64(_mm_unpackhi_pd(u23, u23));
+                        let vu3 = _mm256_set1_pd(u3_s);
+                        storeu_pd256(k4, _mm256_fnmadd_pd(vu3, f47, loadu_pd256(k4)));
+                        *k4.add(4) = u3_s.mul_add(-f8, *k4.add(4));
+
+                        let k5 = row_p.add(45);
+                        let vu4 = _mm256_broadcastsd_pd(u45);
+                        storeu_pd256(k5, _mm256_fnmadd_pd(vu4, f58, loadu_pd256(k5)));
+
+                        let k6 = row_p.add(54);
+                        let u5_s = _mm_cvtsd_f64(_mm_unpackhi_pd(u45, u45));
+                        let vu5_2 = _mm_set1_pd(u5_s);
+                        _mm_storeu_pd(k6, _mm_fnmadd_pd(vu5_2, f67_128, _mm_loadu_pd(k6)));
+                        *k6.add(2) = u5_s.mul_add(-f8, *k6.add(2));
+
+                        let k7 = row_p.add(63);
+                        let vu6_2 = _mm_movedup_pd(u67);
+                        _mm_storeu_pd(k7, _mm_fnmadd_pd(vu6_2, f78_128, _mm_loadu_pd(k7)));
+
+                        let k8 = row_p.add(72);
+                        let u7_s = _mm_cvtsd_f64(_mm_unpackhi_pd(u67, u67));
+                        *k8 = u7_s.mul_add(-f8, *k8);
+                    } else {
+                        let mut t = 0usize;
+                        while t + 4 <= m_j {
+                            let fv = loadu_pd256(row_p.add(t));
+                            _mm256_store_pd(f_p.add(t), fv);
+                            storeu_pd256(row_p.add(t), _mm256_mul_pd(fv, vinv));
+                            t += 4;
+                        }
+                        while t < m_j {
+                            let fv = *row_p.add(t);
+                            *f_p.add(t) = fv;
+                            *row_p.add(t) = fv * inv;
+                            t += 1;
+                        }
+
+                        for t in 0..m_j {
+                            let fv = *f_p.add(t);
+                            if fv == 0.0 {
+                                continue;
                             }
-                            if b2 + 2 <= p {
-                                let cur = _mm_loadu_pd(s_p.add(b2));
-                                let bb = _mm_loadu_pd(b_p.add(b2));
-                                _mm_storeu_pd(s_p.add(b2), _mm_fnmadd_pd(_mm256_castpd256_pd128(vw), bb, cur));
-                                b2 += 2;
+                            let ut = *row_p.add(t);
+                            let k = j + 1 + t;
+                            *wd_p.add(k) = ut.mul_add(-fv, *wd_p.add(k));
+                            let rem = m_j - 1 - t;
+                            if rem > 0 {
+                                let k_p = l_band_p.add(k * bw);
+                                let src_p = f_p.add(t + 1);
+                                let vut = _mm256_set1_pd(ut);
+                                let mut r = 0usize;
+                                while r + 4 <= rem {
+                                    let cur = loadu_pd256(k_p.add(r));
+                                    let fb = loadu_pd256(src_p.add(r));
+                                    storeu_pd256(k_p.add(r), _mm256_fnmadd_pd(vut, fb, cur));
+                                    r += 4;
+                                }
+                                if r + 2 <= rem {
+                                    let cur = _mm_loadu_pd(k_p.add(r));
+                                    let fb = _mm_loadu_pd(src_p.add(r));
+                                    _mm_storeu_pd(k_p.add(r), _mm_fnmadd_pd(_mm256_castpd256_pd128(vut), fb, cur));
+                                    r += 2;
+                                }
+                                if r < rem {
+                                    *k_p.add(r) = ut.mul_add(-*src_p.add(r), *k_p.add(r));
+                                }
                             }
-                            if b2 < p {
-                                *s_p.add(b2) = wb1.mul_add(-*b_p.add(b2), *s_p.add(b2));
+                        }
+                    }
+
+                    if hb {
+                        let bi_p = l_bi_p.add(j * p);
+                        let mut b = 0usize;
+                        while b + 4 <= p {
+                            let fb = loadu_pd256(bi_p.add(b));
+                            _mm256_store_pd(b_p.add(b), fb);
+                            storeu_pd256(bi_p.add(b), _mm256_mul_pd(fb, vinv));
+                            b += 4;
+                        }
+                        while b < p {
+                            let fb = *bi_p.add(b);
+                            *b_p.add(b) = fb;
+                            *bi_p.add(b) = fb * inv;
+                            b += 1;
+                        }
+                        for t in 0..m_j {
+                            let ut = *row_p.add(t);
+                            if ut != 0.0 {
+                                let k = j + 1 + t;
+                                *hb_p.add(k) = 1;
+                                let k_p = l_bi_p.add(k * p);
+                                let vut = _mm256_set1_pd(ut);
+                                let mut b = 0usize;
+                                while b + 4 <= p {
+                                    let cur = loadu_pd256(k_p.add(b));
+                                    let bb = _mm256_load_pd(b_p.add(b));
+                                    storeu_pd256(k_p.add(b), _mm256_fnmadd_pd(vut, bb, cur));
+                                    b += 4;
+                                }
+                                if b + 2 <= p {
+                                    let cur = _mm_loadu_pd(k_p.add(b));
+                                    let bb = _mm_loadu_pd(b_p.add(b));
+                                    _mm_storeu_pd(k_p.add(b), _mm_fnmadd_pd(_mm256_castpd256_pd128(vut), bb, cur));
+                                    b += 2;
+                                }
+                                if b < p {
+                                    *k_p.add(b) = ut.mul_add(-*b_p.add(b), *k_p.add(b));
+                                }
+                            }
+                        }
+                        for b1 in 0..p {
+                            let wb1 = *bi_p.add(b1);
+                            if wb1 != 0.0 {
+                                let s_p = s_bb_p.add(b1 * p);
+                                let vw = _mm256_set1_pd(wb1);
+                                let mut b2 = b1;
+                                while b2 + 4 <= p {
+                                    let cur = loadu_pd256(s_p.add(b2));
+                                    let bb = loadu_pd256(b_p.add(b2));
+                                    storeu_pd256(s_p.add(b2), _mm256_fnmadd_pd(vw, bb, cur));
+                                    b2 += 4;
+                                }
+                                if b2 + 2 <= p {
+                                    let cur = _mm_loadu_pd(s_p.add(b2));
+                                    let bb = _mm_loadu_pd(b_p.add(b2));
+                                    _mm_storeu_pd(s_p.add(b2), _mm_fnmadd_pd(_mm256_castpd256_pd128(vw), bb, cur));
+                                    b2 += 2;
+                                }
+                                if b2 < p {
+                                    *s_p.add(b2) = wb1.mul_add(-*b_p.add(b2), *s_p.add(b2));
+                                }
                             }
                         }
                     }
@@ -2198,21 +2496,54 @@ impl BandBorderChol {
         } else {
             pool.install(|| pairs.par_iter().map(solve_pair).collect())
         };
-        for ((c0, c1), out) in pairs.into_iter().zip(sols) {
-            if c1 - c0 == 1 {
-                for i in 0..n {
-                    let orig = self.new_to_orig[i] as usize;
-                    z[(off_z + keep[orig] as usize) * w_z + c0] = out[i];
-                }
-            } else {
-                for i in 0..n {
-                    let orig = self.new_to_orig[i] as usize;
-                    let dst = (off_z + keep[orig] as usize) * w_z + c0;
-                    z[dst] = out[i * 2];
-                    z[dst + 1] = out[i * 2 + 1];
-                }
+        if pool.threads() > 1
+            && n >= 4096
+            && pairs.len() > 1
+            && (off_z + n) * w_z <= z.len()
+            && keep.len() >= n
+            && (0..n).all(|idx| keep[idx] as usize == idx)
+        {
+            let chunk_rows = n.div_ceil(pool.threads()).max(1024);
+            let z_dst = &mut z[off_z * w_z..(off_z + n) * w_z];
+            let o2n = &self.orig_to_new;
+            pool.install(|| {
+                z_dst.par_chunks_mut(chunk_rows * w_z).enumerate().for_each(|(ci, z_chunk)| {
+                    let o0 = ci * chunk_rows;
+                    let nr = z_chunk.len() / w_z;
+                    for r_off in 0..nr {
+                        let i = o2n[o0 + r_off] as usize;
+                        let dst = &mut z_chunk[r_off * w_z..(r_off + 1) * w_z];
+                        for (&(c0, c1), out) in pairs.iter().zip(sols.iter()) {
+                            if c1 - c0 == 1 {
+                                dst[c0] = out[i];
+                            } else {
+                                dst[c0] = out[i * 2];
+                                dst[c0 + 1] = out[i * 2 + 1];
+                            }
+                        }
+                    }
+                });
+            });
+            for out in sols {
+                recycle_f64(out);
             }
-            recycle_f64(out);
+        } else {
+            for ((c0, c1), out) in pairs.into_iter().zip(sols) {
+                if c1 - c0 == 1 {
+                    for i in 0..n {
+                        let orig = self.new_to_orig[i] as usize;
+                        z[(off_z + keep[orig] as usize) * w_z + c0] = out[i];
+                    }
+                } else {
+                    for i in 0..n {
+                        let orig = self.new_to_orig[i] as usize;
+                        let dst = (off_z + keep[orig] as usize) * w_z + c0;
+                        z[dst] = out[i * 2];
+                        z[dst + 1] = out[i * 2 + 1];
+                    }
+                }
+                recycle_f64(out);
+            }
         }
     }
 }
@@ -2579,5 +2910,98 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn p152_bw9_p8_fast_scatter_syrk_and_par_solve_strided() {
+        let n = 4200usize;
+        let raw_bw = 10usize;
+        let mut rng = SplitMix64::new(0x152b_9008);
+        let mut edges: Vec<(usize, usize, f64)> = Vec::new();
+        for lo in 0..n {
+            for d in 1..=9usize {
+                if lo + d < n {
+                    edges.push((lo, lo + d, -(0.05 + 0.02 * rng.next_f64())));
+                }
+            }
+        }
+        // 8 deterministic border hubs spread across 0..n, each with >= 2 outlier edges > raw_bw.
+        let hubs = [17usize, 511, 1024, 1777, 2333, 3001, 3555, 4123];
+        for (h_idx, &h) in hubs.iter().enumerate() {
+            for target in [h.wrapping_add(250) % n, h.wrapping_add(997) % n, (h + 1900 + h_idx * 31) % n] {
+                if target != h && h.abs_diff(target) > raw_bw {
+                    edges.push((h, target, -(0.08 + 0.04 * rng.next_f64())));
+                }
+            }
+        }
+        let raw = make_raw_from_edges(n, raw_bw, &edges);
+        let mut chol_avx = BandBorderChol::try_from_band_raw(&raw).unwrap().expect("bw9 p8 builds");
+        assert_eq!(chol_avx.eff_bw(), 9);
+        assert_eq!(chol_avx.border(), 8);
+
+        let mut chol_sc = BandBorderChol {
+            n: chol_avx.n,
+            raw_bw: chol_avx.raw_bw,
+            eff_bw: chol_avx.eff_bw,
+            nb: chol_avx.nb,
+            p: chol_avx.p,
+            orig_to_new: chol_avx.orig_to_new.clone(),
+            new_to_orig: chol_avx.new_to_orig.clone(),
+            scale: vec![0.0; n],
+            inv_d: vec![0.0; n],
+            l_band: vec![0.0; chol_avx.nb * chol_avx.eff_bw],
+            l_bi: vec![0.0; chol_avx.nb * chol_avx.p],
+            s_bb: vec![0.0; chol_avx.p * chol_avx.p],
+            has_border: vec![0u8; chol_avx.nb],
+            work_diag: vec![0.0; n],
+        };
+        assert!(chol_sc.scatter_and_factor_scalar(&raw));
+
+        // Verify factor match vs scalar, then refactor with perturbed weights to test overwrite with zero stale state.
+        let edges2: Vec<(usize, usize, f64)> = edges.iter().map(|&(u, v, w)| (u, v, w * 0.83)).collect();
+        let mut raw2 = make_raw_from_edges(n, raw_bw, &edges2);
+        for v in &mut raw2.diag {
+            *v *= 1.37;
+        }
+        assert!(chol_avx.refactor_from_band_raw(&raw2).unwrap());
+        assert!(chol_sc.scatter_and_factor_scalar(&raw2));
+
+        let d_inv = chol_sc.inv_d.iter().zip(&chol_avx.inv_d).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(d_inv <= 1e-12, "inv_d diff={d_inv}");
+        let d_bi = chol_sc.l_bi.iter().zip(&chol_avx.l_bi).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(d_bi <= 1e-12, "l_bi diff={d_bi}");
+        for b1 in 0..8 {
+            for b2 in b1..8 {
+                let diff = (chol_sc.s_bb[b1 * 8 + b2] - chol_avx.s_bb[b1 * 8 + b2]).abs();
+                assert!(diff <= 1e-11, "s_bb[{b1},{b2}] diff={diff}");
+            }
+        }
+
+        let w = 10usize;
+        let keep: Vec<u32> = (0..n as u32).collect();
+        let rhs: Vec<f64> = (0..n * w).map(|_| rng.next_f64() - 0.5).collect();
+        let mut z_sc = vec![0.0; n * w];
+        let mut z_t1 = vec![0.0; n * w];
+        let mut z_t4 = vec![0.0; n * w];
+        with_pool(1, |p1| {
+            chol_sc.solve_strided(&keep, &rhs, 0, w, &mut z_sc, 0, w, w, p1);
+            chol_avx.solve_strided(&keep, &rhs, 0, w, &mut z_t1, 0, w, w, p1);
+        })
+        .unwrap();
+        with_pool(4, |p4| {
+            chol_avx.solve_strided(&keep, &rhs, 0, w, &mut z_t4, 0, w, w, p4);
+        })
+        .unwrap();
+        let norm = z_sc.iter().map(|v| v.abs()).fold(1.0f64, f64::max);
+        let d_sc = z_sc.iter().zip(&z_t4).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(d_sc <= 1e-11 * norm, "solve_strided diff={d_sc} norm={norm}");
+        for (a, b) in z_t1.iter().zip(&z_t4) {
+            assert_eq!(a.to_bits(), b.to_bits(), "T=1 vs T=4 solve_strided must be bit-identical");
+        }
+
+        // Negative check: non-zero entry at d = eff_bw (9) on monotone interior row must return Ok(false).
+        let mut raw_bad = raw2;
+        raw_bad.band[100 * raw_bw + 9] = -0.1;
+        assert!(!chol_avx.refactor_from_band_raw(&raw_bad).unwrap());
     }
 }

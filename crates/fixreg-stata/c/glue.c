@@ -3227,7 +3227,7 @@ static inline __attribute__((always_inline, target("avx2,fma"))) int rf_stream_3
             }
         }
     }
-    if (RF_LIKELY(seg_k <= 64ULL)) {
+    if (RF_LIKELY(seg_k <= 100ULL)) {
         int nk = (int)seg_k;
         if (r_pad == 12) {
             for (int p = 0; p < nk; p++) {
@@ -4142,7 +4142,7 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r11
                 cs_src = b_cs + seg_blk_start;
                 cl_src = b_cl + seg_blk_start;
             } else {
-                if (seg_k <= 64ULL) {
+                if (seg_k <= 100ULL) {
                     int nk = (int)seg_k;
                     int rem_n = nb - k;
                     for (int pj = 0; pj < 8; pj++) seg_cl[nk + pj] = (pj < rem_n) ? b_cl[k + pj] : 0u;
@@ -4169,15 +4169,15 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r11
         ss2 = _mm256_add_pd(ss2, dr2);
         if (RF_UNLIKELY(seg_blk_start < 0)) {
             uint32_t cs = b_cs[k], cl = b_cl[k];
-            if (seg_k < 64ULL) {
+            if (seg_k < 100ULL) {
                 seg_cs32[seg_k] = cs; seg_cl[seg_k] = cl;
                 double * restrict sd = seg_d + (size_t)seg_k * 12u;
                 _mm256_store_pd(sd, dr0);
                 _mm256_store_pd(sd + 4, dr1);
                 _mm256_store_pd(sd + 8, dr2);
             } else {
-                if (RF_UNLIKELY(seg_k == 64ULL)) {
-                    for (int p = 0; p < 64; p++) {
+                if (RF_UNLIKELY(seg_k == 100ULL)) {
+                    for (int p = 0; p < 100; p++) {
                         double * restrict rs = rhs_s + (size_t)seg_cs32[p] * 12u;
                         double * restrict rl = rhs_l + (size_t)seg_cl[p] * 12u;
                         const double * restrict ddp = seg_d + (size_t)p * 12u;
@@ -4321,7 +4321,7 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r6_
                 cs_src = b_cs + seg_blk_start;
                 cl_src = b_cl + seg_blk_start;
             } else {
-                if (seg_k <= 64ULL) {
+                if (seg_k <= 100ULL) {
                     int nk = (int)seg_k;
                     int rem_n = nb - k;
                     for (int pj = 0; pj < 8; pj++) seg_cl[nk + pj] = (pj < rem_n) ? b_cl[k + pj] : 0u;
@@ -4346,14 +4346,14 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r6_
         ss1 = _mm256_add_pd(ss1, dr1);
         if (RF_UNLIKELY(seg_blk_start < 0)) {
             uint32_t cs = b_cs[k], cl = b_cl[k];
-            if (seg_k < 64ULL) {
+            if (seg_k < 100ULL) {
                 seg_cs32[seg_k] = cs; seg_cl[seg_k] = cl;
                 double * restrict sd = seg_d + (size_t)seg_k * 12u;
                 _mm256_store_pd(sd, dr0);
                 _mm256_store_pd(sd + 4, dr1);
             } else {
-                if (RF_UNLIKELY(seg_k == 64ULL)) {
-                    for (int p = 0; p < 64; p++) {
+                if (RF_UNLIKELY(seg_k == 100ULL)) {
+                    for (int p = 0; p < 100; p++) {
                         double * restrict rs = rhs_s + (size_t)seg_cs32[p] * 8u;
                         double * restrict rl = rhs_l + (size_t)seg_cl[p] * 8u;
                         const double * restrict ddp = seg_d + (size_t)p * 12u;
@@ -4431,7 +4431,7 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_gen
                 cs_src = b_cs + seg_blk_start;
                 cl_src = b_cl + seg_blk_start;
             } else {
-                if (seg_k <= 64ULL) {
+                if (seg_k <= 100ULL) {
                     int nk = (int)seg_k;
                     int rem_n = nb - k;
                     for (int pj = 0; pj < 8; pj++) seg_cl[nk + pj] = (pj < rem_n) ? b_cl[k + pj] : 0u;
@@ -4456,15 +4456,15 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_gen
         if (r > 8) { dr2 = _mm256_load_pd(d_row + 8); ss2 = _mm256_add_pd(ss2, dr2); }
         if (RF_UNLIKELY(seg_blk_start < 0)) {
             uint32_t cs = b_cs[k], cl = b_cl[k];
-            if (seg_k < 64ULL) {
+            if (seg_k < 100ULL) {
                 seg_cs32[seg_k] = cs; seg_cl[seg_k] = cl;
                 double * restrict sd = seg_d + (size_t)seg_k * 12u;
                 _mm256_store_pd(sd, dr0);
                 if (r > 4) _mm256_store_pd(sd + 4, dr1);
                 if (r > 8) _mm256_store_pd(sd + 8, dr2);
             } else {
-                if (RF_UNLIKELY(seg_k == 64ULL)) {
-                    for (int p = 0; p < 64; p++) {
+                if (RF_UNLIKELY(seg_k == 100ULL)) {
+                    for (int p = 0; p < 100; p++) {
                         double * restrict rs = rhs_s + (size_t)seg_cs32[p] * (size_t)r_pad;
                         double * restrict rl = rhs_l + (size_t)seg_cl[p] * (size_t)r_pad;
                         const double * restrict ddp = seg_d + (size_t)p * 12u;
@@ -4621,13 +4621,13 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_ols_3fe_nob
         }
     }
 
-    RF_ALIGN32 double bf0[64], bfs[64], bfl[64], bmod[64 * 12 + 12];
-    RF_ALIGN32 uint32_t b_c0[64], b_cs[64], b_cl[72];
-    RF_ALIGN32 double gd_buf[64 * 12];
-    RF_ALIGN32 double seg_d[64 * 12];
-    uint8_t seg_cs[64];
-    uint32_t seg_cs32[64];
-    uint32_t seg_cl[72];
+    RF_ALIGN32 double bf0[100], bfs[100], bfl[100], bmod[100 * 12 + 12];
+    RF_ALIGN32 uint32_t b_c0[100], b_cs[100], b_cl[108];
+    RF_ALIGN32 double gd_buf[100 * 12];
+    RF_ALIGN32 double seg_d[100 * 12];
+    uint8_t seg_cs[100];
+    uint32_t seg_cs32[100];
+    uint32_t seg_cl[108];
     const int use_nt_model = (model_out != NULL) && ((o2 - o1) >= 262144);
 
     uint32_t dmin_s = span_s, dmax_s = 0u, dmin_l = span_l, dmax_l = 0u;
@@ -4637,7 +4637,7 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_ols_3fe_nob
 
     for (int o_base = o1; o_base <= o2; ) {
         int rem = o2 - o_base + 1;
-        int nb = (rem > 64) ? 64 : rem;
+        int nb = (rem > 100) ? 100 : rem;
         ST_retcode err_rc = 0;
         if (r == 11) {
             const int b0 = bv[0], b1 = bv[1], b2 = bv[2], b3 = bv[3], b4 = bv[4];
@@ -4808,7 +4808,7 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_ols_3fe_nob
     }
     if (st.have_seg) {
         if (r >= 4) {
-            if (st.seg_k <= 64ULL) {
+            if (st.seg_k <= 100ULL) {
                 for (int pj = 0; pj < 8; pj++) seg_cl[(int)st.seg_k + pj] = 0u;
             }
             if (RF_UNLIKELY(rf_stream_3fe_finish_seg_avx2_cold(

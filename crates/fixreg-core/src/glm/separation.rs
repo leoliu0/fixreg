@@ -1090,95 +1090,150 @@ fn try_combinatorial_no_sep_cert(
     } else {
         // Regime 2: `b = 0` already proven by disjoint 4-cycles; build exact unit-normalized integer
         // cycle Gram `M_yy` (`dim_y x dim_y`) and refine any candidate nullspace against all `P` & `B`.
-        // Scan first `s_init = (nl * 2).min(g1)` segments serially to build `M_yy` + giant component,
-        // then if not yet `single_comp` scan remaining segments in parallel via `same_comp10` /
-        // `parent[fa] == parent[fb]` filter so multi-component banded graphs scale cleanly to `T=16`.
+        // Seed with a strided pass across `0..g1` (`stride = (g1 / s_init).max(1)`) so monotone/banded
+        // firm layouts cover all `nl` levels immediately instead of spilling millions of unseen edges into
+        // `scan_rem`; fall back to parallel `same_c10`/`parent` scan over unvisited segments if needed.
         const TARGET_CYC_Y: usize = 8_000;
         let s_init = (nl * 2).max(16_384).min(g1);
-        for s in 0..g1 {
-            let c1 = seg_off[s + 1] as usize;
-            let ca = seg_anchor_c[s] as usize;
-            let (ta, fa) = cell_tf(ca);
-            if parent[fa] < 0 {
-                parent[fa] = fa as i32;
-                size[fa] = 1;
-                f_seen += 1;
-            }
-            for c in (ca + 1)..c1 {
-                if y[c] <= 0.0 {
-                    continue;
-                }
-                let (tb, fb) = cell_tf(c);
-                if parent[fb] < 0 {
-                    parent[fb] = fb as i32;
-                    size[fb] = 1;
+        let stride = (g1 / s_init).max(1);
+        let fast_id10_c16 = all_id10 && use_c16;
+
+        macro_rules! reg2_process_seg {
+            ($s:expr) => {{
+                let s = $s;
+                let ca = seg_anchor_c[s] as usize;
+                let (c0_id10, c1, ta, fa) = if fast_id10_c16 {
+                    let c0 = s * 10;
+                    (c0, c0 + 10, ca - c0, c1_u16_slice[ca] as usize)
+                } else {
+                    let (ta0, fa0) = cell_tf(ca);
+                    (0usize, seg_off[s + 1] as usize, ta0, fa0)
+                };
+                if parent[fa] < 0 {
+                    parent[fa] = fa as i32;
+                    size[fa] = 1;
                     f_seen += 1;
                 }
-                if n_cyc >= TARGET_CYC_Y && parent[fa] == parent[fb] {
-                    continue;
-                }
-                let ra = find_w(fa, &mut parent, &mut phi, &mut path_buf);
-                let rb = find_w(fb, &mut parent, &mut phi, &mut path_buf);
-                if ra != rb {
-                    for d in 0..dim_y {
-                        v_edge[d] = 0.0;
+                for c in (ca + 1)..c1 {
+                    if y[c] <= 0.0 {
+                        continue;
                     }
-                    if tb > 0 {
-                        v_edge[tb - 1] += 1.0;
-                    }
-                    if ta > 0 {
-                        v_edge[ta - 1] -= 1.0;
-                    }
-                    let pa_off = fa * dim_y;
-                    let pb_off = fb * dim_y;
-                    f_unions += 1;
-                    if size[ra] < size[rb] {
-                        parent[ra] = rb as i32;
-                        size[rb] += size[ra];
-                        let r_off = ra * dim_y;
-                        for d in 0..dim_y {
-                            phi[r_off + d] = phi[pb_off + d] - phi[pa_off + d] - v_edge[d];
-                        }
+                    let (tb, fb) = if fast_id10_c16 {
+                        (c - c0_id10, c1_u16_slice[c] as usize)
                     } else {
-                        parent[rb] = ra as i32;
-                        size[ra] += size[rb];
-                        let r_off = rb * dim_y;
+                        cell_tf(c)
+                    };
+                    if parent[fb] < 0 {
+                        parent[fb] = fb as i32;
+                        size[fb] = 1;
+                        f_seen += 1;
+                    }
+                    if n_cyc >= TARGET_CYC_Y && parent[fa] == parent[fb] {
+                        continue;
+                    }
+                    let ra = find_w(fa, &mut parent, &mut phi, &mut path_buf);
+                    let rb = find_w(fb, &mut parent, &mut phi, &mut path_buf);
+                    if ra != rb {
                         for d in 0..dim_y {
-                            phi[r_off + d] = v_edge[d] + phi[pa_off + d] - phi[pb_off + d];
+                            v_edge[d] = 0.0;
                         }
-                    }
-                } else if n_cyc < TARGET_CYC_Y {
-                    let pa_off = fa * dim_y;
-                    let pb_off = fb * dim_y;
-                    for d in 0..dim_y {
-                        w_cyc[d] = phi[pa_off + d] - phi[pb_off + d];
-                    }
-                    if tb > 0 {
-                        w_cyc[tb - 1] += 1.0;
-                    }
-                    if ta > 0 {
-                        w_cyc[ta - 1] -= 1.0;
-                    }
-                    let mut sq = 0.0f64;
-                    for d in 0..dim_y {
-                        sq += w_cyc[d] * w_cyc[d];
-                    }
-                    if sq > 0.0 {
-                        let inv_sq = 1.0 / sq;
-                        for a in 0..dim_y {
-                            let wa = w_cyc[a] * inv_sq;
-                            for b in a..dim_y {
-                                m_cyc[a * dim_y + b] += wa * w_cyc[b];
+                        if tb > 0 {
+                            v_edge[tb - 1] += 1.0;
+                        }
+                        if ta > 0 {
+                            v_edge[ta - 1] -= 1.0;
+                        }
+                        let pa_off = fa * dim_y;
+                        let pb_off = fb * dim_y;
+                        f_unions += 1;
+                        if size[ra] < size[rb] {
+                            parent[ra] = rb as i32;
+                            size[rb] += size[ra];
+                            let r_off = ra * dim_y;
+                            for d in 0..dim_y {
+                                phi[r_off + d] = phi[pb_off + d] - phi[pa_off + d] - v_edge[d];
+                            }
+                        } else {
+                            parent[rb] = ra as i32;
+                            size[ra] += size[rb];
+                            let r_off = rb * dim_y;
+                            for d in 0..dim_y {
+                                phi[r_off + d] = v_edge[d] + phi[pa_off + d] - phi[pb_off + d];
                             }
                         }
-                        n_cyc += 1;
+                    } else if n_cyc < TARGET_CYC_Y {
+                        let pa_off = fa * dim_y;
+                        let pb_off = fb * dim_y;
+                        for d in 0..dim_y {
+                            w_cyc[d] = phi[pa_off + d] - phi[pb_off + d];
+                        }
+                        if tb > 0 {
+                            w_cyc[tb - 1] += 1.0;
+                        }
+                        if ta > 0 {
+                            w_cyc[ta - 1] -= 1.0;
+                        }
+                        let mut sq = 0.0f64;
+                        for d in 0..dim_y {
+                            sq += w_cyc[d] * w_cyc[d];
+                        }
+                        if sq > 0.0 {
+                            let inv_sq = 1.0 / sq;
+                            for a in 0..dim_y {
+                                let wa = w_cyc[a] * inv_sq;
+                                for b in a..dim_y {
+                                    m_cyc[a * dim_y + b] += wa * w_cyc[b];
+                                }
+                            }
+                            n_cyc += 1;
+                        }
                     }
                 }
-            }
+            }};
+        }
+
+        let mut s_seed = 0usize;
+        while s_seed < g1 {
+            reg2_process_seg!(s_seed);
             if f_seen == nl && f_unions == nl - 1 && n_cyc >= TARGET_CYC_Y {
                 break;
             }
-            if s + 1 >= s_init && n_cyc >= TARGET_CYC_Y && s + 1 < g1 {
+            s_seed += stride;
+        }
+
+        if stride > 1 && !(f_seen == nl && f_unions == nl - 1 && n_cyc >= TARGET_CYC_Y) {
+            let mut s_rem = 0usize;
+            if n_cyc >= TARGET_CYC_Y {
+                // Touch the tiny start/end boundary strips (at most `2 * stride` segments) to catch
+                // boundary firms (`0` or `nl - 1`) before falling back to a full parallel scan.
+                let hi_lo = g1.saturating_sub(stride).max(stride);
+                for s in (1..stride.min(g1)).chain(hi_lo..g1) {
+                    if s % stride == 0 {
+                        continue;
+                    }
+                    reg2_process_seg!(s);
+                    if f_seen == nl && f_unions == nl - 1 {
+                        break;
+                    }
+                }
+            } else {
+                // Sparse positive graph: keep collecting cycles on unvisited segments until `TARGET_CYC_Y`.
+                s_rem = g1;
+                for s in 0..g1 {
+                    if s % stride == 0 {
+                        continue;
+                    }
+                    reg2_process_seg!(s);
+                    if f_seen == nl && f_unions == nl - 1 && n_cyc >= TARGET_CYC_Y {
+                        break;
+                    }
+                    if n_cyc >= TARGET_CYC_Y {
+                        s_rem = s + 1;
+                        break;
+                    }
+                }
+            }
+            if !(f_seen == nl && f_unions == nl - 1) && n_cyc >= TARGET_CYC_Y && s_rem < g1 {
                 // Compress current forest so parallel filter sees exact component roots.
                 for f in 0..nl {
                     if parent[f] >= 0 {
@@ -1208,13 +1263,15 @@ fn try_combinatorial_no_sep_cert(
                 } else {
                     Vec::new()
                 };
-                let s_rem = s + 1;
                 let n_sub = if g1 - s_rem >= 4096 && pool.threads() > 1 { 16usize } else { 1usize };
                 let scan_rem = |sub: usize| -> Vec<(u32, u32)> {
                     let lo = s_rem + (g1 - s_rem) * sub / n_sub;
                     let hi = s_rem + (g1 - s_rem) * (sub + 1) / n_sub;
                     let mut out = Vec::new();
                     for ss in lo..hi {
+                        if ss % stride == 0 {
+                            continue;
+                        }
                         if let Some(c10b) = c10_conn {
                             if ((c10b[ss >> 6] >> (ss & 63)) & 1) != 0 {
                                 let r0 = seg_r0(ss);
@@ -1224,15 +1281,18 @@ fn try_combinatorial_no_sep_cert(
                             }
                         }
                         let ca_s = seg_anchor_c[ss] as usize;
-                        let (_, fa_s) = cell_tf(ca_s);
+                        let (c1_s, fa_s) = if fast_id10_c16 {
+                            (ss * 10 + 10, c1_u16_slice[ca_s] as usize)
+                        } else {
+                            (seg_off[ss + 1] as usize, cell_tf(ca_s).1)
+                        };
                         let pa_s = parent[fa_s];
-                        let c1_s = seg_off[ss + 1] as usize;
                         let mut pushed = false;
                         for cc in (ca_s + 1)..c1_s {
                             if y[cc] <= 0.0 {
                                 continue;
                             }
-                            let (_, fb_s) = cell_tf(cc);
+                            let fb_s = if fast_id10_c16 { c1_u16_slice[cc] as usize } else { cell_tf(cc).1 };
                             if pa_s < 0 || parent[fb_s] != pa_s {
                                 out.push((ca_s as u32, cc as u32));
                                 pushed = true;
@@ -1301,7 +1361,6 @@ fn try_combinatorial_no_sep_cert(
                         }
                     }
                 }
-                break;
             }
         }
         let mut max_abs_phi = 0.0f64;

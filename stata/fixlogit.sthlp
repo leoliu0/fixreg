@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 0.6.0}{...}
+{* *! version 0.6.1}{...}
 {vieweralsosee "[R] logit" "help logit"}{...}
 {vieweralsosee "fixreg" "help fixreg"}{...}
 {vieweralsosee "fixppml" "help fixppml"}{...}

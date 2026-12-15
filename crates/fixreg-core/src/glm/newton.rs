@@ -413,6 +413,8 @@ pub(crate) fn solve_poisson(
             } else {
                 (0.08 * eps.sqrt()).clamp(tol_in, 5.0e-4)
             }
+        } else if k == 1 && eps > 1e-4 {
+            (0.75 * eps.sqrt()).clamp(tol_in, 6.0e-2)
         } else {
             (0.25 * eps.sqrt()).clamp(tol_in, 6.0e-2)
         };
@@ -428,7 +430,7 @@ pub(crate) fn solve_poisson(
             && !prev_halved
             && !fe.has_exact_coupled_ready();
         let want_x_fe = (likely_final || warm_penult) && k > 0 && k <= 12;
-        let col0_tol_mult = if likely_final && eps.is_finite() && eps < 1e-10 {
+        let col0_tol_mult = if likely_final && eps.is_finite() && eps < 3e-9 {
             1000.0
         } else if likely_final && eps.is_finite() && eps < 5e-9 {
             120.0
