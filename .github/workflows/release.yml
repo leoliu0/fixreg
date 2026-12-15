@@ -54,6 +54,8 @@ jobs:
           . "$HOME/.cargo/env"
           cargo build --release -p fixreg-stata
           cp target/release/libfixreg_stata.so fixreg.linux64.plugin
+          strip --strip-unneeded fixreg.linux64.plugin
+          ls -lh fixreg.linux64.plugin
 
       - name: glibc floor (<= 2.28)
         run: |
@@ -87,11 +89,13 @@ jobs:
         run: |
           MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release -p fixreg-stata --target aarch64-apple-darwin
           MACOSX_DEPLOYMENT_TARGET=10.13 cargo build --release -p fixreg-stata --target x86_64-apple-darwin
+          strip -x target/aarch64-apple-darwin/release/libfixreg_stata.dylib target/x86_64-apple-darwin/release/libfixreg_stata.dylib
           lipo -create -output fixreg.macos-universal.plugin \
             target/aarch64-apple-darwin/release/libfixreg_stata.dylib \
             target/x86_64-apple-darwin/release/libfixreg_stata.dylib
           codesign --force -s - fixreg.macos-universal.plugin
           lipo -info fixreg.macos-universal.plugin
+          ls -lh fixreg.macos-universal.plugin
 
       - name: Mock host (arm64)
         run: |
@@ -461,16 +465,16 @@ jobs:
           name: release-assets
           path: release
 
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+
       - uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_branch: gh-pages
           publish_dir: ./dist
           keep_files: false
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: release/*
 
   pypi:
     needs: [version, assemble]
