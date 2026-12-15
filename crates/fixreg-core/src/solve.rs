@@ -2064,6 +2064,72 @@ impl CgSystem for System<'_> {
         self.ops.apply(p, self.w, q, self.scratch, pool)
     }
 
+    fn matvec_active(&mut self, p: &[f64], q: &mut [f64], active: &[bool], pool: &Pool) -> Result<(), RfError> {
+        let w = self.w;
+        let m = self.ops.st.m;
+        if pool.threads() > 1
+            || (self.large_fresh && (self.ops.st.m_small == 0 || self.small_fresh) && self.pre.explicit_op.is_some())
+            || self.pre.joint.is_some()
+            || self.pre.eisenstat.is_some()
+            || m == 0
+            || active.len() != w
+        {
+            return self.matvec(p, q, pool);
+        }
+        let act_cols: Vec<usize> = (0..w).filter(|&j| active[j]).collect();
+        let n_act = act_cols.len();
+        if n_act == 0 {
+            q.fill(0.0);
+            return Ok(());
+        }
+        if n_act == w || self.ops.needs_zbuf(n_act) || !worth_compacting_cols(w, n_act, self.ops.st.nb == 2) {
+            return self.matvec(p, q, pool);
+        }
+        let mut p_act = par::take_f64_uninit(m * n_act)?;
+        let pack = |src: &[f64], dst: &mut [std::mem::MaybeUninit<f64>]| {
+            for (sr, dr) in src.chunks_exact(w).zip(dst.chunks_exact_mut(n_act)) {
+                for (k, &col) in act_cols.iter().enumerate() {
+                    dr[k].write(sr[col]);
+                }
+            }
+        };
+        if m <= CHUNK || pool.threads() <= 1 {
+            pack(p, &mut p_act);
+        } else {
+            pool.install(|| p.par_chunks(CHUNK * w).zip(p_act.par_chunks_mut(CHUNK * n_act)).for_each(|(sr, dr)| pack(sr, dr)));
+        }
+        // SAFETY: every slot of `0..m * n_act` was written above.
+        let p_act = unsafe { par::assume_init(p_act) };
+        let mut q_act = match par::take_f64_zeroed(m * n_act, pool) {
+            Ok(v) => v,
+            Err(e) => {
+                par::recycle_f64(p_act);
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.ops.apply(&p_act, n_act, &mut q_act, self.scratch, pool) {
+            par::recycle_f64(p_act);
+            par::recycle_f64(q_act);
+            return Err(e);
+        }
+        let unpack = |src: &[f64], dst: &mut [f64]| {
+            for (sr, dr) in src.chunks_exact(n_act).zip(dst.chunks_exact_mut(w)) {
+                dr.fill(0.0);
+                for (k, &col) in act_cols.iter().enumerate() {
+                    dr[col] = sr[k];
+                }
+            }
+        };
+        if m <= CHUNK || pool.threads() <= 1 {
+            unpack(&q_act, q);
+        } else {
+            pool.install(|| q_act.par_chunks(CHUNK * n_act).zip(q.par_chunks_mut(CHUNK * w)).for_each(|(sr, dr)| unpack(sr, dr)));
+        }
+        par::recycle_f64(p_act);
+        par::recycle_f64(q_act);
+        Ok(())
+    }
+
     fn matvec_and_dot(&mut self, p: &[f64], q: &mut [f64], pool: &Pool) -> Result<Option<Vec<f64>>, RfError> {
         if self.large_fresh && (self.ops.st.m_small == 0 || self.small_fresh) && self.pre.explicit_op.is_some() {
             return Ok(None);
@@ -4291,17 +4357,17 @@ impl FeSolver {
                 }
             }
             let sw = self.ws.sw;
-            let n1 = &self.ws.n1;
+            let inv_n1 = &self.ws.inv_n1;
             let b1_ref = &crhs.b1;
             let stats = sum_chunks(pool, self.st.g1, CHUNK, 2 * k, |range, acc| {
                 let (sum_w, sum_b1sq) = acc.split_at_mut(k);
                 for s in range {
-                    let n1s = n1[s];
+                    let inv = inv_n1[s];
                     let row = &b1_ref[s * r + 1..(s + 1) * r];
                     for j in 0..k {
                         let v = row[j];
                         sum_w[j] += v;
-                        sum_b1sq[j] += v * v / n1s;
+                        sum_b1sq[j] += v * v * inv;
                     }
                 }
             });

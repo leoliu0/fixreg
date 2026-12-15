@@ -103,6 +103,10 @@ pub enum FastWaveResult {
 pub trait CgSystem {
     /// q = S p (m x w row-major).
     fn matvec(&mut self, p: &[f64], q: &mut [f64], pool: &Pool) -> Result<(), RfError>;
+    /// Variant of [`CgSystem::matvec`] aware of which columns are non-zero.
+    fn matvec_active(&mut self, p: &[f64], q: &mut [f64], _active: &[bool], pool: &Pool) -> Result<(), RfError> {
+        self.matvec(p, q, pool)
+    }
     /// Optional fused `q = S p` and `p'q` (must be deterministic across thread counts).
     /// Returning `Ok(None)` falls back to [`CgSystem::matvec`] followed by `dots(p, q)`.
     fn matvec_and_dot(&mut self, _p: &[f64], _q: &mut [f64], _pool: &Pool) -> Result<Option<Vec<f64>>, RfError> {
@@ -401,16 +405,40 @@ pub(crate) fn pcg_with_residual(
     let mut r_fresh = false;
     'restart: loop {
         // r = rhs - S x, z = M^-1 r, p = z, rho = r'z.
-        let x_nonzero = if n <= CHUNK || pool.threads() <= 1 {
-            x.iter().any(|v| *v != 0.0)
+        let mut x_col_nz = vec![false; w];
+        let x_nonzero = if w <= 1 || pool.threads() > 1 {
+            let nz = if n <= CHUNK || pool.threads() <= 1 {
+                x.iter().any(|v| *v != 0.0)
+            } else {
+                pool.install(|| x.par_chunks(CHUNK).any(|c| c.iter().any(|v| *v != 0.0)))
+            };
+            if nz {
+                x_col_nz.fill(true);
+            }
+            nz
         } else {
-            pool.install(|| x.par_chunks(CHUNK).any(|c| c.iter().any(|v| *v != 0.0)))
+            let mut rem = w;
+            for row in x.chunks_exact(w) {
+                for j in 0..w {
+                    if !x_col_nz[j] && row[j] != 0.0 {
+                        x_col_nz[j] = true;
+                        rem -= 1;
+                        if rem == 0 {
+                            break;
+                        }
+                    }
+                }
+                if rem == 0 {
+                    break;
+                }
+            }
+            x_col_nz.iter().any(|&v| v)
         };
         let reuse_r = r_fresh && !sys.exact();
         r_fresh = false;
         if !reuse_r {
             if x_nonzero {
-                sys.matvec(x, q, pool)?;
+                sys.matvec_active(x, q, &x_col_nz, pool)?;
                 par_zip3(r, rhs, q, pool, |r, a, b| *r = a - b);
             } else {
                 copy_slice(r, rhs, pool);

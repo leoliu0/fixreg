@@ -620,6 +620,202 @@ pub(crate) struct MuDevDriftStats {
 /// Fused unweighted Poisson `mu`, deviance sum, `(min_pos, min_zero, min_all)` over `eta`,
 /// `all_finite`, optional weight-drift metrics (`lo`, `hi`, `l1`, `ws_prev`), and `wsq = sum (y - mu)^2 / mu`.
 #[cfg(target_arch = "x86_64")]
+#[repr(C, align(32))]
+struct MuDevAvx2Acc {
+    fin_acc: [f64; 4],
+    w_ok_acc: [f64; 4],
+    vmin_pos: [f64; 4],
+    vmin_zero: [f64; 4],
+    vmin_all: [f64; 4],
+    vlo: [f64; 4],
+    vhi: [f64; 4],
+    v_acc: [f64; 4],
+    v_l1: [f64; 4],
+    v_ws_prev: [f64; 4],
+    v_wsq: [f64; 4],
+}
+
+/// Sub-loop A for [`mu_dev_poisson_unweighted_stats_drift_avx2_inner`]: paired 2x4 `exp` + clamp
+/// into L1-resident `mu[0..len]` with zero stats accumulators live (eliminates all YMM spills).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(never)]
+unsafe fn mu_dev_exp_blk_avx2<const WITH_PREV: bool>(
+    eta_p: *const f64,
+    y_p: *const f64,
+    prev_p: *const f64,
+    mu_p: *mut f64,
+    len: usize,
+    vmin_all_out: &mut [f64; 4],
+) -> bool {
+    use std::arch::x86_64::*;
+    // SAFETY: caller guarantees `len` is a multiple of 8 and valid pointers over `0..len`.
+    unsafe {
+        let mu_min = _mm256_set1_pd(MU_MIN);
+        let mut vmin_all = _mm256_load_pd(vmin_all_out.as_ptr());
+        let mut pf0 = 0usize;
+        let pf_init_end = 64usize.min(len);
+        while pf0 < pf_init_end {
+            _mm_prefetch::<_MM_HINT_T0>(y_p.add(pf0).cast::<i8>());
+            if WITH_PREV {
+                _mm_prefetch::<_MM_HINT_T0>(prev_p.add(pf0).cast::<i8>());
+            }
+            pf0 += 8;
+        }
+        let mut blk_all_normal = true;
+        let mut a = 0usize;
+        while a < len {
+            if a + 64 < len {
+                _mm_prefetch::<_MM_HINT_T0>(y_p.add(a + 64).cast::<i8>());
+                if WITH_PREV {
+                    _mm_prefetch::<_MM_HINT_T0>(prev_p.add(a + 64).cast::<i8>());
+                }
+            }
+            let ev0 = crate::par::loadu_pd256(eta_p.add(a));
+            let ev1 = crate::par::loadu_pd256(eta_p.add(a + 4));
+            let (ee0, ee1, normal) = super::family::exp_pd_avx2_x2_fast(ev0, ev1);
+            let (m0, m1) = if normal {
+                vmin_all = _mm256_min_pd(vmin_all, _mm256_min_pd(ev0, ev1));
+                (_mm256_max_pd(ee0, mu_min), _mm256_max_pd(ee1, mu_min))
+            } else {
+                blk_all_normal = false;
+                (
+                    _mm256_blendv_pd(mu_min, ee0, _mm256_cmp_pd::<_CMP_GE_OQ>(ee0, mu_min)),
+                    _mm256_blendv_pd(mu_min, ee1, _mm256_cmp_pd::<_CMP_GE_OQ>(ee1, mu_min)),
+                )
+            };
+            crate::par::storeu_pd256(mu_p.add(a), m0);
+            crate::par::storeu_pd256(mu_p.add(a + 4), m1);
+            a += 8;
+        }
+        _mm256_store_pd(vmin_all_out.as_mut_ptr(), vmin_all);
+        blk_all_normal
+    }
+}
+
+/// Sub-loop B for [`mu_dev_poisson_unweighted_stats_drift_avx2_inner`]: deviance + stats + drift
+/// from L1-hot `eta`, `mu`, `y`, `prev_w` with zero exp constants live and exact IEEE `vdivpd`
+/// running in parallel on Zen 3's divider unit (zero YMM spills).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn mu_dev_stats_blk_avx2<
+    const WITH_PREV: bool,
+    const WANT_RATIO: bool,
+    const WANT_L1: bool,
+    const WANT_WSQ: bool,
+    const NO_LNY: bool,
+    const CHECK_FIN: bool,
+>(
+    eta_p: *const f64,
+    y_p: *const f64,
+    lny_p: *const f64,
+    prev_p: *const f64,
+    mu_p: *const f64,
+    len: usize,
+    acc: &mut MuDevAvx2Acc,
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: caller guarantees `len` is a multiple of 8 and valid pointers over `0..len`.
+    unsafe {
+        let zero = _mm256_setzero_pd();
+        let vinf = _mm256_set1_pd(f64::INFINITY);
+        let sign_bit = _mm256_set1_pd(-0.0);
+        let mut fin_acc = if CHECK_FIN { _mm256_load_pd(acc.fin_acc.as_ptr()) } else { zero };
+        let mut w_ok_acc = if CHECK_FIN { _mm256_load_pd(acc.w_ok_acc.as_ptr()) } else { zero };
+        let mut vmin_all = if CHECK_FIN { _mm256_load_pd(acc.vmin_all.as_ptr()) } else { zero };
+        let mut vmin_pos = _mm256_load_pd(acc.vmin_pos.as_ptr());
+        let mut vmin_zero = _mm256_load_pd(acc.vmin_zero.as_ptr());
+        let mut vlo = if WANT_RATIO { _mm256_load_pd(acc.vlo.as_ptr()) } else { zero };
+        let mut vhi = if WANT_RATIO { _mm256_load_pd(acc.vhi.as_ptr()) } else { zero };
+        let mut b_acc = _mm256_load_pd(acc.v_acc.as_ptr());
+        let mut v_l1 = if WITH_PREV && WANT_L1 { _mm256_load_pd(acc.v_l1.as_ptr()) } else { zero };
+        let mut v_ws_prev = if WITH_PREV && WANT_L1 { _mm256_load_pd(acc.v_ws_prev.as_ptr()) } else { zero };
+        let mut b_wsq = if WANT_WSQ { _mm256_load_pd(acc.v_wsq.as_ptr()) } else { zero };
+
+        macro_rules! stats4 {
+            ($off:expr) => {{
+                let ev = crate::par::loadu_pd256(eta_p.add($off));
+                if CHECK_FIN {
+                    let abs_ev = _mm256_andnot_pd(sign_bit, ev);
+                    fin_acc = _mm256_and_pd(fin_acc, _mm256_cmp_pd::<_CMP_LT_OQ>(abs_ev, vinf));
+                    vmin_all = _mm256_min_pd(ev, vmin_all);
+                }
+
+                let yv = crate::par::loadu_pd256(y_p.add($off));
+                let pos = _mm256_cmp_pd::<_CMP_GT_OQ>(yv, zero);
+                let is_zero = _mm256_cmp_pd::<_CMP_EQ_OQ>(yv, zero);
+                vmin_pos = _mm256_min_pd(_mm256_blendv_pd(vinf, ev, pos), vmin_pos);
+                vmin_zero = _mm256_min_pd(_mm256_blendv_pd(vinf, ev, is_zero), vmin_zero);
+
+                let m = crate::par::loadu_pd256(mu_p.add($off));
+                if CHECK_FIN {
+                    let m_ok = _mm256_and_pd(_mm256_cmp_pd::<_CMP_GT_OQ>(m, zero), _mm256_cmp_pd::<_CMP_LT_OQ>(m, vinf));
+                    w_ok_acc = _mm256_and_pd(w_ok_acc, m_ok);
+                }
+
+                let d1 = _mm256_sub_pd(m, yv);
+                let dv = if NO_LNY {
+                    _mm256_fnmadd_pd(yv, _mm256_and_pd(pos, ev), d1)
+                } else if _mm256_movemask_pd(pos) != 0 {
+                    let lv = crate::par::loadu_pd256(lny_p.add($off));
+                    _mm256_add_pd(d1, _mm256_and_pd(pos, _mm256_mul_pd(yv, _mm256_sub_pd(lv, ev))))
+                } else {
+                    d1
+                };
+                b_acc = _mm256_add_pd(b_acc, dv);
+
+                if WANT_WSQ {
+                    b_wsq = _mm256_fmadd_pd(_mm256_div_pd(d1, m), d1, b_wsq);
+                }
+                if WITH_PREV {
+                    let ov = crate::par::loadu_pd256(prev_p.add($off));
+                    if WANT_RATIO {
+                        let q = _mm256_div_pd(m, ov);
+                        vlo = _mm256_min_pd(q, vlo);
+                        vhi = _mm256_max_pd(q, vhi);
+                    }
+                    if WANT_L1 {
+                        v_l1 = _mm256_add_pd(v_l1, _mm256_andnot_pd(sign_bit, _mm256_sub_pd(m, ov)));
+                        v_ws_prev = _mm256_add_pd(v_ws_prev, ov);
+                    }
+                } else if WANT_RATIO {
+                    vlo = _mm256_min_pd(m, vlo);
+                    vhi = _mm256_max_pd(m, vhi);
+                }
+            }};
+        }
+
+        let mut b = 0usize;
+        while b < len {
+            stats4!(b);
+            stats4!(b + 4);
+            b += 8;
+        }
+        if CHECK_FIN {
+            _mm256_store_pd(acc.fin_acc.as_mut_ptr(), fin_acc);
+            _mm256_store_pd(acc.w_ok_acc.as_mut_ptr(), w_ok_acc);
+            _mm256_store_pd(acc.vmin_all.as_mut_ptr(), vmin_all);
+        }
+        _mm256_store_pd(acc.vmin_pos.as_mut_ptr(), vmin_pos);
+        _mm256_store_pd(acc.vmin_zero.as_mut_ptr(), vmin_zero);
+        if WANT_RATIO {
+            _mm256_store_pd(acc.vlo.as_mut_ptr(), vlo);
+            _mm256_store_pd(acc.vhi.as_mut_ptr(), vhi);
+        }
+        _mm256_store_pd(acc.v_acc.as_mut_ptr(), b_acc);
+        if WITH_PREV && WANT_L1 {
+            _mm256_store_pd(acc.v_l1.as_mut_ptr(), v_l1);
+            _mm256_store_pd(acc.v_ws_prev.as_mut_ptr(), v_ws_prev);
+        }
+        if WANT_WSQ {
+            _mm256_store_pd(acc.v_wsq.as_mut_ptr(), b_wsq);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline(never)]
 unsafe fn mu_dev_poisson_unweighted_stats_drift_avx2_inner<
@@ -638,166 +834,79 @@ unsafe fn mu_dev_poisson_unweighted_stats_drift_avx2_inner<
     use std::arch::x86_64::*;
     let n = eta.len();
     let prev_ptr = prev_w.map_or(std::ptr::null(), |p| p.as_ptr());
-    let mu_min = _mm256_set1_pd(MU_MIN);
-    let zero = _mm256_setzero_pd();
-    let vinf = _mm256_set1_pd(f64::INFINITY);
-    let sign_bit = _mm256_set1_pd(-0.0);
-    let mut fin_acc = _mm256_castsi256_pd(_mm256_set1_epi64x(-1));
-    let mut w_ok_acc = fin_acc;
-    let mut vmin_pos = vinf;
-    let mut vmin_zero = vinf;
-    let mut vmin_all = vinf;
-    let mut vlo = vinf;
-    let mut vhi = zero;
-    let mut v_acc = zero;
-    let mut v_l1 = zero;
-    let mut v_ws_prev = zero;
-    let mut v_wsq = zero;
+    let lny_ptr = if NO_LNY { std::ptr::null() } else { lny.as_ptr() };
+    let all_ones = f64::from_bits(!0u64);
+    let mut st = MuDevAvx2Acc {
+        fin_acc: [all_ones; 4],
+        w_ok_acc: [all_ones; 4],
+        vmin_pos: [f64::INFINITY; 4],
+        vmin_zero: [f64::INFINITY; 4],
+        vmin_all: [f64::INFINITY; 4],
+        vlo: [f64::INFINITY; 4],
+        vhi: [0.0; 4],
+        v_acc: [0.0; 4],
+        v_l1: [0.0; 4],
+        v_ws_prev: [0.0; 4],
+        v_wsq: [0.0; 4],
+    };
     let mut j = 0usize;
     const BLK_AVX2: usize = 320;
     let n_blk = n & !7;
     while j < n_blk {
         let blk_end = (j + BLK_AVX2).min(n_blk);
+        let blk_len = blk_end - j;
         // SAFETY: `blk_end <= n` for `eta`, `y`, `mu`, (when `!NO_LNY`) `lny`, and (when `WITH_PREV`) `prev_w`.
         unsafe {
-            let mut pf0 = j;
-            let pf_init_end = (j + 64).min(blk_end);
-            while pf0 < pf_init_end {
-                _mm_prefetch::<_MM_HINT_T0>(y.as_ptr().add(pf0).cast::<i8>());
-                if WITH_PREV {
-                    _mm_prefetch::<_MM_HINT_T0>(prev_ptr.add(pf0).cast::<i8>());
-                }
-                pf0 += 8;
-            }
-            // Sub-loop A: paired 2x4 exp + clamp into L1-resident `mu[j..blk_end]` with zero stats registers live.
-            let mut blk_all_normal = true;
-            let mut blk_all_f32_safe = true;
-            let vlim80 = _mm256_set1_pd(80.0);
-            let mut a = j;
-            while a < blk_end {
-                if a + 64 < blk_end {
-                    _mm_prefetch::<_MM_HINT_T0>(y.as_ptr().add(a + 64).cast::<i8>());
-                    if WITH_PREV {
-                        _mm_prefetch::<_MM_HINT_T0>(prev_ptr.add(a + 64).cast::<i8>());
-                    }
-                }
-                let ev0 = crate::par::loadu_pd256(eta.as_ptr().add(a));
-                let ev1 = crate::par::loadu_pd256(eta.as_ptr().add(a + 4));
-                let (ee0, ee1, normal) = super::family::exp_pd_avx2_x2_fast(ev0, ev1);
-                let (m0, m1) = if normal {
-                    vmin_all = _mm256_min_pd(vmin_all, _mm256_min_pd(ev0, ev1));
-                    if WANT_WSQ && blk_all_f32_safe {
-                        let emax = _mm256_max_pd(ev0, ev1);
-                        if _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(emax, vlim80)) != 0xF {
-                            blk_all_f32_safe = false;
-                        }
-                    }
-                    (_mm256_max_pd(ee0, mu_min), _mm256_max_pd(ee1, mu_min))
-                } else {
-                    blk_all_normal = false;
-                    blk_all_f32_safe = false;
-                    (
-                        _mm256_blendv_pd(mu_min, ee0, _mm256_cmp_pd::<_CMP_GE_OQ>(ee0, mu_min)),
-                        _mm256_blendv_pd(mu_min, ee1, _mm256_cmp_pd::<_CMP_GE_OQ>(ee1, mu_min)),
-                    )
-                };
-                crate::par::storeu_pd256(mu.as_mut_ptr().add(a), m0);
-                crate::par::storeu_pd256(mu.as_mut_ptr().add(a + 4), m1);
-                a += 8;
-            }
-            // Sub-loop B: deviance + stats + drift from L1-hot `eta`, `mu`, `y`, `prev_w` with zero exp constants live.
-            let vone = _mm256_set1_pd(1.0);
-            macro_rules! stats4 {
-                ($off:expr, $check_fin:expr, $fast_rcp:expr, $b_acc:ident, $b_wsq:ident) => {{
-                    let ev = crate::par::loadu_pd256(eta.as_ptr().add($off));
-                    if $check_fin {
-                        let abs_ev = _mm256_andnot_pd(sign_bit, ev);
-                        fin_acc = _mm256_and_pd(fin_acc, _mm256_cmp_pd::<_CMP_LT_OQ>(abs_ev, vinf));
-                        vmin_all = _mm256_min_pd(ev, vmin_all);
-                    }
-
-                    let yv = crate::par::loadu_pd256(y.as_ptr().add($off));
-                    let pos = _mm256_cmp_pd::<_CMP_GT_OQ>(yv, zero);
-                    let is_zero = _mm256_cmp_pd::<_CMP_EQ_OQ>(yv, zero);
-                    vmin_pos = _mm256_min_pd(_mm256_blendv_pd(vinf, ev, pos), vmin_pos);
-                    vmin_zero = _mm256_min_pd(_mm256_blendv_pd(vinf, ev, is_zero), vmin_zero);
-
-                    let m = crate::par::loadu_pd256(mu.as_ptr().add($off));
-                    if $check_fin {
-                        let m_ok = _mm256_and_pd(_mm256_cmp_pd::<_CMP_GT_OQ>(m, zero), _mm256_cmp_pd::<_CMP_LT_OQ>(m, vinf));
-                        w_ok_acc = _mm256_and_pd(w_ok_acc, m_ok);
-                    }
-
-                    let d1 = _mm256_sub_pd(m, yv);
-                    let dv = if NO_LNY {
-                        _mm256_fnmadd_pd(yv, _mm256_and_pd(pos, ev), d1)
-                    } else if _mm256_movemask_pd(pos) != 0 {
-                        let lv = crate::par::loadu_pd256(lny.as_ptr().add($off));
-                        _mm256_add_pd(d1, _mm256_and_pd(pos, _mm256_mul_pd(yv, _mm256_sub_pd(lv, ev))))
-                    } else {
-                        d1
-                    };
-                    $b_acc = _mm256_add_pd($b_acc, dv);
-
-                    if WANT_WSQ {
-                        if $fast_rcp {
-                            // `m` in `[MU_MIN, exp(80)]` (~[2.2e-14, 5.5e34]): f32 `vrcpps` + 2 NR FMA steps
-                            // achieves ~2e-15 relative accuracy (~4x higher throughput than `vdivpd` on Zen 3).
-                            let r0 = _mm256_cvtps_pd(_mm_rcp_ps(_mm256_cvtpd_ps(m)));
-                            let r1 = _mm256_fmadd_pd(_mm256_fnmadd_pd(m, r0, vone), r0, r0);
-                            let r2 = _mm256_fmadd_pd(_mm256_fnmadd_pd(m, r1, vone), r1, r1);
-                            $b_wsq = _mm256_fmadd_pd(_mm256_mul_pd(d1, r2), d1, $b_wsq);
-                        } else {
-                            let rw = _mm256_sub_pd(yv, m);
-                            $b_wsq = _mm256_fmadd_pd(_mm256_div_pd(rw, m), rw, $b_wsq);
-                        }
-                    }
-                    if WITH_PREV {
-                        let ov = crate::par::loadu_pd256(prev_ptr.add($off));
-                        if WANT_RATIO {
-                            let q = _mm256_div_pd(m, ov);
-                            vlo = _mm256_min_pd(q, vlo);
-                            vhi = _mm256_max_pd(q, vhi);
-                        }
-                        if WANT_L1 {
-                            v_l1 = _mm256_add_pd(v_l1, _mm256_andnot_pd(sign_bit, _mm256_sub_pd(m, ov)));
-                            v_ws_prev = _mm256_add_pd(v_ws_prev, ov);
-                        }
-                    } else if WANT_RATIO {
-                        vlo = _mm256_min_pd(m, vlo);
-                        vhi = _mm256_max_pd(m, vhi);
-                    }
-                }};
-            }
-            let mut b = j;
-            let mut b_acc = v_acc;
-            let mut b_wsq = v_wsq;
-            if blk_all_normal && (!WANT_WSQ || blk_all_f32_safe) {
-                // All `ev` in `j..blk_end` are finite (`|ev| < 700` and `< 80` when `WANT_WSQ`),
-                // `mu` in `[MU_MIN, exp(80)]`, and `vmin_all` was already updated in Sub-loop A.
-                while b < blk_end {
-                    stats4!(b, false, true, b_acc, b_wsq);
-                    stats4!(b + 4, false, true, b_acc, b_wsq);
-                    b += 8;
-                }
-            } else if blk_all_normal {
-                while b < blk_end {
-                    stats4!(b, false, false, b_acc, b_wsq);
-                    stats4!(b + 4, false, false, b_acc, b_wsq);
-                    b += 8;
-                }
+            let eta_p = eta.as_ptr().add(j);
+            let y_p = y.as_ptr().add(j);
+            let prev_p = if WITH_PREV { prev_ptr.add(j) } else { std::ptr::null() };
+            let lny_p = if NO_LNY { std::ptr::null() } else { lny_ptr.add(j) };
+            let mu_p = mu.as_mut_ptr().add(j);
+            let blk_all_normal = mu_dev_exp_blk_avx2::<WITH_PREV>(eta_p, y_p, prev_p, mu_p, blk_len, &mut st.vmin_all);
+            if blk_all_normal {
+                mu_dev_stats_blk_avx2::<WITH_PREV, WANT_RATIO, WANT_L1, WANT_WSQ, NO_LNY, false>(
+                    eta_p, y_p, lny_p, prev_p, mu_p, blk_len, &mut st,
+                );
             } else {
-                while b < blk_end {
-                    stats4!(b, true, false, b_acc, b_wsq);
-                    stats4!(b + 4, true, false, b_acc, b_wsq);
-                    b += 8;
-                }
+                mu_dev_stats_blk_avx2::<WITH_PREV, WANT_RATIO, WANT_L1, WANT_WSQ, NO_LNY, true>(
+                    eta_p, y_p, lny_p, prev_p, mu_p, blk_len, &mut st,
+                );
             }
-            v_acc = b_acc;
-            v_wsq = b_wsq;
         }
         j = blk_end;
     }
+    let mu_min = _mm256_set1_pd(MU_MIN);
+    let zero = _mm256_setzero_pd();
+    let vinf = _mm256_set1_pd(f64::INFINITY);
+    let sign_bit = _mm256_set1_pd(-0.0);
+    // SAFETY: `st` is 32B aligned.
+    let (
+        mut fin_acc,
+        mut w_ok_acc,
+        mut vmin_pos,
+        mut vmin_zero,
+        mut vmin_all,
+        mut vlo,
+        mut vhi,
+        mut v_acc,
+        mut v_l1,
+        mut v_ws_prev,
+        mut v_wsq,
+    ) = unsafe {
+        (
+            _mm256_load_pd(st.fin_acc.as_ptr()),
+            _mm256_load_pd(st.w_ok_acc.as_ptr()),
+            _mm256_load_pd(st.vmin_pos.as_ptr()),
+            _mm256_load_pd(st.vmin_zero.as_ptr()),
+            _mm256_load_pd(st.vmin_all.as_ptr()),
+            _mm256_load_pd(st.vlo.as_ptr()),
+            _mm256_load_pd(st.vhi.as_ptr()),
+            _mm256_load_pd(st.v_acc.as_ptr()),
+            _mm256_load_pd(st.v_l1.as_ptr()),
+            _mm256_load_pd(st.v_ws_prev.as_ptr()),
+            _mm256_load_pd(st.v_wsq.as_ptr()),
+        )
+    };
     while j + 4 <= n {
         // SAFETY: `j + 4 <= n` for `eta`, `y`, `mu`, (when `!NO_LNY`) `lny`, and (when `WITH_PREV`) `prev_w`.
         unsafe {
