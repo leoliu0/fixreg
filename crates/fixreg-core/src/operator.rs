@@ -15347,7 +15347,7 @@ unsafe fn residualize_gram_fe1_t_r6_avx512(
 #[target_feature(enable = "avx2,fma")]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn residualize_gram_fe1_t_r6_id10_avx2<const PREFETCH_X: bool, const ALL_ID10: bool, const USE_C16: bool>(
+unsafe fn residualize_gram_fe1_t_r6_id10_avx2<const PREFETCH_X: bool, const ALL_ID10: bool, const USE_C16: bool, const NTA_RP: bool>(
     mut s: usize,
     s_end: usize,
     mut seg_c: usize,
@@ -15369,7 +15369,7 @@ unsafe fn residualize_gram_fe1_t_r6_id10_avx2<const PREFETCH_X: bool, const ALL_
 
     // SAFETY: caller guarantees `s <= s_end <= st.g1`, `seg_end_c == co_ptr[s_end] <= pk_len`,
     // valid `co_ptr`/`pk_all_ptr`/`x0_pad_ptr`/`x1_ptr`/`rp_base`/`inv_n1_ptr`,
-    // 32B-aligned `vs_tile_ptr` (`32 * 20`) with `vs_rows < 32`, and 32B-aligned `g_arr_ptr` (`24` f64s).
+    // 32B-aligned `vs_tile_ptr` (`64 * 20`) with `vs_rows < 64`, and 32B-aligned `g_arr_ptr` (`24` f64s).
     unsafe {
         let mut u_buf = Align32([0.0f64; 10 * 8]);
         let ub_ptr = u_buf.0.as_mut_ptr();
@@ -15390,7 +15390,19 @@ unsafe fn residualize_gram_fe1_t_r6_id10_avx2<const PREFETCH_X: bool, const ALL_
                 break;
             }
             let rv_ptr = rp_base.add((seg_c - row0) * 6);
-            let _ = seg_end_c;
+            if NTA_RP && seg_c + 50 <= seg_end_c {
+                let rvp_pf = rv_ptr.add(240);
+                _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.cast::<i8>());
+                _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.add(8).cast::<i8>());
+                _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.add(16).cast::<i8>());
+                _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.add(24).cast::<i8>());
+                _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.add(32).cast::<i8>());
+                _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.add(40).cast::<i8>());
+                _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.add(48).cast::<i8>());
+                _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.add(56).cast::<i8>());
+            } else {
+                let _ = seg_end_c;
+            }
             let nxt_ptr = if !USE_C16 && PREFETCH_X && seg_c + 20 <= pk_len { pk_all_ptr.add(seg_c + 10) } else { pks_ptr };
             let c1_nxt = if USE_C16 && PREFETCH_X && seg_c + 20 <= pk_len { c1_ptr.add(seg_c + 10) } else { c1_s };
 
@@ -15522,6 +15534,7 @@ unsafe fn residualize_gram_fe1_t_r6_avx2(
     row0: usize,
     segs: std::ops::Range<usize>,
     x: &[f64],
+    nta_rp: bool,
     acc: &mut [f64],
 ) {
     use std::arch::x86_64::*;
@@ -15578,28 +15591,32 @@ unsafe fn residualize_gram_fe1_t_r6_avx2(
         let use_c16 = !c1_ptr.is_null();
         while s < s_end {
             if fast_id10_ok {
-                (s, seg_c, vs_rows) = match (prefetch_x, all_id10, use_c16) {
-                    (true, true, true) => residualize_gram_fe1_t_r6_id10_avx2::<true, true, true>(
+                (s, seg_c, vs_rows) = match (prefetch_x, all_id10, use_c16, nta_rp) {
+                    (true, true, true, true) => residualize_gram_fe1_t_r6_id10_avx2::<true, true, true, true>(
                         s, s_end, seg_c, seg_end_c, co_ptr, pk_all_ptr, c1_ptr, pk_len, x0_pad_ptr, x1_ptr,
                         rp_base, row0, inv_n1_ptr, vs_rows, vs_tile.0.as_mut_ptr(), gp,
                     ),
-                    (true, true, false) => residualize_gram_fe1_t_r6_id10_avx2::<true, true, false>(
-                        s, s_end, seg_c, seg_end_c, co_ptr, pk_all_ptr, std::ptr::null(), pk_len, x0_pad_ptr, x1_ptr,
-                        rp_base, row0, inv_n1_ptr, vs_rows, vs_tile.0.as_mut_ptr(), gp,
-                    ),
-                    (true, false, _) => residualize_gram_fe1_t_r6_id10_avx2::<true, false, false>(
-                        s, s_end, seg_c, seg_end_c, co_ptr, pk_all_ptr, std::ptr::null(), pk_len, x0_pad_ptr, x1_ptr,
-                        rp_base, row0, inv_n1_ptr, vs_rows, vs_tile.0.as_mut_ptr(), gp,
-                    ),
-                    (false, true, true) => residualize_gram_fe1_t_r6_id10_avx2::<false, true, true>(
+                    (true, true, true, false) => residualize_gram_fe1_t_r6_id10_avx2::<true, true, true, false>(
                         s, s_end, seg_c, seg_end_c, co_ptr, pk_all_ptr, c1_ptr, pk_len, x0_pad_ptr, x1_ptr,
                         rp_base, row0, inv_n1_ptr, vs_rows, vs_tile.0.as_mut_ptr(), gp,
                     ),
-                    (false, true, false) => residualize_gram_fe1_t_r6_id10_avx2::<false, true, false>(
+                    (true, true, false, _) => residualize_gram_fe1_t_r6_id10_avx2::<true, true, false, false>(
                         s, s_end, seg_c, seg_end_c, co_ptr, pk_all_ptr, std::ptr::null(), pk_len, x0_pad_ptr, x1_ptr,
                         rp_base, row0, inv_n1_ptr, vs_rows, vs_tile.0.as_mut_ptr(), gp,
                     ),
-                    (false, false, _) => residualize_gram_fe1_t_r6_id10_avx2::<false, false, false>(
+                    (true, false, _, _) => residualize_gram_fe1_t_r6_id10_avx2::<true, false, false, false>(
+                        s, s_end, seg_c, seg_end_c, co_ptr, pk_all_ptr, std::ptr::null(), pk_len, x0_pad_ptr, x1_ptr,
+                        rp_base, row0, inv_n1_ptr, vs_rows, vs_tile.0.as_mut_ptr(), gp,
+                    ),
+                    (false, true, true, _) => residualize_gram_fe1_t_r6_id10_avx2::<false, true, true, false>(
+                        s, s_end, seg_c, seg_end_c, co_ptr, pk_all_ptr, c1_ptr, pk_len, x0_pad_ptr, x1_ptr,
+                        rp_base, row0, inv_n1_ptr, vs_rows, vs_tile.0.as_mut_ptr(), gp,
+                    ),
+                    (false, true, false, _) => residualize_gram_fe1_t_r6_id10_avx2::<false, true, false, false>(
+                        s, s_end, seg_c, seg_end_c, co_ptr, pk_all_ptr, std::ptr::null(), pk_len, x0_pad_ptr, x1_ptr,
+                        rp_base, row0, inv_n1_ptr, vs_rows, vs_tile.0.as_mut_ptr(), gp,
+                    ),
+                    (false, false, _, _) => residualize_gram_fe1_t_r6_id10_avx2::<false, false, false, false>(
                         s, s_end, seg_c, seg_end_c, co_ptr, pk_all_ptr, std::ptr::null(), pk_len, x0_pad_ptr, x1_ptr,
                         rp_base, row0, inv_n1_ptr, vs_rows, vs_tile.0.as_mut_ptr(), gp,
                     ),
@@ -15790,6 +15807,7 @@ fn residualize_gram_fe1_t_task<const R: usize, const UNIT: bool>(
     alpha: Option<&mut [f64]>,
     w_gram: Option<&[f64]>,
     write_back: bool,
+    nta_rp: bool,
     acc: &mut [f64],
 ) {
     #[cfg(target_arch = "x86_64")]
@@ -15810,11 +15828,12 @@ fn residualize_gram_fe1_t_task<const R: usize, const UNIT: bool>(
             }
             if has_avx2_fma() {
                 // SAFETY: `has_avx2_fma()` verified AVX2+FMA and all `R == 6, UNIT, FE1_T` invariants checked above.
-                unsafe { residualize_gram_fe1_t_r6_avx2(ops, pk_all, shift, rp, row0, segs, x, acc) };
+                unsafe { residualize_gram_fe1_t_r6_avx2(ops, pk_all, shift, rp, row0, segs, x, nta_rp, acc) };
                 return;
             }
         }
     }
+    let _ = nta_rp;
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() {
         // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support on this CPU.
@@ -16836,6 +16855,269 @@ unsafe fn coupled_poisson_robust_k1_avx512(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+unsafe fn coupled_poisson_robust_lg_slow_bad(mut bad: u32, y_p: *const f64, sd_y: f64, lg_table: &[f64]) -> f64 {
+    let mut s = 0.0f64;
+    // SAFETY: caller guarantees `y_p` covers 4 doubles and `bad` is a 4-bit mask.
+    unsafe {
+        while bad != 0 {
+            let lane = bad.trailing_zeros() as usize;
+            bad &= bad - 1;
+            let yi = *y_p.add(lane);
+            if yi != 0.0 {
+                s += crate::glm::family::ln_gamma_plus1_with_table(yi * sd_y, lg_table);
+            }
+        }
+    }
+    s
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn coupled_poisson_robust_k1_p1_avx2<const USE_MU: bool, const USE_CONST: bool>(
+    n4: usize,
+    y_tile: *const f64,
+    x_tile: *const f64,
+    mu_old_tile: *const f64,
+    eta_s: *const f64,
+    mu_s: *const f64,
+    mu_min: f64,
+    mu_min_ln: f64,
+    sd_y: f64,
+    ln_sd: f64,
+    lg_table: &[f64],
+    sumw: &mut f64,
+    y_sum: &mut f64,
+    lin_sum: &mut f64,
+    mx_sum0: &mut f64,
+    ll: &mut f64,
+    sum_lg: &mut f64,
+) {
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn hsum4(v: __m256d) -> f64 {
+        let lo = _mm256_castpd256_pd128(v);
+        let hi = _mm256_extractf128_pd::<1>(v);
+        let s2 = _mm_add_pd(lo, hi);
+        let hi1 = _mm_unpackhi_pd(s2, s2);
+        _mm_cvtsd_f64(_mm_add_sd(s2, hi1))
+    }
+
+    // SAFETY: caller guarantees valid tile pointers of length `>= n4` and AVX2+FMA verified.
+    unsafe {
+        let v_zero = _mm256_setzero_pd();
+        let v_one = _mm256_set1_pd(1.0);
+        let v_mumin = _mm256_set1_pd(mu_min);
+        let v_mumin_ln = _mm256_set1_pd(mu_min_ln);
+        let v_sdy = _mm256_set1_pd(sd_y);
+        let v_lnsd = _mm256_set1_pd(ln_sd);
+        let v_sign = _mm256_set1_pd(-0.0);
+        let v_4095 = _mm256_set1_pd(4095.0);
+        let v_tol = _mm256_set1_pd(1e-14);
+        let fast_tbl = lg_table.len() >= 4096;
+        let lg_ptr = lg_table.as_ptr();
+
+        let mut v_sumw = v_zero;
+        let mut v_ysum = v_zero;
+        let mut v_linsum = v_zero;
+        let mut v_mxsum0 = v_zero;
+        let mut v_ll = v_zero;
+        let mut slg0 = 0.0f64;
+        let mut slg1 = 0.0f64;
+
+        if fast_tbl {
+            let mut j = 0usize;
+            while j < n4 {
+                let vy = _mm256_loadu_pd(y_tile.add(j));
+                let vwi = if USE_MU { _mm256_loadu_pd(mu_old_tile.add(j)) } else { v_one };
+                let vec = _mm256_loadu_pd(eta_s.add(j));
+                let vmc = _mm256_loadu_pd(mu_s.add(j));
+                v_sumw = _mm256_add_pd(v_sumw, vwi);
+                v_ysum = _mm256_add_pd(v_ysum, vy);
+                if USE_CONST {
+                    let vx = _mm256_loadu_pd(x_tile.add(j));
+                    let mask = _mm256_cmp_pd::<_CMP_GT_OQ>(vmc, v_mumin);
+                    let vlm = _mm256_blendv_pd(v_mumin_ln, vec, mask);
+                    v_linsum = _mm256_fmadd_pd(vwi, vlm, v_linsum);
+                    v_mxsum0 = _mm256_fmadd_pd(vwi, vx, v_mxsum0);
+                }
+                let vys = _mm256_mul_pd(vy, v_sdy);
+                let nz_m = _mm256_cmp_pd::<_CMP_NEQ_OQ>(vy, v_zero);
+                v_ll = _mm256_fnmadd_pd(vmc, v_sdy, v_ll);
+                v_ll = _mm256_fmadd_pd(vys, _mm256_and_pd(nz_m, _mm256_add_pd(vec, v_lnsd)), v_ll);
+                let vkf = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(vys);
+                let diff = _mm256_andnot_pd(v_sign, _mm256_sub_pd(vys, vkf));
+                let tol = _mm256_mul_pd(v_tol, _mm256_max_pd(vys, v_one));
+                let ok = _mm256_and_pd(
+                    _mm256_and_pd(
+                        _mm256_cmp_pd::<_CMP_GE_OQ>(vkf, v_zero),
+                        _mm256_cmp_pd::<_CMP_LE_OQ>(vkf, v_4095),
+                    ),
+                    _mm256_cmp_pd::<_CMP_LE_OQ>(diff, tol),
+                );
+                let ki = _mm256_cvttpd_epi32(_mm256_and_pd(vkf, ok));
+                let a0 = _mm_cvtsi128_si64(ki) as u64;
+                let a1 = _mm_extract_epi64::<1>(ki) as u64;
+                slg0 += *lg_ptr.add((a0 as u32) as usize) + *lg_ptr.add((a1 as u32) as usize);
+                slg1 += *lg_ptr.add((a0 >> 32) as usize) + *lg_ptr.add((a1 >> 32) as usize);
+                let bad = (_mm256_movemask_pd(ok) as u32) ^ 0xF;
+                if bad != 0 {
+                    slg0 += coupled_poisson_robust_lg_slow_bad(bad, y_tile.add(j), sd_y, lg_table);
+                }
+                j += 4;
+            }
+        } else {
+            let mut j = 0usize;
+            while j < n4 {
+                let vy = _mm256_loadu_pd(y_tile.add(j));
+                let vwi = if USE_MU { _mm256_loadu_pd(mu_old_tile.add(j)) } else { v_one };
+                let vec = _mm256_loadu_pd(eta_s.add(j));
+                let vmc = _mm256_loadu_pd(mu_s.add(j));
+                v_sumw = _mm256_add_pd(v_sumw, vwi);
+                v_ysum = _mm256_add_pd(v_ysum, vy);
+                if USE_CONST {
+                    let vx = _mm256_loadu_pd(x_tile.add(j));
+                    let mask = _mm256_cmp_pd::<_CMP_GT_OQ>(vmc, v_mumin);
+                    let vlm = _mm256_blendv_pd(v_mumin_ln, vec, mask);
+                    v_linsum = _mm256_fmadd_pd(vwi, vlm, v_linsum);
+                    v_mxsum0 = _mm256_fmadd_pd(vwi, vx, v_mxsum0);
+                }
+                let vys = _mm256_mul_pd(vy, v_sdy);
+                let nz_m = _mm256_cmp_pd::<_CMP_NEQ_OQ>(vy, v_zero);
+                v_ll = _mm256_fnmadd_pd(vmc, v_sdy, v_ll);
+                v_ll = _mm256_fmadd_pd(vys, _mm256_and_pd(nz_m, _mm256_add_pd(vec, v_lnsd)), v_ll);
+                slg0 += coupled_poisson_robust_lg_slow_bad(0xF, y_tile.add(j), sd_y, lg_table);
+                j += 4;
+            }
+        }
+        let slg = slg0 + slg1;
+        *sumw += hsum4(v_sumw);
+        *y_sum += hsum4(v_ysum);
+        if USE_CONST {
+            *lin_sum += hsum4(v_linsum);
+            *mx_sum0 += hsum4(v_mxsum0);
+        }
+        *ll += hsum4(v_ll) - slg;
+        *sum_lg += slg;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn coupled_poisson_robust_k1_p2_avx2<const USE_MU: bool>(
+    n4: usize,
+    y_tile: *const f64,
+    x_tile: *const f64,
+    mu_old_tile: *const f64,
+    eta_old_tile: *const f64,
+    eta_s: *const f64,
+    fx_s: *const f64,
+    gxx0: &mut f64,
+    rss0: &mut f64,
+    meat0_1: &mut f64,
+    meat0_z0: &mut f64,
+    meat0_zz0: &mut f64,
+) {
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn hsum4(v: __m256d) -> f64 {
+        let lo = _mm256_castpd256_pd128(v);
+        let hi = _mm256_extractf128_pd::<1>(v);
+        let s2 = _mm_add_pd(lo, hi);
+        let hi1 = _mm_unpackhi_pd(s2, s2);
+        _mm_cvtsd_f64(_mm_add_sd(s2, hi1))
+    }
+
+    // SAFETY: caller guarantees valid tile pointers of length `>= n4` and AVX2+FMA verified.
+    unsafe {
+        let v_zero = _mm256_setzero_pd();
+        let v_one = _mm256_set1_pd(1.0);
+        let mut v_gxx0 = v_zero;
+        let mut v_rss0 = v_zero;
+        let mut v_meat1 = v_zero;
+        let mut v_meatz0 = v_zero;
+        let mut v_meatzz0 = v_zero;
+
+        let mut j = 0usize;
+        while j + 8 <= n4 {
+            let vy0 = _mm256_loadu_pd(y_tile.add(j));
+            let vy1 = _mm256_loadu_pd(y_tile.add(j + 4));
+            let vwi0 = if USE_MU { _mm256_loadu_pd(mu_old_tile.add(j)) } else { v_one };
+            let vwi1 = if USE_MU { _mm256_loadu_pd(mu_old_tile.add(j + 4)) } else { v_one };
+            let de0 = _mm256_sub_pd(_mm256_loadu_pd(eta_s.add(j)), _mm256_loadu_pd(eta_old_tile.add(j)));
+            let de1 = _mm256_sub_pd(_mm256_loadu_pd(eta_s.add(j + 4)), _mm256_loadu_pd(eta_old_tile.add(j + 4)));
+            // Algebraic decoupling: `sc = wi * ((y - wi)/wi - de) = (y - wi) - wi * de` removes
+            // `vdivpd` from the `sc -> u -> meat` critical path; `v_rss0 += u / wi` overlaps on Zen 3's divider unit.
+            let v_sc0 = if USE_MU {
+                _mm256_fnmadd_pd(vwi0, de0, _mm256_sub_pd(vy0, vwi0))
+            } else {
+                _mm256_sub_pd(_mm256_sub_pd(vy0, v_one), de0)
+            };
+            let v_sc1 = if USE_MU {
+                _mm256_fnmadd_pd(vwi1, de1, _mm256_sub_pd(vy1, vwi1))
+            } else {
+                _mm256_sub_pd(_mm256_sub_pd(vy1, v_one), de1)
+            };
+            let v_u0 = _mm256_mul_pd(v_sc0, v_sc0);
+            let v_u1 = _mm256_mul_pd(v_sc1, v_sc1);
+            if USE_MU {
+                v_rss0 = _mm256_add_pd(v_rss0, _mm256_div_pd(v_u0, vwi0));
+                v_rss0 = _mm256_add_pd(v_rss0, _mm256_div_pd(v_u1, vwi1));
+            } else {
+                v_rss0 = _mm256_add_pd(v_rss0, _mm256_add_pd(v_u0, v_u1));
+            }
+            let vxr0 = _mm256_sub_pd(_mm256_loadu_pd(x_tile.add(j)), _mm256_loadu_pd(fx_s.add(j)));
+            v_gxx0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr0, vwi0), vxr0, v_gxx0);
+            v_meat1 = _mm256_add_pd(v_meat1, v_u0);
+            v_meatz0 = _mm256_fmadd_pd(v_u0, vxr0, v_meatz0);
+            v_meatzz0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr0, v_u0), vxr0, v_meatzz0);
+
+            let vxr1 = _mm256_sub_pd(_mm256_loadu_pd(x_tile.add(j + 4)), _mm256_loadu_pd(fx_s.add(j + 4)));
+            v_gxx0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr1, vwi1), vxr1, v_gxx0);
+            v_meat1 = _mm256_add_pd(v_meat1, v_u1);
+            v_meatz0 = _mm256_fmadd_pd(v_u1, vxr1, v_meatz0);
+            v_meatzz0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr1, v_u1), vxr1, v_meatzz0);
+            j += 8;
+        }
+        if j < n4 {
+            let vy = _mm256_loadu_pd(y_tile.add(j));
+            let vwi = if USE_MU { _mm256_loadu_pd(mu_old_tile.add(j)) } else { v_one };
+            let de = _mm256_sub_pd(_mm256_loadu_pd(eta_s.add(j)), _mm256_loadu_pd(eta_old_tile.add(j)));
+            let v_sc = if USE_MU {
+                _mm256_fnmadd_pd(vwi, de, _mm256_sub_pd(vy, vwi))
+            } else {
+                _mm256_sub_pd(_mm256_sub_pd(vy, v_one), de)
+            };
+            let v_u = _mm256_mul_pd(v_sc, v_sc);
+            if USE_MU {
+                v_rss0 = _mm256_add_pd(v_rss0, _mm256_div_pd(v_u, vwi));
+            } else {
+                v_rss0 = _mm256_add_pd(v_rss0, v_u);
+            }
+            let vxr = _mm256_sub_pd(_mm256_loadu_pd(x_tile.add(j)), _mm256_loadu_pd(fx_s.add(j)));
+            v_gxx0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr, vwi), vxr, v_gxx0);
+            v_meat1 = _mm256_add_pd(v_meat1, v_u);
+            v_meatz0 = _mm256_fmadd_pd(v_u, vxr, v_meatz0);
+            v_meatzz0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr, v_u), vxr, v_meatzz0);
+        }
+        *gxx0 += hsum4(v_gxx0);
+        *rss0 += hsum4(v_rss0);
+        *meat0_1 += hsum4(v_meat1);
+        *meat0_z0 += hsum4(v_meatz0);
+        *meat0_zz0 += hsum4(v_meatzz0);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn coupled_poisson_robust_k1_avx2(
@@ -16865,223 +17147,38 @@ unsafe fn coupled_poisson_robust_k1_avx2(
     ll: &mut f64,
     sum_lg: &mut f64,
 ) {
-    use std::arch::x86_64::*;
-
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    unsafe fn hsum4(v: __m256d) -> f64 {
-        let lo = _mm256_castpd256_pd128(v);
-        let hi = _mm256_extractf128_pd::<1>(v);
-        let s2 = _mm_add_pd(lo, hi);
-        let hi1 = _mm_unpackhi_pd(s2, s2);
-        _mm_cvtsd_f64(_mm_add_sd(s2, hi1))
-    }
-
-    #[cold]
-    #[inline(never)]
-    unsafe fn lg_slow4(
-        mut nz: i32,
-        y_p: *const f64,
-        eta_p: *const f64,
-        sd_y: f64,
-        ln_sd: f64,
-        lg_table: &[f64],
-        ll_acc: &mut f64,
-        sum_lg_acc: &mut f64,
-    ) {
-        // SAFETY: caller guarantees `y_p`/`eta_p` cover 4 elements and `nz` is a 4-bit mask.
-        unsafe {
-            while nz != 0 {
-                let lane = nz.trailing_zeros() as usize;
-                nz &= nz - 1;
-                let ys = *y_p.add(lane) * sd_y;
-                let ec = *eta_p.add(lane);
-                let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
-                *ll_acc += ys * (ec + ln_sd) - lg;
-                *sum_lg_acc += lg;
-            }
-        }
-    }
-
     // SAFETY: caller guarantees valid tile pointers of length `len`, `mu_old_tile` is null or length `len`.
     unsafe {
         let has_mu_old = !mu_old_tile.is_null();
         let n4 = len & !3;
-        let v_zero = _mm256_setzero_pd();
-        let v_one = _mm256_set1_pd(1.0);
-
-        // Sub-pass 1 (L1-resident tile): sumw, ysum, linsum, mxsum0, ll, sum_lg (<= 11 live YMMs).
-        {
-            let v_mumin = _mm256_set1_pd(mu_min);
-            let v_mumin_ln = _mm256_set1_pd(mu_min_ln);
-            let v_sdy = _mm256_set1_pd(sd_y);
-            let v_lnsd = _mm256_set1_pd(ln_sd);
-            let v_sign = _mm256_set1_pd(-0.0);
-            let v_4095 = _mm256_set1_pd(4095.0);
-            let v_tol = _mm256_set1_pd(1e-14);
-            let fast_tbl = lg_table.len() >= 4096;
-            let lg_ptr = lg_table.as_ptr();
-
-            let mut v_sumw = v_zero;
-            let mut v_ysum = v_zero;
-            let mut v_linsum = v_zero;
-            let mut v_mxsum0 = v_zero;
-            let mut v_ll = v_zero;
-            let mut v_sum_lg = v_zero;
-            let mut ll_slow = 0.0f64;
-            let mut sum_lg_slow = 0.0f64;
-
-            macro_rules! run_pass1 {
-                ($use_mu:expr, $use_const:expr) => {{
-                    let mut j = 0usize;
-                    while j < n4 {
-                        let vy = _mm256_loadu_pd(y_tile.add(j));
-                        let vwi = if $use_mu { _mm256_loadu_pd(mu_old_tile.add(j)) } else { v_one };
-                        let vec = _mm256_loadu_pd(eta_s.add(j));
-                        let vmc = _mm256_loadu_pd(mu_s.add(j));
-                        v_sumw = _mm256_add_pd(v_sumw, vwi);
-                        v_ysum = _mm256_add_pd(v_ysum, vy);
-                        if $use_const {
-                            let vx = _mm256_loadu_pd(x_tile.add(j));
-                            let mask = _mm256_cmp_pd::<_CMP_GT_OQ>(vmc, v_mumin);
-                            let vlm = _mm256_blendv_pd(v_mumin_ln, vec, mask);
-                            v_linsum = _mm256_fmadd_pd(vwi, vlm, v_linsum);
-                            v_mxsum0 = _mm256_fmadd_pd(vwi, vx, v_mxsum0);
-                        }
-                        v_ll = _mm256_fnmadd_pd(vmc, v_sdy, v_ll);
-                        let nz_m = _mm256_cmp_pd::<_CMP_NEQ_OQ>(vy, v_zero);
-                        let nz_bits = _mm256_movemask_pd(nz_m);
-                        if nz_bits != 0 {
-                            let vys = _mm256_mul_pd(vy, v_sdy);
-                            let vkf = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(vys);
-                            let diff = _mm256_andnot_pd(v_sign, _mm256_sub_pd(vys, vkf));
-                            let tol = _mm256_mul_pd(v_tol, _mm256_max_pd(vys, v_one));
-                            let ok = _mm256_and_pd(
-                                _mm256_and_pd(
-                                    _mm256_cmp_pd::<_CMP_GE_OQ>(vkf, v_zero),
-                                    _mm256_cmp_pd::<_CMP_LE_OQ>(vkf, v_4095),
-                                ),
-                                _mm256_cmp_pd::<_CMP_LE_OQ>(diff, tol),
-                            );
-                            if fast_tbl && _mm256_movemask_pd(ok) == 0xF {
-                                let ki = _mm256_cvttpd_epi32(vkf);
-                                let k0 = _mm_cvtsi128_si32(ki) as u32 as usize;
-                                let k1 = _mm_extract_epi32::<1>(ki) as u32 as usize;
-                                let k2 = _mm_extract_epi32::<2>(ki) as u32 as usize;
-                                let k3 = _mm_extract_epi32::<3>(ki) as u32 as usize;
-                                let vlg = _mm256_and_pd(
-                                    nz_m,
-                                    _mm256_set_pd(*lg_ptr.add(k3), *lg_ptr.add(k2), *lg_ptr.add(k1), *lg_ptr.add(k0)),
-                                );
-                                let vterm = _mm256_and_pd(nz_m, _mm256_sub_pd(_mm256_mul_pd(vys, _mm256_add_pd(vec, v_lnsd)), vlg));
-                                v_ll = _mm256_add_pd(v_ll, vterm);
-                                v_sum_lg = _mm256_add_pd(v_sum_lg, vlg);
-                            } else {
-                                lg_slow4(nz_bits, y_tile.add(j), eta_s.add(j), sd_y, ln_sd, lg_table, &mut ll_slow, &mut sum_lg_slow);
-                            }
-                        }
-                        j += 4;
-                    }
-                }};
-            }
+        if n4 > 0 {
             match (has_mu_old, has_const) {
-                (true, true) => run_pass1!(true, true),
-                (true, false) => run_pass1!(true, false),
-                (false, true) => run_pass1!(false, true),
-                (false, false) => run_pass1!(false, false),
-            }
-            *sumw += hsum4(v_sumw);
-            *y_sum += hsum4(v_ysum);
-            if has_const {
-                *lin_sum += hsum4(v_linsum);
-                *mx_sum0 += hsum4(v_mxsum0);
-            }
-            *ll += hsum4(v_ll) + ll_slow;
-            *sum_lg += hsum4(v_sum_lg) + sum_lg_slow;
-        }
-
-        // Sub-pass 2 (L1-resident tile): exact ppmlhdfe `mu_old` bread + WLS residual `res_i`,
-        // 2x4 unrolled to overlap dual `vdivpd` instructions on Zen 3.
-        {
-            let mut v_gxx0 = v_zero;
-            let mut v_rss0 = v_zero;
-            let mut v_meat1 = v_zero;
-            let mut v_meatz0 = v_zero;
-            let mut v_meatzz0 = v_zero;
-
-            macro_rules! step4_p2 {
-                ($idx:expr, $use_mu:expr) => {{
-                    let vy = _mm256_loadu_pd(y_tile.add($idx));
-                    let vwi = if $use_mu { _mm256_loadu_pd(mu_old_tile.add($idx)) } else { v_one };
-                    let vd = if $use_mu {
-                        _mm256_div_pd(_mm256_sub_pd(vy, vwi), vwi)
-                    } else {
-                        _mm256_sub_pd(vy, v_one)
-                    };
-                    let v_res = _mm256_sub_pd(vd, _mm256_sub_pd(_mm256_loadu_pd(eta_s.add($idx)), _mm256_loadu_pd(eta_old_tile.add($idx))));
-                    let v_sc0 = _mm256_mul_pd(v_res, vwi);
-                    let v_u0 = _mm256_mul_pd(v_sc0, v_sc0);
-                    let vxr = _mm256_sub_pd(_mm256_loadu_pd(x_tile.add($idx)), _mm256_loadu_pd(fx_s.add($idx)));
-                    v_gxx0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr, vwi), vxr, v_gxx0);
-                    v_rss0 = _mm256_fmadd_pd(_mm256_mul_pd(vwi, v_res), v_res, v_rss0);
-                    v_meat1 = _mm256_add_pd(v_meat1, v_u0);
-                    v_meatz0 = _mm256_fmadd_pd(v_u0, vxr, v_meatz0);
-                    v_meatzz0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr, v_u0), vxr, v_meatzz0);
-                }};
-            }
-            macro_rules! run_pass2 {
-                ($use_mu:expr) => {{
-                    let mut j = 0usize;
-                    while j + 8 <= n4 {
-                        let vy0 = _mm256_loadu_pd(y_tile.add(j));
-                        let vy1 = _mm256_loadu_pd(y_tile.add(j + 4));
-                        let vwi0 = if $use_mu { _mm256_loadu_pd(mu_old_tile.add(j)) } else { v_one };
-                        let vwi1 = if $use_mu { _mm256_loadu_pd(mu_old_tile.add(j + 4)) } else { v_one };
-                        let (vd0, vd1) = if $use_mu {
-                            (
-                                _mm256_div_pd(_mm256_sub_pd(vy0, vwi0), vwi0),
-                                _mm256_div_pd(_mm256_sub_pd(vy1, vwi1), vwi1),
-                            )
-                        } else {
-                            (_mm256_sub_pd(vy0, v_one), _mm256_sub_pd(vy1, v_one))
-                        };
-                        let v_res0 = _mm256_sub_pd(vd0, _mm256_sub_pd(_mm256_loadu_pd(eta_s.add(j)), _mm256_loadu_pd(eta_old_tile.add(j))));
-                        let v_res1 = _mm256_sub_pd(vd1, _mm256_sub_pd(_mm256_loadu_pd(eta_s.add(j + 4)), _mm256_loadu_pd(eta_old_tile.add(j + 4))));
-                        let v_sc0 = _mm256_mul_pd(v_res0, vwi0);
-                        let v_sc1 = _mm256_mul_pd(v_res1, vwi1);
-                        let v_u0 = _mm256_mul_pd(v_sc0, v_sc0);
-                        let v_u1 = _mm256_mul_pd(v_sc1, v_sc1);
-
-                        let vxr0 = _mm256_sub_pd(_mm256_loadu_pd(x_tile.add(j)), _mm256_loadu_pd(fx_s.add(j)));
-                        v_gxx0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr0, vwi0), vxr0, v_gxx0);
-                        v_rss0 = _mm256_fmadd_pd(_mm256_mul_pd(vwi0, v_res0), v_res0, v_rss0);
-                        v_meat1 = _mm256_add_pd(v_meat1, v_u0);
-                        v_meatz0 = _mm256_fmadd_pd(v_u0, vxr0, v_meatz0);
-                        v_meatzz0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr0, v_u0), vxr0, v_meatzz0);
-
-                        let vxr1 = _mm256_sub_pd(_mm256_loadu_pd(x_tile.add(j + 4)), _mm256_loadu_pd(fx_s.add(j + 4)));
-                        v_gxx0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr1, vwi1), vxr1, v_gxx0);
-                        v_rss0 = _mm256_fmadd_pd(_mm256_mul_pd(vwi1, v_res1), v_res1, v_rss0);
-                        v_meat1 = _mm256_add_pd(v_meat1, v_u1);
-                        v_meatz0 = _mm256_fmadd_pd(v_u1, vxr1, v_meatz0);
-                        v_meatzz0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr1, v_u1), vxr1, v_meatzz0);
-                        j += 8;
-                    }
-                    if j < n4 {
-                        step4_p2!(j, $use_mu);
-                    }
-                }};
+                (true, true) => coupled_poisson_robust_k1_p1_avx2::<true, true>(
+                    n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
+                    sum_lg,
+                ),
+                (true, false) => coupled_poisson_robust_k1_p1_avx2::<true, false>(
+                    n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
+                    sum_lg,
+                ),
+                (false, true) => coupled_poisson_robust_k1_p1_avx2::<false, true>(
+                    n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
+                    sum_lg,
+                ),
+                (false, false) => coupled_poisson_robust_k1_p1_avx2::<false, false>(
+                    n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
+                    sum_lg,
+                ),
             }
             if has_mu_old {
-                run_pass2!(true);
+                coupled_poisson_robust_k1_p2_avx2::<true>(
+                    n4, y_tile, x_tile, mu_old_tile, eta_old_tile, eta_s, fx_s, gxx0, rss0, meat0_1, meat0_z0, meat0_zz0,
+                );
             } else {
-                run_pass2!(false);
+                coupled_poisson_robust_k1_p2_avx2::<false>(
+                    n4, y_tile, x_tile, mu_old_tile, eta_old_tile, eta_s, fx_s, gxx0, rss0, meat0_1, meat0_z0, meat0_zz0,
+                );
             }
-            *gxx0 += hsum4(v_gxx0);
-            *rss0 += hsum4(v_rss0);
-            *meat0_1 += hsum4(v_meat1);
-            *meat0_z0 += hsum4(v_meatz0);
-            *meat0_zz0 += hsum4(v_meatzz0);
         }
 
         let mut j = n4;
@@ -31674,6 +31771,46 @@ unsafe fn sinkhorn_div_ln_avx2(sy1_ptr: *const f64, sm_ptr: *const f64, a1_out: 
 }
 
 #[cfg(target_arch = "x86_64")]
+fn ylny_lut_1024() -> &'static [f64; 1024] {
+    static LUT: std::sync::OnceLock<Box<[f64; 1024]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = vec![0.0f64; 1024].into_boxed_slice();
+        for k in 2..1024usize {
+            let kf = k as f64;
+            t[k] = kf * kf.ln();
+        }
+        t.try_into().expect("exact 1024 length")
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[cold]
+#[inline(never)]
+unsafe fn sinkhorn_sum_ylny_flush_avx2(buf: *const f64, cnt: usize) -> f64 {
+    use std::arch::x86_64::*;
+
+    // SAFETY: caller guarantees `buf` holds `cnt` strictly positive `f64`s and AVX2+FMA verified.
+    unsafe {
+        let mut acc = _mm256_setzero_pd();
+        let mut i = 0usize;
+        while i + 4 <= cnt {
+            let yv = _mm256_loadu_pd(buf.add(i));
+            acc = _mm256_add_pd(acc, _mm256_mul_pd(yv, crate::glm::family::ln_pd_avx2(yv)));
+            i += 4;
+        }
+        let s2 = _mm_add_pd(_mm256_castpd256_pd128(acc), _mm256_extractf128_pd::<1>(acc));
+        let mut s = _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2));
+        while i < cnt {
+            let yi = *buf.add(i);
+            s += yi * yi.ln();
+            i += 1;
+        }
+        s
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline(never)]
 unsafe fn sinkhorn_sum_ylny_avx2(y_p: *const f64, len: usize) -> f64 {
@@ -31682,21 +31819,60 @@ unsafe fn sinkhorn_sum_ylny_avx2(y_p: *const f64, len: usize) -> f64 {
     // SAFETY: caller guarantees `y_p` covers `len` doubles and AVX2+FMA verified.
     unsafe {
         let vzero = _mm256_setzero_pd();
-        let vone = _mm256_set1_pd(1.0);
-        let mut csum_v = _mm256_setzero_pd();
+        let v1023 = _mm256_set1_pd(1023.0);
+        let lut = ylny_lut_1024().as_ptr();
+        let mut s0 = 0.0f64;
+        let mut s1 = 0.0f64;
+        let mut s2 = 0.0f64;
+        let mut s3 = 0.0f64;
+        let mut obuf = [0.0f64; 64];
+        let mut on = 0usize;
         let mut i = 0usize;
-        while i + 4 <= len {
-            let yv = _mm256_loadu_pd(y_p.add(i));
-            let y_pos = _mm256_cmp_pd::<_CMP_GT_OQ>(yv, vzero);
-            if _mm256_movemask_pd(y_pos) != 0 {
-                let y_safe = _mm256_blendv_pd(vone, yv, y_pos);
-                let lny = crate::glm::family::ln_pd_avx2(y_safe);
-                csum_v = _mm256_add_pd(csum_v, _mm256_and_pd(y_pos, _mm256_mul_pd(yv, lny)));
+        while i + 8 <= len {
+            let y0 = _mm256_loadu_pd(y_p.add(i));
+            let y1 = _mm256_loadu_pd(y_p.add(i + 4));
+            let r0 = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(y0);
+            let r1 = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(y1);
+            let ok0 = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_EQ_OQ>(y0, r0),
+                _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(y0, vzero), _mm256_cmp_pd::<_CMP_LE_OQ>(y0, v1023)),
+            );
+            let ok1 = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_EQ_OQ>(y1, r1),
+                _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(y1, vzero), _mm256_cmp_pd::<_CMP_LE_OQ>(y1, v1023)),
+            );
+            let idx0 = _mm256_cvttpd_epi32(_mm256_and_pd(y0, ok0));
+            let idx1 = _mm256_cvttpd_epi32(_mm256_and_pd(y1, ok1));
+            let a0 = _mm_cvtsi128_si64(idx0) as u64;
+            let a1 = _mm_extract_epi64::<1>(idx0) as u64;
+            let b0 = _mm_cvtsi128_si64(idx1) as u64;
+            let b1 = _mm_extract_epi64::<1>(idx1) as u64;
+            s0 += *lut.add((a0 as u32) as usize) + *lut.add((b0 as u32) as usize);
+            s1 += *lut.add((a0 >> 32) as usize) + *lut.add((b0 >> 32) as usize);
+            s2 += *lut.add((a1 as u32) as usize) + *lut.add((b1 as u32) as usize);
+            s3 += *lut.add((a1 >> 32) as usize) + *lut.add((b1 >> 32) as usize);
+            let mut bad = ((_mm256_movemask_pd(ok0) | (_mm256_movemask_pd(ok1) << 4)) as u32) ^ 0xFF;
+            if bad != 0 {
+                while bad != 0 {
+                    let bit = bad.trailing_zeros() as usize;
+                    bad &= bad - 1;
+                    let v = *y_p.add(i + bit);
+                    if v > 0.0 {
+                        *obuf.as_mut_ptr().add(on) = v;
+                        on += 1;
+                    }
+                }
+                if on >= 56 {
+                    s0 += sinkhorn_sum_ylny_flush_avx2(obuf.as_ptr(), on);
+                    on = 0;
+                }
             }
-            i += 4;
+            i += 8;
         }
-        let s2 = _mm_add_pd(_mm256_castpd256_pd128(csum_v), _mm256_extractf128_pd::<1>(csum_v));
-        let mut csum = _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2));
+        if on != 0 {
+            s0 += sinkhorn_sum_ylny_flush_avx2(obuf.as_ptr(), on);
+        }
+        let mut csum = (s0 + s1) + (s2 + s3);
         while i < len {
             let yi = *y_p.add(i);
             if yi > 0.0 {
@@ -40731,7 +40907,7 @@ impl Ops<'_> {
                 let wg = w_gram.map(|w| &w[rb[t] / r..rb[t + 1] / r]);
                 let segs = tb[t] as usize..tb[t + 1] as usize;
                 if want_fe1_t {
-                    dispatch_width!(r, unit, residualize_gram_fe1_t_task(self, packed_nb2, rp, rb[t] / r, r, segs, x, b1, at, wg, write_back, &mut local_acc));
+                    dispatch_width!(r, unit, residualize_gram_fe1_t_task(self, packed_nb2, rp, rb[t] / r, r, segs, x, b1, at, wg, write_back, false, &mut local_acc));
                 } else {
                     dispatch_width!(r, unit, residualize_gram_task(self, packed_nb2, rp, rb[t] / r, r, segs, x, b1, at, wg, write_back, &mut local_acc));
                 }
@@ -40746,7 +40922,7 @@ impl Ops<'_> {
                     let wg = w_gram.map(|w| &w[rb[t] / r..rb[t + 1] / r]);
                     let segs = tb[t] as usize..tb[t + 1] as usize;
                     if want_fe1_t {
-                        dispatch_width!(r, unit, residualize_gram_fe1_t_task(self, packed_nb2, rp, rb[t] / r, r, segs, x, b1, at, wg, write_back, acc));
+                        dispatch_width!(r, unit, residualize_gram_fe1_t_task(self, packed_nb2, rp, rb[t] / r, r, segs, x, b1, at, wg, write_back, true, acc));
                     } else {
                         dispatch_width!(r, unit, residualize_gram_task(self, packed_nb2, rp, rb[t] / r, r, segs, x, b1, at, wg, write_back, acc));
                     }
@@ -48764,6 +48940,7 @@ impl Ops<'_> {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
+    #[inline(never)]
     unsafe fn band_diag_and_nnz_avx2(
         nk: usize,
         bw: usize,
@@ -48783,47 +48960,123 @@ impl Ops<'_> {
         let diag_p = diag.as_mut_ptr();
         let band_p = band.as_ptr();
         let mut upper_nnz_u64 = 0u64;
-        // SAFETY: exact buffer bounds asserted above; `_CMP_NEQ_UQ` matches IEEE `v != 0.0` in ascending `d` order.
+        // SAFETY: exact buffer bounds asserted above; `_CMP_NEQ_UQ` matches IEEE `v != 0.0`
+        // and outliers strictly satisfy `hi > lo + bw` (never colliding with the active band window).
         unsafe {
             let zero = _mm256_setzero_pd();
-            for lo in 0..nk {
-                let max_d = (nk - 1 - lo).min(bw);
-                let row_p = band_p.add(lo * bw);
-                let mut d_lo = 0.0f64;
-                let mut d = 0usize;
-                while d + 4 <= max_d {
-                    let v = loadu_pd256(row_p.add(d));
-                    let mut m = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_NEQ_UQ>(v, zero)) as u32;
-                    while m != 0 {
-                        let bit = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        let dd = d + bit;
-                        let val = *row_p.add(dd);
-                        upper_nnz_u64 += 1;
-                        d_lo -= val;
-                        *diag_p.add(lo + 1 + dd) -= val;
+            let zero128 = _mm_setzero_pd();
+            if bw == 10 && nk > 10 {
+                let lim = nk - 10;
+                let mut cur = 0.0f64;
+                let mut w03 = zero;
+                let mut w47 = zero;
+                let mut w8 = 0.0f64;
+                for lo in 0..lim {
+                    let row_p = band_p.add(lo * 10);
+                    let v0 = loadu_pd256(row_p);
+                    let v1 = loadu_pd256(row_p.add(4));
+                    let v89 = _mm_loadu_pd(row_p.add(8));
+                    let m0 = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_NEQ_UQ>(v0, zero)) as u32;
+                    let m1 = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_NEQ_UQ>(v1, zero)) as u32;
+                    let m2 = _mm_movemask_pd(_mm_cmp_pd::<_CMP_NEQ_UQ>(v89, zero128)) as u32;
+                    upper_nnz_u64 += (m0.count_ones() + m1.count_ones() + m2.count_ones()) as u64;
+                    w03 = _mm256_sub_pd(w03, v0);
+                    w47 = _mm256_sub_pd(w47, v1);
+                    let w89 = _mm_sub_pd(_mm_set_pd(*diag_p.add(lo + 10), w8), v89);
+                    let s4 = _mm256_add_pd(v0, v1);
+                    let s2 = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd::<1>(s4)), v89);
+                    let mut d_lo = -(_mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2)));
+                    if total_raw_outliers > 0 {
+                        let ol = *out_lens.get_unchecked(lo) as usize;
+                        if ol != 0 {
+                            let o0 = *out_off.get_unchecked(lo) as usize;
+                            upper_nnz_u64 += ol as u64;
+                            for &(hi, v) in &out_pairs[o0..o0 + ol] {
+                                debug_assert!((hi as usize) > lo + 10);
+                                d_lo -= v;
+                                *diag_p.add(hi as usize) -= v;
+                            }
+                        }
                     }
-                    d += 4;
+                    *diag_p.add(lo) = cur + d_lo;
+                    cur = _mm256_cvtsd_f64(w03);
+                    let cdef = _mm256_permute2f128_pd::<0x21>(w03, w47);
+                    w03 = _mm256_shuffle_pd::<0x5>(w03, cdef);
+                    let gh_w8 = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(_mm256_extractf128_pd::<1>(w47)), w89);
+                    w47 = _mm256_shuffle_pd::<0x5>(w47, gh_w8);
+                    w8 = _mm_cvtsd_f64(_mm_unpackhi_pd(w89, w89));
                 }
-                while d < max_d {
-                    let val = *row_p.add(d);
-                    if val != 0.0 {
-                        upper_nnz_u64 += 1;
-                        d_lo -= val;
-                        *diag_p.add(lo + 1 + d) -= val;
+                *diag_p.add(lim) = cur;
+                storeu_pd256(diag_p.add(lim + 1), w03);
+                storeu_pd256(diag_p.add(lim + 5), w47);
+                *diag_p.add(lim + 9) = w8;
+                for lo in lim..nk {
+                    let max_d = (nk - 1 - lo).min(10);
+                    let row_p = band_p.add(lo * 10);
+                    let mut d_lo = 0.0f64;
+                    for d in 0..max_d {
+                        let val = *row_p.add(d);
+                        if val != 0.0 {
+                            upper_nnz_u64 += 1;
+                            d_lo -= val;
+                            *diag_p.add(lo + 1 + d) -= val;
+                        }
                     }
-                    d += 1;
-                }
-                if total_raw_outliers > 0 {
-                    let o0 = out_off[lo] as usize;
-                    let ol = out_lens[lo] as usize;
-                    upper_nnz_u64 += ol as u64;
-                    for &(hi, v) in &out_pairs[o0..o0 + ol] {
-                        d_lo -= v;
-                        *diag_p.add(hi as usize) -= v;
+                    if total_raw_outliers > 0 {
+                        let ol = *out_lens.get_unchecked(lo) as usize;
+                        if ol != 0 {
+                            let o0 = *out_off.get_unchecked(lo) as usize;
+                            upper_nnz_u64 += ol as u64;
+                            for &(hi, v) in &out_pairs[o0..o0 + ol] {
+                                d_lo -= v;
+                                *diag_p.add(hi as usize) -= v;
+                            }
+                        }
                     }
+                    *diag_p.add(lo) += d_lo;
                 }
-                *diag_p.add(lo) += d_lo;
+            } else {
+                for lo in 0..nk {
+                    let max_d = (nk - 1 - lo).min(bw);
+                    let row_p = band_p.add(lo * bw);
+                    let dp = diag_p.add(lo + 1);
+                    let mut s4 = zero;
+                    let mut d_lo = 0.0f64;
+                    let mut d = 0usize;
+                    while d + 4 <= max_d {
+                        let v = loadu_pd256(row_p.add(d));
+                        let m = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_NEQ_UQ>(v, zero)) as u32;
+                        if m != 0 {
+                            upper_nnz_u64 += m.count_ones() as u64;
+                            s4 = _mm256_add_pd(s4, v);
+                            storeu_pd256(dp.add(d), _mm256_sub_pd(loadu_pd256(dp.add(d)), v));
+                        }
+                        d += 4;
+                    }
+                    let s2 = _mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd::<1>(s4));
+                    d_lo -= _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2));
+                    while d < max_d {
+                        let val = *row_p.add(d);
+                        if val != 0.0 {
+                            upper_nnz_u64 += 1;
+                            d_lo -= val;
+                            *dp.add(d) -= val;
+                        }
+                        d += 1;
+                    }
+                    if total_raw_outliers > 0 {
+                        let ol = *out_lens.get_unchecked(lo) as usize;
+                        if ol != 0 {
+                            let o0 = *out_off.get_unchecked(lo) as usize;
+                            upper_nnz_u64 += ol as u64;
+                            for &(hi, v) in &out_pairs[o0..o0 + ol] {
+                                d_lo -= v;
+                                *diag_p.add(hi as usize) -= v;
+                            }
+                        }
+                    }
+                    *diag_p.add(lo) += d_lo;
+                }
             }
         }
         (diag, upper_nnz_u64)
@@ -53644,7 +53897,7 @@ mod tests {
                             if r <= 9 && !write_back {
                                 let mut rows_fpk = rows_orig.clone();
                                 let mut acc_fpk = vec![0.0f64; r * r + r + q * q];
-                                dispatch_width!(r, true, residualize_gram_fe1_t_task(&ops, pk_nb2, &mut rows_fpk, 0, r, 0..st.g1, &x, &b1, None, None, false, &mut acc_fpk));
+                                dispatch_width!(r, true, residualize_gram_fe1_t_task(&ops, pk_nb2, &mut rows_fpk, 0, r, 0..st.g1, &x, &b1, None, None, false, false, &mut acc_fpk));
                                 let acc_w = r * r + r;
                                 let mut t_pk_max = 0.0f64;
                                 for a_i in 0..q {
@@ -54939,7 +55192,7 @@ mod tests {
                     let mut acc2 = vec![0.0f64; 6 * 6 + 6 + 20 * 20];
                     let mut acc5 = vec![0.0f64; 6 * 6 + 6 + 20 * 20];
                     unsafe {
-                        residualize_gram_fe1_t_r6_avx2(&ops_u, pk, 8, &rp_v, 0, 0..g1_c, &x6_v, &mut acc2);
+                        residualize_gram_fe1_t_r6_avx2(&ops_u, pk, 8, &rp_v, 0, 0..g1_c, &x6_v, false, &mut acc2);
                         residualize_gram_fe1_t_r6_avx512(&ops_u, pk, 8, &rp_v, 0, 0..g1_c, &x6_v, &mut acc5);
                     }
                     let err = acc2
@@ -55964,8 +56217,8 @@ mod tests {
                 let mut acc_r = vec![0.0f64; 6 * 6 + 6 + 20 * 20];
                 let mut acc_u = vec![0.0f64; 6 * 6 + 6 + 20 * 20];
                 unsafe {
-                    residualize_gram_fe1_t_r6_avx2(&ops_u_ref, pk, 8, &rp_v, 0, 0..g1, &x6_v, &mut acc_r);
-                    residualize_gram_fe1_t_r6_avx2(&ops_u_u16, pk2, 8, &rp_v, 0, 0..g1, &x6_v, &mut acc_u);
+                    residualize_gram_fe1_t_r6_avx2(&ops_u_ref, pk, 8, &rp_v, 0, 0..g1, &x6_v, false, &mut acc_r);
+                    residualize_gram_fe1_t_r6_avx2(&ops_u_u16, pk2, 8, &rp_v, 0, 0..g1, &x6_v, true, &mut acc_u);
                 }
                 for i in 0..acc_r.len() {
                     assert_eq!(acc_u[i].to_bits(), acc_r[i].to_bits(), "resid_r6 acc[{i}] contig={contig}");
@@ -56252,5 +56505,164 @@ mod tests {
         assert!(mu_c.iter().all(|v| v.is_finite() && *v > 0.0));
         assert!(eta_c.iter().all(|v| v.is_finite()));
         assert!(info_c.beta0.iter().all(|v| v.is_finite()));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn p155_sinkhorn_ylny_lut_and_band_diag_nnz_parity() {
+        if !has_avx2_fma() {
+            return;
+        }
+        // 1. sinkhorn_sum_ylny_avx2: small integers 0..=1023, >64 outliers (triggers mid-loop flush),
+        // continuous values, edge values (-0.0, -3.0, 1023.0, 1024.0), and non-multiple-of-8 tails.
+        let mut y_int = Vec::with_capacity(1107);
+        for i in 0..1107usize {
+            y_int.push((i % 1024) as f64);
+        }
+        let ref_int: f64 = y_int.iter().map(|&v| if v > 0.0 { v * v.ln() } else { 0.0 }).sum();
+        let got_int = unsafe { sinkhorn_sum_ylny_avx2(y_int.as_ptr(), y_int.len()) };
+        assert!((got_int - ref_int).abs() <= 1e-11 * ref_int.abs().max(1.0), "int got={got_int} ref={ref_int}");
+
+        let mut y_mix: Vec<f64> = vec![
+            0.0, -0.0, 1.0, 2.0, 17.0, 255.0, 1023.0, 1024.0,
+            -2.0, 0.25, 0.5, 3.141592653589793, 500.0, 0.0, 42.0, 5000.0,
+            7.0, 0.0, 13.5, 1023.0, 1.0,
+        ];
+        for k in 0..80usize {
+            y_mix.push(1024.0 + (k as f64) * 3.5);
+        }
+        let ref_mix: f64 = y_mix.iter().map(|&v| if v > 0.0 { v * v.ln() } else { 0.0 }).sum();
+        let got_mix = unsafe { sinkhorn_sum_ylny_avx2(y_mix.as_ptr(), y_mix.len()) };
+        assert!((got_mix - ref_mix).abs() <= 1e-11 * ref_mix.abs().max(1.0), "mix got={got_mix} ref={ref_mix}");
+
+        // 1b. coupled_poisson_robust_k1_avx2: split p1/p2 parity vs scalar across has_mu_old x has_const,
+        // including zero, small integer, >4095 outlier, and fractional `y * sd_y`.
+        let n_rob = 263usize;
+        let sd_y = 17.5f64;
+        let ln_sd = sd_y.ln();
+        let mu_min = 1e-12f64;
+        let mu_min_ln = mu_min.ln();
+        let lg_table = crate::glm::family::ln_gamma_plus1_table();
+        let mut y_r = vec![0.0f64; n_rob];
+        let mut x_r = vec![0.0f64; n_rob];
+        let mut mo_r = vec![0.0f64; n_rob];
+        let mut eo_r = vec![0.0f64; n_rob];
+        let mut es_r = vec![0.0f64; n_rob];
+        let mut ms_r = vec![0.0f64; n_rob];
+        let mut fx_r = vec![0.0f64; n_rob];
+        for i in 0..n_rob {
+            let yc = if i % 3 == 0 {
+                0.0
+            } else if i % 47 == 1 {
+                5000.0
+            } else if i % 29 == 2 {
+                12.35
+            } else {
+                ((i * 13) % 4096) as f64
+            };
+            y_r[i] = yc / sd_y;
+            x_r[i] = ((i % 19) as f64 - 9.0) * 0.13;
+            mo_r[i] = 0.08 + ((i % 23) as f64) * 0.17;
+            eo_r[i] = mo_r[i].ln();
+            es_r[i] = eo_r[i] + ((i % 7) as f64 - 3.0) * 1e-4;
+            ms_r[i] = es_r[i].exp();
+            fx_r[i] = x_r[i] * 0.4;
+        }
+        for use_mu in [true, false] {
+            for has_const in [true, false] {
+                let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10) =
+                    (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                unsafe {
+                    coupled_poisson_robust_k1_avx2(
+                        n_rob, y_r.as_ptr(), x_r.as_ptr(),
+                        if use_mu { mo_r.as_ptr() } else { std::ptr::null() },
+                        eo_r.as_ptr(), es_r.as_ptr(), ms_r.as_ptr(), fx_r.as_ptr(),
+                        has_const, mu_min, mu_min_ln, sd_y, ln_sd, lg_table,
+                        &mut a0, &mut a1, &mut a2, &mut a3, &mut a4,
+                        &mut a5, &mut a6, &mut a7, &mut a8, &mut a9, &mut a10,
+                    );
+                }
+                let a = [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10];
+                let mut b = [0.0f64; 11];
+                for i in 0..n_rob {
+                    let wi = if use_mu { mo_r[i] } else { 1.0 };
+                    let yi = y_r[i];
+                    let xi = x_r[i];
+                    let xr = xi - fx_r[i];
+                    let ec = es_r[i];
+                    let eo = eo_r[i];
+                    let mc = ms_r[i];
+                    b[0] += wi;
+                    b[1] += yi;
+                    if has_const {
+                        b[2] += wi * if mc > mu_min { ec } else { mu_min_ln };
+                        b[3] += wi * xi;
+                    }
+                    b[4] += xr * wi * xr;
+                    let res = if use_mu { (yi - wi) / wi - (ec - eo) } else { (yi - 1.0) - (ec - eo) };
+                    let sc = res * wi;
+                    let u = sc * sc;
+                    b[5] += wi * res * res;
+                    b[6] += u;
+                    b[7] += u * xr;
+                    b[8] += xr * u * xr;
+                    let m_sd = mc * sd_y;
+                    if yi == 0.0 {
+                        b[9] -= m_sd;
+                    } else {
+                        let ys = yi * sd_y;
+                        let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
+                        b[9] += ys * (ec + ln_sd) - m_sd - lg;
+                        b[10] += lg;
+                    }
+                }
+                for c in 0..11 {
+                    let rel = (a[c] - b[c]).abs() / b[c].abs().max(1.0);
+                    assert!(rel <= 1e-12, "use_mu={use_mu} has_const={has_const} c={c} a={} b={} rel={rel:e}", a[c], b[c]);
+                }
+            }
+        }
+
+        // 2. band_diag_and_nnz_avx2 vs scalar for bw=10 (sliding window) and bw=16 (generic), with outliers.
+        let mut s = 0x155b_a9d0u64;
+        let mut next_u = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for (nk, bw) in [(7usize, 10usize), (10, 10), (11, 10), (137, 10), (137, 16)] {
+            let mut band = vec![0.0f64; nk * bw];
+            for lo in 0..nk {
+                let max_d = (nk - 1 - lo).min(bw);
+                for d in 0..max_d {
+                    let r = next_u();
+                    if r % 5 != 0 {
+                        band[lo * bw + d] = -((r & 0xFFFF) as f64 / 65536.0 + 0.01);
+                    }
+                }
+            }
+            let mut out_off = vec![0u32; nk];
+            let mut out_lens = vec![0u32; nk];
+            let mut out_pairs = Vec::new();
+            for lo in 0..nk {
+                out_off[lo] = out_pairs.len() as u32;
+                if lo + bw + 3 < nk && lo % 11 == 2 {
+                    let hi1 = (lo + bw + 1) as u32;
+                    let hi2 = (nk - 1).min(lo + bw + 17) as u32;
+                    out_pairs.push((hi1, -0.37));
+                    if hi2 != hi1 {
+                        out_pairs.push((hi2, -0.19));
+                    }
+                }
+                out_lens[lo] = (out_pairs.len() as u32) - out_off[lo];
+            }
+            let tot = out_pairs.len();
+            let (d_sc, nnz_sc) = Ops::band_diag_and_nnz_scalar(nk, bw, &band, &out_off, &out_lens, &out_pairs, tot);
+            let (d_avx, nnz_avx) = unsafe { Ops::band_diag_and_nnz_avx2(nk, bw, &band, &out_off, &out_lens, &out_pairs, tot) };
+            assert_eq!(nnz_avx, nnz_sc, "nk={nk} bw={bw} nnz mismatch");
+            let max_diff = d_sc.iter().zip(&d_avx).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+            assert!(max_diff <= 1e-13, "nk={nk} bw={bw} max_diff={max_diff}");
+        }
     }
 }
