@@ -126,11 +126,11 @@ pub fn with_pool<R>(threads: usize, body: impl FnOnce(&Pool) -> R) -> Result<R, 
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .thread_name(|i| format!("fixreg-{i}"))
-                .start_handler(move |idx| {
+                .start_handler(move |_idx| {
                     env.apply();
                     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
                     if let Some(sets) = &cores {
-                        sets[idx].bind();
+                        sets[_idx].bind();
                     }
                 })
                 .build()

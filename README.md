@@ -135,13 +135,13 @@ plotting and DiD helpers. `Felogit.bias_corr()` and `Felogit.get_apes()` follow 
 
 ```r
 # Linux, or any R >= 4.2 with Rust (cargo, rustc >= 1.85) installed:
-install.packages("https://github.com/leoliu0/fixreg/releases/download/v0.6.1/fixreg_0.6.1.tar.gz",
+install.packages("https://github.com/leoliu0/fixreg/releases/download/v0.6.2/fixreg_0.6.2.tar.gz",
                  repos = NULL, type = "source")
 ```
 
-Binaries for R 4.6 on macOS (`fixreg_0.6.1_R4.6_macos-arm64.tgz`,
-`fixreg_0.6.1_R4.6_macos-x86_64.tgz`) and Windows (`fixreg_0.6.1.zip`) are on the
-[release page](https://github.com/leoliu0/fixreg/releases/tag/v0.6.1); download one and run
+Binaries for R 4.6 on macOS (`fixreg_0.6.2_R4.6_macos-arm64.tgz`,
+`fixreg_0.6.2_R4.6_macos-x86_64.tgz`) and Windows (`fixreg_0.6.2.zip`) are on the
+[release page](https://github.com/leoliu0/fixreg/releases/tag/v0.6.2); download one and run
 `install.packages("<path to file>", repos = NULL, type = "binary")`.
 
 ```r

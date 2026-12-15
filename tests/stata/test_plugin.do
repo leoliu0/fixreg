@@ -48,7 +48,7 @@ end
 
 * ---------------------------------------------------------------- version
 plugin call _rf_plugin, version
-assert "`_rf_version'" == "0.6.1"
+assert "`_rf_version'" == "0.6.2"
 di as txt "version: `_rf_version'"
 
 * ---------------------------------------------------------------- selftest

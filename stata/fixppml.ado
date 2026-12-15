@@ -1,4 +1,4 @@
-*! version 0.6.1  fixppml: Poisson pseudo-maximum likelihood with high-dimensional fixed effects (Rust plugin)
+*! version 0.6.2  fixppml: Poisson pseudo-maximum likelihood with high-dimensional fixed effects (Rust plugin)
 *! Syntax, defaults, messages, display and e() mirror ppmlhdfe 2.3.3 (Correia, Guimaraes, Zylkin).
 program define fixppml, eclass
 	version 16

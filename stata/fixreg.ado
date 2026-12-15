@@ -1,4 +1,4 @@
-*! version 0.6.1  fixreg: fast linear regression with high-dimensional fixed effects (Rust plugin)
+*! version 0.6.2  fixreg: fast linear regression with high-dimensional fixed effects (Rust plugin)
 *! Syntax, defaults, messages, display and e() mirror reghdfe 6.13.1 (Sergio Correia).
 program define fixreg, eclass
 	version 16
@@ -97,7 +97,7 @@ end
 
 
 program Estimate, eclass
-	local rf_version 0.6.1
+	local rf_version 0.6.2
 	local cmdline `"fixreg `0'"'
 
 // --------------------------------------------------------------------------

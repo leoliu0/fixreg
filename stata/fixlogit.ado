@@ -1,4 +1,4 @@
-*! version 0.6.1  fixlogit: logit (maximum likelihood) with high-dimensional fixed effects (Rust plugin)
+*! version 0.6.2  fixlogit: logit (maximum likelihood) with high-dimensional fixed effects (Rust plugin)
 *! Coefficients equal those of -logit y x i.fe1 i.fe2-; layout and options follow fixppml.
 program define fixlogit, eclass
 	version 16

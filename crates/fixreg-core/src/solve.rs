@@ -903,11 +903,11 @@ impl FeSolver {
                 Some(BlockPrecond::BandChol { f, .. }) if f.raw_bw() <= 16 && 8 * f.len_val() <= 16_000_000
             );
         if fast_exact_band {
-            if self.large_l1_drift <= 0.0 {
-                return false;
-            }
             if self.wsq_omitted_for_exact {
                 return true;
+            }
+            if self.large_l1_drift <= 0.0 {
+                return false;
             }
             if tol > 0.0 && self.large_l1_drift <= (10.0 * tol).min(1e-5) {
                 return false;
@@ -1185,6 +1185,7 @@ impl FeSolver {
                     1,
                     self.last_iters.unwrap_or(25) as f64,
                     true,
+                    !self.wsq_omitted_for_exact,
                     precomputed,
                     pool,
                     ctx,
@@ -1852,6 +1853,7 @@ fn attach_block1_coupled_src(
     w: usize,
     remaining: f64,
     multi_solve: bool,
+    want_explicit: bool,
     precomputed_small: Option<(Vec<f64>, Vec<f64>)>,
     pool: &Pool,
     ctx: &Ctx,
@@ -1907,7 +1909,7 @@ fn attach_block1_coupled_src(
     } else {
         (Vec::new(), Vec::new())
     };
-    let build_explicit = src.nnz() <= 2 * st.ncells;
+    let build_explicit = want_explicit && src.nnz() <= 2 * st.ncells;
     let mut kind_name = "none";
     if ks > 0 {
         if is_exact_chol && ks <= 32 {
@@ -1981,6 +1983,7 @@ fn attach_block1_coupled(
         w,
         remaining,
         multi_solve,
+        true,
         precomputed_small,
         pool,
         ctx,
@@ -1997,6 +2000,7 @@ fn attach_block1_coupled_band(
     w: usize,
     remaining: f64,
     multi_solve: bool,
+    want_explicit: bool,
     precomputed_small: Option<(Vec<f64>, Vec<f64>)>,
     pool: &Pool,
     ctx: &Ctx,
@@ -2009,6 +2013,7 @@ fn attach_block1_coupled_band(
         w,
         remaining,
         multi_solve,
+        want_explicit,
         precomputed_small,
         pool,
         ctx,
@@ -2771,6 +2776,7 @@ impl System<'_> {
                             self.w,
                             remaining,
                             self.multi_solve,
+                            true,
                             precomputed,
                             pool,
                             ctx,
@@ -3636,10 +3642,10 @@ impl FeSolver {
         pool: &Pool,
     ) -> Result<(CoupledStepOut, Option<(PreparedWeights, CoupledRhs)>), RfError> {
         let want_ratio = (self.pre.small.is_some() && self.st.m_small > 64) || self.pre.joint.is_some();
-        let want_l1 = self.escalated || self.pre.joint.is_some();
-        let want_wsq = !self.has_fast_exact_band_ready();
-        self.wsq_omitted_for_exact = !want_wsq;
-        Ops { st: &self.st, ws: &self.ws }.coupled_step_and_next_rhs(
+        let fast_exact_band = self.has_fast_exact_band_ready();
+        let want_l1 = (self.escalated && !fast_exact_band) || self.pre.joint.is_some();
+        let want_wsq = !fast_exact_band;
+        let mut out = Ops { st: &self.st, ws: &self.ws }.coupled_step_and_next_rhs(
             &mut self.scratch,
             b1,
             d_beta,
@@ -3659,7 +3665,11 @@ impl FeSolver {
             want_l1,
             want_wsq,
             pool,
-        )
+        )?;
+        if let Some((ref mut pw, _)) = out.1 {
+            pw.wsq_omitted = !want_wsq;
+        }
+        Ok(out)
     }
 
     /// Commits [`PreparedWeights`] built on the previous unit Newton step and returns the
@@ -3669,6 +3679,7 @@ impl FeSolver {
         if let Some((ratio, l1)) = pw.drift {
             self.record_drift(ratio, l1);
         }
+        self.wsq_omitted_for_exact = pw.wsq_omitted;
         let prev = self.ws.set_w_rows(std::mem::take(&mut pw.w_rows));
         let old_n1 = std::mem::replace(&mut self.ws.n1, pw.n1);
         let old_inv_n1 = std::mem::replace(&mut self.ws.inv_n1, pw.inv_n1);
@@ -3739,6 +3750,7 @@ impl FeSolver {
                     if let Some((ratio, l1)) = drift {
                         self.record_drift(ratio, l1);
                     }
+                    self.wsq_omitted_for_exact = false;
                     self.ws_ready = true;
                     log_phase(ctx, &mut t, "set_weights");
                     self.mark_weights_changed();
@@ -3772,6 +3784,7 @@ impl FeSolver {
         }
         let prev = self.ws.w_rows.take();
         refresh_weights(&self.st, &mut self.ws, Some(w), pool)?;
+        self.wsq_omitted_for_exact = false;
         self.ws_ready = true;
         log_phase(ctx, &mut t, "set_weights");
         self.mark_weights_changed();
@@ -4202,6 +4215,7 @@ impl FeSolver {
                         r_est,
                         f64::INFINITY,
                         true,
+                        false,
                         precomputed,
                         pool,
                         ctx,
@@ -4292,9 +4306,18 @@ impl FeSolver {
                 }
             });
             let (wsum, b1sq) = stats.split_at(k);
+            let base_schur_tol = (1000.0 * tol).min(1e-6).max(tol);
+            let schur_tol = if col0_tol_mult >= 500.0 && x_fe_warm.is_some() {
+                (10_000.0 * tol).min(1e-5).max(base_schur_tol)
+            } else if col0_tol_mult >= 500.0 {
+                (4000.0 * tol).min(4e-6).max(base_schur_tol)
+            } else {
+                base_schur_tol
+            };
+            let eff_col0_mult = (col0_tol_mult * base_schur_tol / schur_tol).max(1.0);
             let mut ss1 = vec![0.0f64; r];
             let mut ss0 = vec![0.0f64; r];
-            ss1[0] = -col0_tol_mult.max(1.0);
+            ss1[0] = -eff_col0_mult;
             ss0[0] = crhs.ss0_score;
             for j in 0..k {
                 let s1 = crhs.s_xx[j * k + j].max(0.0);
@@ -4310,7 +4333,6 @@ impl FeSolver {
             }
             let can_escalate = !self.escalated && self.st.has_large() && self.pre.joint.is_none();
             let small_fresh = self.small_fresh;
-            let schur_tol = (1000.0 * tol).min(1e-6).max(tol);
             let out_res = self.run_cg_pcg(&rhs_m, &mut y_m, r, &ss1, &ss0, schur_tol, maxiter, true, can_escalate, defer, false, pool, ctx);
             par::recycle_f64(rhs_m);
             let (out, joint_built, joint_refreshed, small_built, sys_can_escalate, sys_large_fresh, _) = match out_res {
@@ -5615,6 +5637,7 @@ impl FeSolver {
                         w,
                         f64::INFINITY,
                         multi_solve,
+                        true,
                         precomputed,
                         pool,
                         ctx,

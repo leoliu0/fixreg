@@ -4160,6 +4160,7 @@ pub struct PreparedWeights {
     pub sw: f64,
     pub small_s: Option<Vec<f64>>,
     pub drift: Option<(f64, f64)>,
+    pub wsq_omitted: bool,
 }
 
 /// Kernels bound to a structure and a weight state.
@@ -5419,14 +5420,14 @@ unsafe fn apply_nb2_r12_id10_u16_avx2<const PREFETCH: bool>(
             }};
         }
 
-        let s_pf_end = if PREFETCH && c1_len >= 30 {
-            seg_e.min((c1_len - 30) / 10 + 1)
+        let s_pf_end = if PREFETCH && c1_len >= 20 {
+            seg_e.min((c1_len - 20) / 10 + 1)
         } else {
             s
         };
         while s < s_pf_end {
             let cs = c1_ptr.add(s * 10);
-            step_r12_u16!(true, cs, cs.add(20));
+            step_r12_u16!(true, cs, cs.add(10));
             s += 1;
         }
         while s < seg_e {
@@ -10216,7 +10217,7 @@ unsafe fn apply_nb2_r1_m10_id10_u16_avx2<
             }};
         }
 
-        let pref_guard = if UNIT { 30usize } else { 330usize };
+        let pref_guard = if UNIT { 20usize } else { 330usize };
         let s_fast_end = if PREFETCH && c1_len >= pref_guard {
             s_end.min((c1_len - pref_guard) / 10 + 1)
         } else {
@@ -10226,7 +10227,7 @@ unsafe fn apply_nb2_r1_m10_id10_u16_avx2<
             let s_start = s * 10;
             let cs = c1_ptr.add(s_start);
             if PREFETCH {
-                let nxt = cs.add(20);
+                let nxt = cs.add(10);
                 for j in 0..10 {
                     let c1 = *nxt.add(j) as usize;
                     if PA_S == 2 {
@@ -11702,7 +11703,7 @@ unsafe fn apply_nb2_r2_m10_id10_u16_avx2<
             }};
         }
 
-        let pref_guard = if UNIT { 30usize } else { 330usize };
+        let pref_guard = if UNIT { 20usize } else { 330usize };
         let s_fast_end = if PREFETCH && c1_len >= pref_guard {
             s_end.min((c1_len - pref_guard) / 10 + 1)
         } else {
@@ -11712,7 +11713,7 @@ unsafe fn apply_nb2_r2_m10_id10_u16_avx2<
             let s_start = s * 10;
             let cs = c1_ptr.add(s_start);
             if PREFETCH {
-                let nxt = cs.add(20);
+                let nxt = cs.add(10);
                 for j in 0..10 {
                     let c1 = *nxt.add(j) as usize;
                     if PA_S == 4 {
@@ -14691,6 +14692,7 @@ unsafe fn syrk_upper_avx2<const BV: usize>(v_tile: &[f64], nrows: usize, g_pad: 
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[inline(never)]
 unsafe fn syrk_upper_q_avx2(vs_tile: &[f64], nrows: usize, q: usize, q_pad: usize, t_pad: &mut [f64]) {
     use std::arch::x86_64::*;
     let nb = q_pad / 4;
@@ -14705,8 +14707,50 @@ unsafe fn syrk_upper_q_avx2(vs_tile: &[f64], nrows: usize, q: usize, q_pad: usiz
         for bi in 0..nb {
             let row_start = 4 * bi;
             let row_cnt = (q - row_start).min(4);
-            for bj in bi..nb {
-                if row_cnt == 4 {
+            if row_cnt == 4 {
+                let mut bj = bi;
+                while bj + 1 < nb {
+                    let g0 = t_base.add(row_start * q_pad + 4 * bj);
+                    let g1 = g0.add(q_pad);
+                    let g2 = g0.add(2 * q_pad);
+                    let g3 = g0.add(3 * q_pad);
+                    let mut a0 = _mm256_load_pd(g0);
+                    let mut b0 = _mm256_load_pd(g0.add(4));
+                    let mut a1 = _mm256_load_pd(g1);
+                    let mut b1 = _mm256_load_pd(g1.add(4));
+                    let mut a2 = _mm256_load_pd(g2);
+                    let mut b2 = _mm256_load_pd(g2.add(4));
+                    let mut a3 = _mm256_load_pd(g3);
+                    let mut b3 = _mm256_load_pd(g3.add(4));
+                    for r in 0..nrows {
+                        let vp = v_base.add(r * q_pad);
+                        let vb0 = _mm256_load_pd(vp.add(4 * bj));
+                        let vb1 = _mm256_load_pd(vp.add(4 * bj + 4));
+                        let va = vp.add(row_start);
+                        let u0 = _mm256_broadcast_sd(&*va);
+                        a0 = _mm256_fmadd_pd(u0, vb0, a0);
+                        b0 = _mm256_fmadd_pd(u0, vb1, b0);
+                        let u1 = _mm256_broadcast_sd(&*va.add(1));
+                        a1 = _mm256_fmadd_pd(u1, vb0, a1);
+                        b1 = _mm256_fmadd_pd(u1, vb1, b1);
+                        let u2 = _mm256_broadcast_sd(&*va.add(2));
+                        a2 = _mm256_fmadd_pd(u2, vb0, a2);
+                        b2 = _mm256_fmadd_pd(u2, vb1, b2);
+                        let u3 = _mm256_broadcast_sd(&*va.add(3));
+                        a3 = _mm256_fmadd_pd(u3, vb0, a3);
+                        b3 = _mm256_fmadd_pd(u3, vb1, b3);
+                    }
+                    _mm256_store_pd(g0, a0);
+                    _mm256_store_pd(g0.add(4), b0);
+                    _mm256_store_pd(g1, a1);
+                    _mm256_store_pd(g1.add(4), b1);
+                    _mm256_store_pd(g2, a2);
+                    _mm256_store_pd(g2.add(4), b2);
+                    _mm256_store_pd(g3, a3);
+                    _mm256_store_pd(g3.add(4), b3);
+                    bj += 2;
+                }
+                if bj < nb {
                     let g0 = t_base.add(row_start * q_pad + 4 * bj);
                     let g1 = g0.add(q_pad);
                     let g2 = g0.add(2 * q_pad);
@@ -14754,7 +14798,9 @@ unsafe fn syrk_upper_q_avx2(vs_tile: &[f64], nrows: usize, q: usize, q_pad: usiz
                     _mm256_store_pd(g1, c1a);
                     _mm256_store_pd(g2, c2a);
                     _mm256_store_pd(g3, c3a);
-                } else {
+                }
+            } else {
+                for bj in bi..nb {
                     for rr in 0..row_cnt {
                         let g0 = t_base.add((row_start + rr) * q_pad + 4 * bj);
                         let mut c0 = _mm256_load_pd(g0);
@@ -15344,30 +15390,9 @@ unsafe fn residualize_gram_fe1_t_r6_id10_avx2<const PREFETCH_X: bool, const ALL_
                 break;
             }
             let rv_ptr = rp_base.add((seg_c - row0) * 6);
-            if seg_c + 40 <= seg_end_c {
-                let rvp_pf = rv_ptr.add(240);
-                if USE_C16 {
-                    _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.add(8).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.add(16).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.add(24).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.add(32).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.add(40).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.add(48).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.add(56).cast::<i8>());
-                } else {
-                    _mm_prefetch::<_MM_HINT_T0>(rvp_pf.cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_T0>(rvp_pf.add(8).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_T0>(rvp_pf.add(16).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_T0>(rvp_pf.add(24).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_T0>(rvp_pf.add(32).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_T0>(rvp_pf.add(40).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_T0>(rvp_pf.add(48).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_T0>(rvp_pf.add(56).cast::<i8>());
-                }
-            }
-            let nxt_ptr = if !USE_C16 && PREFETCH_X && seg_c + 30 <= pk_len { pk_all_ptr.add(seg_c + 20) } else { pks_ptr };
-            let c1_nxt = if USE_C16 && PREFETCH_X && seg_c + 30 <= pk_len { c1_ptr.add(seg_c + 20) } else { c1_s };
+            let _ = seg_end_c;
+            let nxt_ptr = if !USE_C16 && PREFETCH_X && seg_c + 20 <= pk_len { pk_all_ptr.add(seg_c + 10) } else { pks_ptr };
+            let c1_nxt = if USE_C16 && PREFETCH_X && seg_c + 20 <= pk_len { c1_ptr.add(seg_c + 10) } else { c1_s };
 
             let mut va_lo0 = _mm256_setzero_pd();
             let mut va_lo1 = _mm256_setzero_pd();
@@ -15478,7 +15503,7 @@ unsafe fn residualize_gram_fe1_t_r6_id10_avx2<const PREFETCH_X: bool, const ALL_
             seg_c = c_end;
             s += 1;
             vs_rows += 1;
-            if vs_rows == 32 {
+            if vs_rows == 64 {
                 break;
             }
         }
@@ -15518,7 +15543,7 @@ unsafe fn residualize_gram_fe1_t_r6_avx2(
     let rp_base = rp.as_ptr();
     let mut u_tile = Align32([0.0f64; 64 * 8]);
     let mut u_vec: Vec<f64> = Vec::new();
-    let mut vs_tile = Align32([0.0f64; 32 * Q]);
+    let mut vs_tile = Align32([0.0f64; 64 * Q]);
     let mut t_pad = Align32([0.0f64; Q * Q]);
     let mut g_arr = Align32([0.0f64; 24]);
     let mut vs_rows = 0usize;
@@ -15579,8 +15604,8 @@ unsafe fn residualize_gram_fe1_t_r6_avx2(
                         rp_base, row0, inv_n1_ptr, vs_rows, vs_tile.0.as_mut_ptr(), gp,
                     ),
                 };
-                if vs_rows == 32 {
-                    syrk_upper_q_avx2(&vs_tile.0, 32, Q, Q, &mut t_pad.0);
+                if vs_rows == 64 {
+                    syrk_upper_q_avx2(&vs_tile.0, 64, Q, Q, &mut t_pad.0);
                     vs_rows = 0;
                 }
                 if s >= s_end {
@@ -15680,8 +15705,8 @@ unsafe fn residualize_gram_fe1_t_r6_avx2(
 
             vs_rows += 1;
             s += 1;
-            if vs_rows == 32 {
-                syrk_upper_q_avx2(&vs_tile.0, 32, Q, Q, &mut t_pad.0);
+            if vs_rows == 64 {
+                syrk_upper_q_avx2(&vs_tile.0, 64, Q, Q, &mut t_pad.0);
                 vs_rows = 0;
             }
         }
@@ -21757,7 +21782,7 @@ fn finish_fused_reduction(
 
     let ss0_c = (wsq - wsum * wsum / sw).max(0.0);
     let ss0_score = if ss0_c <= 1e-15 * wsq { 0.0 } else { (wsq - b1sq).max(1e-15 * ss0_c) };
-    let pw = PreparedWeights { w_rows: Vec::new(), n1, inv_n1, nr: nr_u, diag, redundant: red, sw, small_s, drift };
+    let pw = PreparedWeights { w_rows: Vec::new(), n1, inv_n1, nr: nr_u, diag, redundant: red, sw, small_s, drift, wsq_omitted: false };
     Ok((pw, CoupledRhs { b1, g_r, s_xr, g_x, s_xx, ss0_score }))
 }
 
@@ -27508,10 +27533,10 @@ unsafe fn coupled_pass3_nb2_r2_id10_avx2<
                 storeu_pd256(a1, _mm256_add_pd(loadu_pd256(a1), upd));
             }};
         }
-        // For `$c10 == true` (CONTIG10 sequential firm blocks, e.g. D10M), single-pass keeps `w0/1/2, rw0/1/2, wx0/1/2`
-        // live in registers across Pass A -> Pass B with `pref_c = 40`, eliminating the reload/recompute of `w/x/y/rw/wx`.
-        // For `$c10 == false` (random firms, e.g. S10M), two-pass L1-resident Pass A -> Pass B with `pref_c = 40` and
-        // non-temporal streaming prefetches (`_MM_HINT_NTA`) on `y/x/w` keeps `acc1_ptr` hot in L2/L3.
+        // Two-pass L1-resident Pass A -> Pass B keeps live YMMs <= 7 (eliminating YMM spills in both
+        // `$c10 == true` and `$c10 == false` instantiations) while non-temporal streaming prefetches
+        // (`_MM_HINT_NTA`) on `y/x/w` keep `acc1_ptr` hot in L2/L3; `$c10 == true` uses contiguous
+        // `sc_a1_r2_c10!` scatter + 5-line `acc1_ptr` prefetch.
         macro_rules! process_seg_k_body {
             ($c10:expr, $sr_k:expr, $seg_c:expr, $w_k:expr, $inv:expr) => {{
                 let seg_c = $seg_c;
@@ -27538,17 +27563,17 @@ unsafe fn coupled_pass3_nb2_r2_id10_avx2<
                             };
                             _mm_prefetch::<_MM_HINT_T0>(acc1_ptr.add(c1_n * 4).cast::<i8>());
                         }
-                        if seg_c + 256 <= ncells {
-                            _mm_prefetch::<_MM_HINT_NTA>(y_all_ptr.add(seg_c + 240).cast::<i8>());
-                            _mm_prefetch::<_MM_HINT_NTA>(y_all_ptr.add(seg_c + 248).cast::<i8>());
-                            _mm_prefetch::<_MM_HINT_NTA>(x_all_ptr.add(seg_c + 240).cast::<i8>());
-                            _mm_prefetch::<_MM_HINT_NTA>(x_all_ptr.add(seg_c + 248).cast::<i8>());
-                        }
-                        if ALL_ID10 && ($sr_k) + 25 < sr_hi {
-                            let w_pf = ($w_k).add(240);
-                            _mm_prefetch::<_MM_HINT_NTA>(w_pf.cast::<i8>());
-                            _mm_prefetch::<_MM_HINT_NTA>(w_pf.add(8).cast::<i8>());
-                        }
+                    }
+                    if seg_c + 256 <= ncells {
+                        _mm_prefetch::<_MM_HINT_NTA>(y_all_ptr.add(seg_c + 240).cast::<i8>());
+                        _mm_prefetch::<_MM_HINT_NTA>(y_all_ptr.add(seg_c + 248).cast::<i8>());
+                        _mm_prefetch::<_MM_HINT_NTA>(x_all_ptr.add(seg_c + 240).cast::<i8>());
+                        _mm_prefetch::<_MM_HINT_NTA>(x_all_ptr.add(seg_c + 248).cast::<i8>());
+                    }
+                    if ALL_ID10 && ($sr_k) + 25 < sr_hi {
+                        let w_pf = ($w_k).add(240);
+                        _mm_prefetch::<_MM_HINT_NTA>(w_pf.cast::<i8>());
+                        _mm_prefetch::<_MM_HINT_NTA>(w_pf.add(8).cast::<i8>());
                     }
                 }
                 let w_k = $w_k;
@@ -27557,7 +27582,8 @@ unsafe fn coupled_pass3_nb2_r2_id10_avx2<
                 let vgx_p = (*p3_acc).vgx.as_mut_ptr();
                 let vsxx_p = (*p3_acc).vsxx.as_mut_ptr();
 
-                if $c10 {
+                // Pass A: stream 4 + 4 + 2 into 3 independent L1 accumulators (<= 7 live YMMs).
+                let b1_pair = {
                     let w0 = _mm256_loadu_pd(w_k);
                     let x0 = _mm256_loadu_pd(x_k);
                     let rw0 = _mm256_sub_pd(_mm256_loadu_pd(y_k), w0);
@@ -27584,155 +27610,85 @@ unsafe fn coupled_pass3_nb2_r2_id10_avx2<
 
                     let rw2t = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(srw4), rw2), _mm256_extractf128_pd::<1>(srw4));
                     let wx2t = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(swx4), wx2), _mm256_extractf128_pd::<1>(swx4));
-                    let b1_pair = _mm_add_pd(_mm_unpacklo_pd(rw2t, wx2t), _mm_unpackhi_pd(rw2t, wx2t));
-                    _mm_storeu_pd(b1_next_p.add(($sr_k) * 2), b1_pair);
+                    _mm_add_pd(_mm_unpacklo_pd(rw2t, wx2t), _mm_unpackhi_pd(rw2t, wx2t))
+                };
+                _mm_storeu_pd(b1_next_p.add(($sr_k) * 2), b1_pair);
 
-                    let inv = $inv;
-                    let b1s_pair = _mm_mul_pd(b1_pair, _mm_set1_pd(inv));
-                    let b10 = _mm_cvtsd_f64(b1_pair);
-                    let b11 = _mm_cvtsd_f64(_mm_unpackhi_pd(b1_pair, b1_pair));
-                    let b10_s = _mm_cvtsd_f64(b1s_pair);
-                    let b11_s = _mm_cvtsd_f64(_mm_unpackhi_pd(b1s_pair, b1s_pair));
-                    wsum_loc += b10;
-                    b1sq_loc += b10 * b10 * inv;
-                    gx_loc -= b10_s * b11;
-                    sxx_loc -= b11_s * b11;
+                let inv = $inv;
+                let b1s_pair = _mm_mul_pd(b1_pair, _mm_set1_pd(inv));
+                let b10 = _mm_cvtsd_f64(b1_pair);
+                let b11 = _mm_cvtsd_f64(_mm_unpackhi_pd(b1_pair, b1_pair));
+                let b10_s = _mm_cvtsd_f64(b1s_pair);
+                let b11_s = _mm_cvtsd_f64(_mm_unpackhi_pd(b1s_pair, b1s_pair));
+                wsum_loc += b10;
+                b1sq_loc += b10 * b10 * inv;
+                gx_loc -= b10_s * b11;
+                sxx_loc -= b11_s * b11;
 
-                    let vinv4 = _mm256_set1_pd(inv);
-                    let vb10_4 = _mm256_set1_pd(b10_s);
-                    let vb11_4 = _mm256_set1_pd(b11_s);
+                let vinv4 = _mm256_set1_pd(inv);
+                let vb10_4 = _mm256_set1_pd(b10_s);
+                let vb11_4 = _mm256_set1_pd(b11_s);
+                let a1_base = if $c10 {
                     let c1_0 = if USE_C16 { *c1_ptr.add(seg_c) as usize } else { (*pk_ptr.add(seg_c) as usize) >> 8 };
-                    let a1_base = acc1_ptr.add(c1_0 * 4);
-                    macro_rules! p3_finish4_c10 {
-                        ($off:expr, $wv:expr, $rwv:expr, $wxv:expr) => {{
-                            let wv = $wv;
-                            let wsq = _mm256_mul_pd(_mm256_mul_pd(wv, wv), vinv4);
-                            let arw = _mm256_fnmadd_pd(wv, vb10_4, $rwv);
-                            let awx = _mm256_fnmadd_pd(wv, vb11_4, $wxv);
-                            let p_w = (*p3_acc).a0_w.as_mut_ptr().add($off);
-                            let p_w2 = (*p3_acc).a0_w2.as_mut_ptr().add($off);
-                            let p_rw = (*p3_acc).a0_rw.as_mut_ptr().add($off);
-                            let p_wx = (*p3_acc).a0_wx.as_mut_ptr().add($off);
-                            _mm256_store_pd(p_w, _mm256_add_pd(_mm256_load_pd(p_w), wv));
-                            _mm256_store_pd(p_w2, _mm256_add_pd(_mm256_load_pd(p_w2), wsq));
-                            _mm256_store_pd(p_rw, _mm256_add_pd(_mm256_load_pd(p_rw), arw));
-                            _mm256_store_pd(p_wx, _mm256_add_pd(_mm256_load_pd(p_wx), awx));
-                            let lo01 = _mm256_unpacklo_pd(wv, wsq);
-                            let hi01 = _mm256_unpackhi_pd(wv, wsq);
-                            let lo23 = _mm256_unpacklo_pd(arw, awx);
-                            let hi23 = _mm256_unpackhi_pd(arw, awx);
+                    acc1_ptr.add(c1_0 * 4)
+                } else {
+                    acc1_ptr
+                };
+                macro_rules! p3_finish4 {
+                    ($off:expr) => {{
+                        let wv = _mm256_loadu_pd(w_k.add($off));
+                        let xv = _mm256_loadu_pd(x_k.add($off));
+                        let rwv = _mm256_sub_pd(_mm256_loadu_pd(y_k.add($off)), wv);
+                        let wxv = _mm256_mul_pd(wv, xv);
+                        let wsq = _mm256_mul_pd(_mm256_mul_pd(wv, wv), vinv4);
+                        let arw = _mm256_fnmadd_pd(wv, vb10_4, rwv);
+                        let awx = _mm256_fnmadd_pd(wv, vb11_4, wxv);
+                        let p_w = (*p3_acc).a0_w.as_mut_ptr().add($off);
+                        let p_w2 = (*p3_acc).a0_w2.as_mut_ptr().add($off);
+                        let p_rw = (*p3_acc).a0_rw.as_mut_ptr().add($off);
+                        let p_wx = (*p3_acc).a0_wx.as_mut_ptr().add($off);
+                        _mm256_store_pd(p_w, _mm256_add_pd(_mm256_load_pd(p_w), wv));
+                        _mm256_store_pd(p_w2, _mm256_add_pd(_mm256_load_pd(p_w2), wsq));
+                        _mm256_store_pd(p_rw, _mm256_add_pd(_mm256_load_pd(p_rw), arw));
+                        _mm256_store_pd(p_wx, _mm256_add_pd(_mm256_load_pd(p_wx), awx));
+                        let lo01 = _mm256_unpacklo_pd(wv, wsq);
+                        let hi01 = _mm256_unpackhi_pd(wv, wsq);
+                        let lo23 = _mm256_unpacklo_pd(arw, awx);
+                        let hi23 = _mm256_unpackhi_pd(arw, awx);
+                        if $c10 {
                             sc_a1_r2_c10!(a1_base, $off, _mm256_castpd256_pd128(lo01), _mm256_castpd256_pd128(lo23));
                             sc_a1_r2_c10!(a1_base, $off + 1, _mm256_castpd256_pd128(hi01), _mm256_castpd256_pd128(hi23));
                             sc_a1_r2_c10!(a1_base, $off + 2, _mm256_extractf128_pd::<1>(lo01), _mm256_extractf128_pd::<1>(lo23));
                             sc_a1_r2_c10!(a1_base, $off + 3, _mm256_extractf128_pd::<1>(hi01), _mm256_extractf128_pd::<1>(hi23));
-                        }};
-                    }
-                    p3_finish4_c10!(0, w0, rw0, wx0);
-                    p3_finish4_c10!(4, w1, rw1, wx1);
-                    let wsq2 = _mm_mul_pd(_mm_mul_pd(w2, w2), _mm256_castpd256_pd128(vinv4));
-                    let arw2 = _mm_fnmadd_pd(w2, _mm256_castpd256_pd128(vb10_4), rw2);
-                    let awx2 = _mm_fnmadd_pd(w2, _mm256_castpd256_pd128(vb11_4), wx2);
-                    let p_w = (*p3_acc).a0_w.as_mut_ptr().add(8);
-                    let p_w2 = (*p3_acc).a0_w2.as_mut_ptr().add(8);
-                    let p_rw = (*p3_acc).a0_rw.as_mut_ptr().add(8);
-                    let p_wx = (*p3_acc).a0_wx.as_mut_ptr().add(8);
-                    _mm_store_pd(p_w, _mm_add_pd(_mm_load_pd(p_w), w2));
-                    _mm_store_pd(p_w2, _mm_add_pd(_mm_load_pd(p_w2), wsq2));
-                    _mm_store_pd(p_rw, _mm_add_pd(_mm_load_pd(p_rw), arw2));
-                    _mm_store_pd(p_wx, _mm_add_pd(_mm_load_pd(p_wx), awx2));
-                    sc_a1_r2_c10!(a1_base, 8, _mm_unpacklo_pd(w2, wsq2), _mm_unpacklo_pd(arw2, awx2));
-                    sc_a1_r2_c10!(a1_base, 9, _mm_unpackhi_pd(w2, wsq2), _mm_unpackhi_pd(arw2, awx2));
-                } else {
-                    // Pass A: stream 4 + 4 + 2 into 3 independent L1 accumulators (<= 7 live YMMs).
-                    let b1_pair = {
-                        let w0 = _mm256_loadu_pd(w_k);
-                        let x0 = _mm256_loadu_pd(x_k);
-                        let rw0 = _mm256_sub_pd(_mm256_loadu_pd(y_k), w0);
-                        let wx0 = _mm256_mul_pd(w0, x0);
-                        _mm256_store_pd(vgx_p, _mm256_fmadd_pd(rw0, x0, _mm256_load_pd(vgx_p)));
-                        _mm256_store_pd(vsxx_p, _mm256_fmadd_pd(wx0, x0, _mm256_load_pd(vsxx_p)));
-
-                        let w1 = _mm256_loadu_pd(w_k.add(4));
-                        let x1 = _mm256_loadu_pd(x_k.add(4));
-                        let rw1 = _mm256_sub_pd(_mm256_loadu_pd(y_k.add(4)), w1);
-                        let wx1 = _mm256_mul_pd(w1, x1);
-                        _mm256_store_pd(vgx_p.add(4), _mm256_fmadd_pd(rw1, x1, _mm256_load_pd(vgx_p.add(4))));
-                        _mm256_store_pd(vsxx_p.add(4), _mm256_fmadd_pd(wx1, x1, _mm256_load_pd(vsxx_p.add(4))));
-
-                        let srw4 = _mm256_add_pd(rw0, rw1);
-                        let swx4 = _mm256_add_pd(wx0, wx1);
-
-                        let w2 = _mm_loadu_pd(w_k.add(8));
-                        let x2 = _mm_loadu_pd(x_k.add(8));
-                        let rw2 = _mm_sub_pd(_mm_loadu_pd(y_k.add(8)), w2);
-                        let wx2 = _mm_mul_pd(w2, x2);
-                        _mm_store_pd(vgx_p.add(8), _mm_fmadd_pd(rw2, x2, _mm_load_pd(vgx_p.add(8))));
-                        _mm_store_pd(vsxx_p.add(8), _mm_fmadd_pd(wx2, x2, _mm_load_pd(vsxx_p.add(8))));
-
-                        let rw2t = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(srw4), rw2), _mm256_extractf128_pd::<1>(srw4));
-                        let wx2t = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(swx4), wx2), _mm256_extractf128_pd::<1>(swx4));
-                        _mm_add_pd(_mm_unpacklo_pd(rw2t, wx2t), _mm_unpackhi_pd(rw2t, wx2t))
-                    };
-                    _mm_storeu_pd(b1_next_p.add(($sr_k) * 2), b1_pair);
-
-                    let inv = $inv;
-                    let b1s_pair = _mm_mul_pd(b1_pair, _mm_set1_pd(inv));
-                    let b10 = _mm_cvtsd_f64(b1_pair);
-                    let b11 = _mm_cvtsd_f64(_mm_unpackhi_pd(b1_pair, b1_pair));
-                    let b10_s = _mm_cvtsd_f64(b1s_pair);
-                    let b11_s = _mm_cvtsd_f64(_mm_unpackhi_pd(b1s_pair, b1s_pair));
-                    wsum_loc += b10;
-                    b1sq_loc += b10 * b10 * inv;
-                    gx_loc -= b10_s * b11;
-                    sxx_loc -= b11_s * b11;
-
-                    let vinv4 = _mm256_set1_pd(inv);
-                    let vb10_4 = _mm256_set1_pd(b10_s);
-                    let vb11_4 = _mm256_set1_pd(b11_s);
-                    macro_rules! p3_finish4 {
-                        ($off:expr) => {{
-                            let wv = _mm256_loadu_pd(w_k.add($off));
-                            let xv = _mm256_loadu_pd(x_k.add($off));
-                            let rwv = _mm256_sub_pd(_mm256_loadu_pd(y_k.add($off)), wv);
-                            let wxv = _mm256_mul_pd(wv, xv);
-                            let wsq = _mm256_mul_pd(_mm256_mul_pd(wv, wv), vinv4);
-                            let arw = _mm256_fnmadd_pd(wv, vb10_4, rwv);
-                            let awx = _mm256_fnmadd_pd(wv, vb11_4, wxv);
-                            let p_w = (*p3_acc).a0_w.as_mut_ptr().add($off);
-                            let p_w2 = (*p3_acc).a0_w2.as_mut_ptr().add($off);
-                            let p_rw = (*p3_acc).a0_rw.as_mut_ptr().add($off);
-                            let p_wx = (*p3_acc).a0_wx.as_mut_ptr().add($off);
-                            _mm256_store_pd(p_w, _mm256_add_pd(_mm256_load_pd(p_w), wv));
-                            _mm256_store_pd(p_w2, _mm256_add_pd(_mm256_load_pd(p_w2), wsq));
-                            _mm256_store_pd(p_rw, _mm256_add_pd(_mm256_load_pd(p_rw), arw));
-                            _mm256_store_pd(p_wx, _mm256_add_pd(_mm256_load_pd(p_wx), awx));
-                            let lo01 = _mm256_unpacklo_pd(wv, wsq);
-                            let hi01 = _mm256_unpackhi_pd(wv, wsq);
-                            let lo23 = _mm256_unpacklo_pd(arw, awx);
-                            let hi23 = _mm256_unpackhi_pd(arw, awx);
+                        } else {
                             sc_a1_r2!(seg_c, $off, _mm256_castpd256_pd128(lo01), _mm256_castpd256_pd128(lo23));
                             sc_a1_r2!(seg_c, $off + 1, _mm256_castpd256_pd128(hi01), _mm256_castpd256_pd128(hi23));
                             sc_a1_r2!(seg_c, $off + 2, _mm256_extractf128_pd::<1>(lo01), _mm256_extractf128_pd::<1>(lo23));
                             sc_a1_r2!(seg_c, $off + 3, _mm256_extractf128_pd::<1>(hi01), _mm256_extractf128_pd::<1>(hi23));
-                        }};
-                    }
-                    p3_finish4!(0);
-                    p3_finish4!(4);
-                    let w2_l = _mm_loadu_pd(w_k.add(8));
-                    let x2_l = _mm_loadu_pd(x_k.add(8));
-                    let rw2_l = _mm_sub_pd(_mm_loadu_pd(y_k.add(8)), w2_l);
-                    let wx2_l = _mm_mul_pd(w2_l, x2_l);
-                    let wsq2 = _mm_mul_pd(_mm_mul_pd(w2_l, w2_l), _mm256_castpd256_pd128(vinv4));
-                    let arw2 = _mm_fnmadd_pd(w2_l, _mm256_castpd256_pd128(vb10_4), rw2_l);
-                    let awx2 = _mm_fnmadd_pd(w2_l, _mm256_castpd256_pd128(vb11_4), wx2_l);
-                    let p_w = (*p3_acc).a0_w.as_mut_ptr().add(8);
-                    let p_w2 = (*p3_acc).a0_w2.as_mut_ptr().add(8);
-                    let p_rw = (*p3_acc).a0_rw.as_mut_ptr().add(8);
-                    let p_wx = (*p3_acc).a0_wx.as_mut_ptr().add(8);
-                    _mm_store_pd(p_w, _mm_add_pd(_mm_load_pd(p_w), w2_l));
-                    _mm_store_pd(p_w2, _mm_add_pd(_mm_load_pd(p_w2), wsq2));
-                    _mm_store_pd(p_rw, _mm_add_pd(_mm_load_pd(p_rw), arw2));
-                    _mm_store_pd(p_wx, _mm_add_pd(_mm_load_pd(p_wx), awx2));
+                        }
+                    }};
+                }
+                p3_finish4!(0);
+                p3_finish4!(4);
+                let w2_l = _mm_loadu_pd(w_k.add(8));
+                let x2_l = _mm_loadu_pd(x_k.add(8));
+                let rw2_l = _mm_sub_pd(_mm_loadu_pd(y_k.add(8)), w2_l);
+                let wx2_l = _mm_mul_pd(w2_l, x2_l);
+                let wsq2 = _mm_mul_pd(_mm_mul_pd(w2_l, w2_l), _mm256_castpd256_pd128(vinv4));
+                let arw2 = _mm_fnmadd_pd(w2_l, _mm256_castpd256_pd128(vb10_4), rw2_l);
+                let awx2 = _mm_fnmadd_pd(w2_l, _mm256_castpd256_pd128(vb11_4), wx2_l);
+                let p_w = (*p3_acc).a0_w.as_mut_ptr().add(8);
+                let p_w2 = (*p3_acc).a0_w2.as_mut_ptr().add(8);
+                let p_rw = (*p3_acc).a0_rw.as_mut_ptr().add(8);
+                let p_wx = (*p3_acc).a0_wx.as_mut_ptr().add(8);
+                _mm_store_pd(p_w, _mm_add_pd(_mm_load_pd(p_w), w2_l));
+                _mm_store_pd(p_w2, _mm_add_pd(_mm_load_pd(p_w2), wsq2));
+                _mm_store_pd(p_rw, _mm_add_pd(_mm_load_pd(p_rw), arw2));
+                _mm_store_pd(p_wx, _mm_add_pd(_mm_load_pd(p_wx), awx2));
+                if $c10 {
+                    sc_a1_r2_c10!(a1_base, 8, _mm_unpacklo_pd(w2_l, wsq2), _mm_unpacklo_pd(arw2, awx2));
+                    sc_a1_r2_c10!(a1_base, 9, _mm_unpackhi_pd(w2_l, wsq2), _mm_unpackhi_pd(arw2, awx2));
+                } else {
                     sc_a1_r2!(seg_c, 8, _mm_unpacklo_pd(w2_l, wsq2), _mm_unpacklo_pd(arw2, awx2));
                     sc_a1_r2!(seg_c, 9, _mm_unpackhi_pd(w2_l, wsq2), _mm_unpackhi_pd(arw2, awx2));
                 }
@@ -37931,6 +37887,7 @@ pub fn poisson_sinkhorn_init_with_rhs(
             sw: 0.0,
             small_s: fuse.then(|| vec![0.0; ms * ms]),
             drift,
+            wsq_omitted: false,
         };
         let crhs = CoupledRhs {
             b1: vec![0.0; st.g1 * r],

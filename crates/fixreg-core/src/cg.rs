@@ -749,7 +749,7 @@ pub(crate) fn step_update_convergence_and_probes(
         thr[j] = (tol_j * tol_j * ssk).max(floor[j]);
         let win = if ss1[j] < 0.0 && tol_j >= 1e-3 {
             2
-        } else if ss1[j] < 0.0 && tol_j >= 1e-5 {
+        } else if tol_j >= 1e-5 {
             3
         } else {
             WINDOW

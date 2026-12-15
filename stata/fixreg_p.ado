@@ -1,4 +1,4 @@
-*! version 0.6.1  fixreg: predict after fixreg (mirrors reghdfe_p of reghdfe 6.13.1)
+*! version 0.6.2  fixreg: predict after fixreg (mirrors reghdfe_p of reghdfe 6.13.1)
 program define fixreg_p, rclass
 	version 16
 	* Note: we IGNORE typlist and generate the newvar as double

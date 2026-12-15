@@ -319,6 +319,168 @@ fn schur_complement_bb(m: &[f64], dim_y: usize, k: usize) -> Option<Vec<f64>> {
 ///
 /// Whenever any guard or check is uncertain, returns `false` so the caller runs standard ReLU.
 /// Completely thread-count invariant (all parallel reductions use fixed partitions / fixed slices).
+#[inline(always)]
+fn find_w(mut a: usize, dim: usize, parent: &mut [i32], phi: &mut [f64], path_buf: &mut Vec<usize>) -> usize {
+    path_buf.clear();
+    while parent[a] as usize != a {
+        path_buf.push(a);
+        a = parent[a] as usize;
+    }
+    let root = a;
+    let mut acc = [0.0f64; 32];
+    for &node in path_buf.iter().rev() {
+        let p_off = node * dim;
+        for d in 0..dim {
+            acc[d] += phi[p_off + d];
+            phi[p_off + d] = acc[d];
+        }
+        parent[node] = root as i32;
+    }
+    root
+}
+
+/// AVX2 Regime-2 strided seeding pass for `all_id10 && use_c16` (`ks == 10`, `dim_y == 9`):
+/// computes the 10-bit `y > 0` mask via AVX2 `vcmppd` + `vmovmskpd` (eliminating branch
+/// mispredictions), iterates only set bits `> ta`, and streams `y`/`c1_u16`/`seg_anchor_c`
+/// 8 stride steps ahead. Bit-for-bit identical to the scalar strided loop.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn reg2_seed_id10_c16_avx2(
+    g1: usize,
+    nl: usize,
+    stride: usize,
+    dim_y: usize,
+    target_cyc_y: usize,
+    y: &[f64],
+    c1_u16_slice: &[u16],
+    seg_anchor_c: &[u32],
+    parent: &mut [i32],
+    size: &mut [u32],
+    phi: &mut [f64],
+    path_buf: &mut Vec<usize>,
+    m_cyc: &mut [f64],
+    f_seen: &mut usize,
+    f_unions: &mut usize,
+    n_cyc: &mut usize,
+) {
+    use std::arch::x86_64::*;
+
+    assert!(y.len() >= g1 * 10 && c1_u16_slice.len() >= g1 * 10 && seg_anchor_c.len() >= g1);
+    let y_ptr = y.as_ptr();
+    let c1_ptr = c1_u16_slice.as_ptr();
+    let anc_ptr = seg_anchor_c.as_ptr();
+    let mut v_edge = [0.0f64; 16];
+    let mut w_cyc = [0.0f64; 16];
+    // SAFETY: bounds verified by assert above and AVX2 verified by caller.
+    unsafe {
+        let z4 = _mm256_setzero_pd();
+        let z2 = _mm_setzero_pd();
+        let mut s_seed = 0usize;
+        while s_seed < g1 {
+            let pf_s = s_seed + 8 * stride;
+            if pf_s < g1 {
+                let pf_c = pf_s * 10;
+                let yp_pf = y_ptr.add(pf_c);
+                _mm_prefetch(yp_pf as *const i8, _MM_HINT_NTA);
+                _mm_prefetch(yp_pf.add(8) as *const i8, _MM_HINT_NTA);
+                _mm_prefetch(c1_ptr.add(pf_c) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(anc_ptr.add(pf_s) as *const i8, _MM_HINT_T0);
+            }
+            let c0 = s_seed * 10;
+            let ca = *anc_ptr.add(s_seed) as usize;
+            let ta = ca - c0;
+            let fa = *c1_ptr.add(ca) as usize;
+            if parent[fa] < 0 {
+                parent[fa] = fa as i32;
+                size[fa] = 1;
+                *f_seen += 1;
+            }
+            let yp = y_ptr.add(c0);
+            let m0 = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_GT_OQ>(_mm256_loadu_pd(yp), z4)) as u32;
+            let m1 = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_GT_OQ>(_mm256_loadu_pd(yp.add(4)), z4)) as u32;
+            let m2 = _mm_movemask_pd(_mm_cmp_pd::<_CMP_GT_OQ>(_mm_loadu_pd(yp.add(8)), z2)) as u32;
+            let pos_mask = m0 | (m1 << 4) | (m2 << 8);
+            let mut rem_mask = pos_mask & !((1u32 << (ta + 1)) - 1);
+            while rem_mask != 0 {
+                let tb = rem_mask.trailing_zeros() as usize;
+                rem_mask &= rem_mask - 1;
+                let fb = *c1_ptr.add(c0 + tb) as usize;
+                if parent[fb] < 0 {
+                    parent[fb] = fb as i32;
+                    size[fb] = 1;
+                    *f_seen += 1;
+                }
+                if *n_cyc >= target_cyc_y && parent[fa] == parent[fb] {
+                    continue;
+                }
+                let ra = find_w(fa, dim_y, parent, phi, path_buf);
+                let rb = find_w(fb, dim_y, parent, phi, path_buf);
+                if ra != rb {
+                    for d in 0..dim_y {
+                        v_edge[d] = 0.0;
+                    }
+                    if tb > 0 {
+                        v_edge[tb - 1] += 1.0;
+                    }
+                    if ta > 0 {
+                        v_edge[ta - 1] -= 1.0;
+                    }
+                    let pa_off = fa * dim_y;
+                    let pb_off = fb * dim_y;
+                    *f_unions += 1;
+                    if size[ra] < size[rb] {
+                        parent[ra] = rb as i32;
+                        size[rb] += size[ra];
+                        let r_off = ra * dim_y;
+                        for d in 0..dim_y {
+                            phi[r_off + d] = phi[pb_off + d] - phi[pa_off + d] - v_edge[d];
+                        }
+                    } else {
+                        parent[rb] = ra as i32;
+                        size[ra] += size[rb];
+                        let r_off = rb * dim_y;
+                        for d in 0..dim_y {
+                            phi[r_off + d] = v_edge[d] + phi[pa_off + d] - phi[pb_off + d];
+                        }
+                    }
+                } else if *n_cyc < target_cyc_y {
+                    let pa_off = fa * dim_y;
+                    let pb_off = fb * dim_y;
+                    for d in 0..dim_y {
+                        w_cyc[d] = phi[pa_off + d] - phi[pb_off + d];
+                    }
+                    if tb > 0 {
+                        w_cyc[tb - 1] += 1.0;
+                    }
+                    if ta > 0 {
+                        w_cyc[ta - 1] -= 1.0;
+                    }
+                    let mut sq = 0.0f64;
+                    for d in 0..dim_y {
+                        sq += w_cyc[d] * w_cyc[d];
+                    }
+                    if sq > 0.0 {
+                        let inv_sq = 1.0 / sq;
+                        for a in 0..dim_y {
+                            let wa = w_cyc[a] * inv_sq;
+                            for b in a..dim_y {
+                                m_cyc[a * dim_y + b] += wa * w_cyc[b];
+                            }
+                        }
+                        *n_cyc += 1;
+                    }
+                }
+            }
+            if *f_seen == nl && *f_unions == nl - 1 && *n_cyc >= target_cyc_y {
+                break;
+            }
+            s_seed += stride;
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline(never)]
@@ -775,24 +937,6 @@ fn try_combinatorial_no_sep_cert(
     let mut v_edge = [0.0f64; 32];
     let mut w_cyc = [0.0f64; 32];
 
-    let find_w = |mut a: usize, parent: &mut [i32], phi: &mut [f64], path_buf: &mut Vec<usize>| -> usize {
-        path_buf.clear();
-        while parent[a] as usize != a {
-            path_buf.push(a);
-            a = parent[a] as usize;
-        }
-        let root = a;
-        let mut acc = [0.0f64; 32];
-        for &node in path_buf.iter().rev() {
-            let p_off = node * dim;
-            for d in 0..dim {
-                acc[d] += phi[p_off + d];
-                phi[p_off + d] = acc[d];
-            }
-            parent[node] = root as i32;
-        }
-        root
-    };
     let find_plain = |mut a: usize, parent: &mut [i32]| -> usize {
         while parent[a] as usize != a {
             let p = parent[a] as usize;
@@ -845,8 +989,8 @@ fn try_combinatorial_no_sep_cert(
                     size[fb] = 1;
                     f_seen += 1;
                 }
-                let ra = find_w(fa, &mut parent, &mut phi, &mut path_buf);
-                let rb = find_w(fb, &mut parent, &mut phi, &mut path_buf);
+                let ra = find_w(fa, dim, &mut parent, &mut phi, &mut path_buf);
+                let rb = find_w(fb, dim, &mut parent, &mut phi, &mut path_buf);
                 for d in 0..dim_y {
                     v_edge[d] = 0.0;
                 }
@@ -1131,8 +1275,8 @@ fn try_combinatorial_no_sep_cert(
                     if n_cyc >= TARGET_CYC_Y && parent[fa] == parent[fb] {
                         continue;
                     }
-                    let ra = find_w(fa, &mut parent, &mut phi, &mut path_buf);
-                    let rb = find_w(fb, &mut parent, &mut phi, &mut path_buf);
+                    let ra = find_w(fa, dim_y, &mut parent, &mut phi, &mut path_buf);
+                    let rb = find_w(fb, dim_y, &mut parent, &mut phi, &mut path_buf);
                     if ra != rb {
                         for d in 0..dim_y {
                             v_edge[d] = 0.0;
@@ -1192,13 +1336,46 @@ fn try_combinatorial_no_sep_cert(
             }};
         }
 
-        let mut s_seed = 0usize;
-        while s_seed < g1 {
-            reg2_process_seg!(s_seed);
-            if f_seen == nl && f_unions == nl - 1 && n_cyc >= TARGET_CYC_Y {
-                break;
+        #[cfg(target_arch = "x86_64")]
+        let did_avx2_seed = if fast_id10_c16 && use_avx2_s1a {
+            // SAFETY: `fast_id10_c16` implies `ks == 10`, `y/c1_u16` have length `>= g1 * 10`,
+            // `use_avx2_s1a` verifies AVX2 support.
+            unsafe {
+                reg2_seed_id10_c16_avx2(
+                    g1,
+                    nl,
+                    stride,
+                    dim_y,
+                    TARGET_CYC_Y,
+                    y,
+                    c1_u16_slice,
+                    &seg_anchor_c,
+                    &mut parent,
+                    &mut size,
+                    &mut phi,
+                    &mut path_buf,
+                    &mut m_cyc,
+                    &mut f_seen,
+                    &mut f_unions,
+                    &mut n_cyc,
+                );
             }
-            s_seed += stride;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let did_avx2_seed = false;
+
+        if !did_avx2_seed {
+            let mut s_seed = 0usize;
+            while s_seed < g1 {
+                reg2_process_seg!(s_seed);
+                if f_seen == nl && f_unions == nl - 1 && n_cyc >= TARGET_CYC_Y {
+                    break;
+                }
+                s_seed += stride;
+            }
         }
 
         if stride > 1 && !(f_seen == nl && f_unions == nl - 1 && n_cyc >= TARGET_CYC_Y) {
@@ -1237,7 +1414,7 @@ fn try_combinatorial_no_sep_cert(
                 // Compress current forest so parallel filter sees exact component roots.
                 for f in 0..nl {
                     if parent[f] >= 0 {
-                        find_w(f, &mut parent, &mut phi, &mut path_buf);
+                        find_w(f, dim_y, &mut parent, &mut phi, &mut path_buf);
                     }
                 }
                 let c10_conn = if (use_c16 || (use_pk && pk_shift == 8)) && ks == 10 { st.seg_contig10_bits(pool) } else { None };
@@ -1268,8 +1445,11 @@ fn try_combinatorial_no_sep_cert(
                     let lo = s_rem + (g1 - s_rem) * sub / n_sub;
                     let hi = s_rem + (g1 - s_rem) * (sub + 1) / n_sub;
                     let mut out = Vec::new();
+                    let rem_lo = lo % stride;
+                    let mut next_skip = if rem_lo == 0 { lo } else { lo + (stride - rem_lo) };
                     for ss in lo..hi {
-                        if ss % stride == 0 {
+                        if ss == next_skip {
+                            next_skip += stride;
                             continue;
                         }
                         if let Some(c10b) = c10_conn {
@@ -1328,8 +1508,8 @@ fn try_combinatorial_no_sep_cert(
                             size[fb_s] = 1;
                             f_seen += 1;
                         }
-                        let ra = find_w(fa_s, &mut parent, &mut phi, &mut path_buf);
-                        let rb = find_w(fb_s, &mut parent, &mut phi, &mut path_buf);
+                        let ra = find_w(fa_s, dim_y, &mut parent, &mut phi, &mut path_buf);
+                        let rb = find_w(fb_s, dim_y, &mut parent, &mut phi, &mut path_buf);
                         if ra != rb {
                             for d in 0..dim_y {
                                 v_edge[d] = 0.0;
@@ -1366,7 +1546,7 @@ fn try_combinatorial_no_sep_cert(
         let mut max_abs_phi = 0.0f64;
         for f in 0..nl {
             if parent[f] >= 0 {
-                find_w(f, &mut parent, &mut phi, &mut path_buf);
+                find_w(f, dim_y, &mut parent, &mut phi, &mut path_buf);
                 let off = f * dim_y;
                 for d in 0..dim_y {
                     let v = phi[off + d].abs();
@@ -1387,6 +1567,11 @@ fn try_combinatorial_no_sep_cert(
         let single_comp = f_seen == nl && f_unions == nl - 1;
         let mut certified = false;
         let mut b_comp_verified = single_comp;
+        let c10_bits_opt = if (use_c16 || (use_pk && pk_shift == 8)) && ks == 10 {
+            st.seg_contig10_bits(pool)
+        } else {
+            None
+        };
 
         for round in 0..4 {
             // Since `M_yy = sum (w_c w_c^T / ||w_c||^2)` is formed from exact integer cycle vectors,
@@ -1451,20 +1636,88 @@ fn try_combinatorial_no_sep_cert(
                 null_u2.push(u2);
                 null_u3.push(u3);
             }
+            // On any `contig10` graph (`pk_shift == 8, ks == 10`), precompute an L1-resident `r0_ok`
+            // bitset (`O(nl)`): any `contig10` segment with `r0_ok[r0]` satisfies BOTH:
+            //   1. `parent[r0 + t] == parent[r0] >= 0` for all `t in 0..10` (same P-component, works for
+            //      single- AND multi-component graphs like `fx_difficult_10M`), and
+            //   2. `|(u2[q][t] + u3[q][r0 + t]) - (u2[q][0] + u3[q][r0])| <= 4e-10` for all `t in 1..10`
+            //      and all `q in 0..d_null`, proving by triangle inequality `<= 8e-10 < 1e-9` for all 10
+            //      cells with a single `c1_u16`/`pk` read and zero `y` / `u3` / `parent` lookups.
+            // Precomputing `r0_ok_bits` before `probe_wits` lets round-0 witness probing skip already-certified
+            // `contig10` segments without touching `y` or `u3`.
+            let r0_ok_bits: Vec<u64> = if c10_bits_opt.is_some() {
+                let mut bits = vec![0u64; nl.div_ceil(64)];
+                for r0 in 0..nl.saturating_sub(9) {
+                    let r_comp = parent[r0];
+                    if r_comp < 0 {
+                        continue;
+                    }
+                    let mut ok10 = true;
+                    for t in 1..10 {
+                        if parent[r0 + t] != r_comp {
+                            ok10 = false;
+                            break;
+                        }
+                    }
+                    if !ok10 {
+                        continue;
+                    }
+                    'qloop: for q in 0..null_u2.len() {
+                        let u2_q = &null_u2[q];
+                        let u3_q = &null_u3[q];
+                        let base = u2_q[0] + u3_q[r0];
+                        if !base.is_finite() {
+                            ok10 = false;
+                            break;
+                        }
+                        for t in 1..10 {
+                            let v = (u2_q[t] + u3_q[r0 + t]) - base;
+                            if !(v.is_finite() && v.abs() <= 4e-10) {
+                                ok10 = false;
+                                break 'qloop;
+                            }
+                        }
+                    }
+                    if ok10 {
+                        bits[r0 >> 6] |= 1u64 << (r0 & 63);
+                    }
+                }
+                bits
+            } else {
+                Vec::new()
+            };
+
             // Fast O(min(g1, 32768)) `P`-witness pre-probe on round 0 catches rare wraparound/bounce
             // `P`-edges (eliminating false linear trends before scanning the full dataset).
             if round == 0 && g1 > 4096 {
                 let mut probe_wits: Vec<(u32, u32)> = Vec::new();
                 let s_lim = g1.min(32_768);
                 for s in 0..s_lim {
+                    if let Some(c10_bits) = c10_bits_opt {
+                        if ((c10_bits[s >> 6] >> (s & 63)) & 1) != 0 {
+                            let r0 = seg_r0(s);
+                            if ((r0_ok_bits[r0 >> 6] >> (r0 & 63)) & 1) != 0 {
+                                continue;
+                            }
+                        }
+                    }
                     let ca = seg_anchor_c[s] as usize;
-                    let (ta, fa) = cell_tf(ca);
-                    let c1 = seg_off[s + 1] as usize;
+                    let (c0_id10, c1, ta, fa) = if fast_id10_c16 {
+                        let c0 = s * 10;
+                        (c0, c0 + 10, ca - c0, c1_u16_slice[ca] as usize)
+                    } else {
+                        let (ta0, fa0) = cell_tf(ca);
+                        (0usize, seg_off[s + 1] as usize, ta0, fa0)
+                    };
                     for c in (ca + 1)..c1 {
                         if y[c] <= 0.0 {
                             continue;
                         }
-                        let (tc, fc) = cell_tf(c);
+                        let (tc, fc) = if fast_id10_c16 {
+                            (c - c0_id10, c1_u16_slice[c] as usize)
+                        } else {
+                            cell_tf(c)
+                        };
                         for q in 0..null_u2.len() {
                             let val = (null_u2[q][tc] + null_u3[q][fc]) - (null_u2[q][ta] + null_u3[q][fa]);
                             if !(val.is_finite() && val.abs() <= 1e-9) {
@@ -1518,60 +1771,6 @@ fn try_combinatorial_no_sep_cert(
                 }
             }
 
-            // On any `contig10` graph (`pk_shift == 8, ks == 10`), precompute an L1-resident `r0_ok`
-            // bitset (`O(nl)`): any `contig10` segment with `r0_ok[r0]` satisfies BOTH:
-            //   1. `parent[r0 + t] == parent[r0] >= 0` for all `t in 0..10` (same P-component, works for
-            //      single- AND multi-component graphs like `fx_difficult_10M`), and
-            //   2. `|(u2[q][t] + u3[q][r0 + t]) - (u2[q][0] + u3[q][r0])| <= 4e-10` for all `t in 1..10`
-            //      and all `q in 0..d_null`, proving by triangle inequality `<= 8e-10 < 1e-9` for all 10
-            //      cells with a single `pk[s*10]` read and zero `y` / `u3` / `parent` lookups.
-            let c10_bits_opt = if (use_c16 || (use_pk && pk_shift == 8)) && ks == 10 {
-                st.seg_contig10_bits(pool)
-            } else {
-                None
-            };
-            let r0_ok_bits: Vec<u64> = if c10_bits_opt.is_some() {
-                let mut bits = vec![0u64; nl.div_ceil(64)];
-                for r0 in 0..nl.saturating_sub(9) {
-                    let r_comp = parent[r0];
-                    if r_comp < 0 {
-                        continue;
-                    }
-                    let mut ok10 = true;
-                    for t in 1..10 {
-                        if parent[r0 + t] != r_comp {
-                            ok10 = false;
-                            break;
-                        }
-                    }
-                    if !ok10 {
-                        continue;
-                    }
-                    'qloop: for q in 0..null_u2.len() {
-                        let u2_q = &null_u2[q];
-                        let u3_q = &null_u3[q];
-                        let base = u2_q[0] + u3_q[r0];
-                        if !base.is_finite() {
-                            ok10 = false;
-                            break;
-                        }
-                        for t in 1..10 {
-                            let v = (u2_q[t] + u3_q[r0 + t]) - base;
-                            if !(v.is_finite() && v.abs() <= 4e-10) {
-                                ok10 = false;
-                                break 'qloop;
-                            }
-                        }
-                    }
-                    if ok10 {
-                        bits[r0 >> 6] |= 1u64 << (r0 & 63);
-                    }
-                }
-                bits
-            } else {
-                Vec::new()
-            };
-
             let check_pb_part = |p: usize| -> (bool, bool, Vec<(u32, u32)>) {
                 let s0 = parts[p] as usize;
                 let s1 = parts[p + 1] as usize;
@@ -1590,16 +1789,24 @@ fn try_combinatorial_no_sep_cert(
                             }
                         }
                         let ca = seg_anchor_c[s] as usize;
-                        let (ta, fa) = cell_tf(ca);
+                        let (c0, c1, ta, fa) = if fast_id10_c16 {
+                            let c0_i = s * 10;
+                            (c0_i, c0_i + 10, ca - c0_i, c1_u16_slice[ca] as usize)
+                        } else {
+                            let (ta0, fa0) = cell_tf(ca);
+                            (seg_off[s] as usize, seg_off[s + 1] as usize, ta0, fa0)
+                        };
                         let ra = parent[fa];
                         let ref_v = u2_0[ta] + u3_0[fa];
-                        let c0 = seg_off[s] as usize;
-                        let c1 = seg_off[s + 1] as usize;
                         for c in c0..c1 {
                             if c == ca {
                                 continue;
                             }
-                            let (tc, fc) = cell_tf(c);
+                            let (tc, fc) = if fast_id10_c16 {
+                                (c - c0, c1_u16_slice[c] as usize)
+                            } else {
+                                cell_tf(c)
+                            };
                             if !single_comp && parent[fc] != ra {
                                 if y[c] == 0.0 {
                                     return (true, b_null_bad, p_wits);
@@ -3931,6 +4138,218 @@ mod tests {
                 assert!(
                     try_combinatorial_no_sep_cert(fe.structure(), &y_ord, &x_ok_ord, 1, Some(&xs_ok), pool1, &ctx1).unwrap(),
                     "multi-source Pigeonhole BFS should also certify at T=1"
+                );
+            })
+            .unwrap();
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn p153_reg2_seed_avx2_parity_and_contig10_probe_skip() {
+        use crate::session::Term;
+        use crate::solve::{FeSolver, SolverConfig};
+
+        let mk_term = |codes: Vec<u32>, g: usize| Term {
+            factors: vec![0],
+            codes: codes.into(),
+            g,
+            intercept: true,
+            slopes: Vec::new(),
+            slope_vars: Vec::new(),
+            save: false,
+        };
+        let mut rng = 0x1530_cafe_babe_d00d_u64;
+        let mut next_u = || -> u64 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng >> 32
+        };
+
+        // Banded `contig10` graph (`firm = r0 + t`, `g1 = 50_000 > nl * 4`, `nl = 5_000 > SMALL_LIMIT`,
+        // `ks = 10`, `n = 500_000` so `nb == 2`, `packed_nb2`, and `c1_u16` activate): exercises
+        // Regime 2 (`b_short = true`), `s_init = nl`, `reg2_seed_id10_c16_avx2`, `r0_ok_bits` before
+        // `probe_wits`, and `fast_id10_c16` in `check_pb_part`.
+        let g1 = 50_000usize;
+        let ks = 10usize;
+        let nl = 5_000usize;
+        let n = g1 * ks;
+        let mut f1 = Vec::with_capacity(n);
+        let mut f2 = Vec::with_capacity(n);
+        let mut f3 = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        let mut x = Vec::with_capacity(n);
+        for s in 0..g1 {
+            let r0 = (s * (nl - 10)) / g1;
+            for t in 0..ks {
+                f1.push(s as u32);
+                f2.push(t as u32);
+                f3.push((r0 + t) as u32);
+                let pos = t == 0 || (next_u() % 3 != 0);
+                y.push(if pos { 1.0 + (next_u() % 5) as f64 } else { 0.0 });
+                x.push((((next_u() as f64) / (u32::MAX as f64)) - 0.5) * 2.0);
+            }
+        }
+        let terms = vec![mk_term(f1, g1), mk_term(f2, ks), mk_term(f3, nl)];
+        crate::par::with_pool(4, |pool| {
+            let ctx = Ctx::quiet(4);
+            let fe = FeSolver::new_with_opts_sorted(&terms, Some(&[true, false, false]), None, n, SolverConfig::default(), true, pool, &ctx).unwrap();
+            assert!(fe.structure().all_id10_nb2());
+            let ord = fe.row_order();
+            let y_ord: Vec<f64> = ord.iter().map(|&i| y[i as usize]).collect();
+            let x_ord: Vec<f64> = ord.iter().map(|&i| x[i as usize]).collect();
+            let xs = [x_ord.iter().map(|v| v * v).sum::<f64>()];
+
+            assert!(
+                try_combinatorial_no_sep_cert(fe.structure(), &y_ord, &x_ord, 1, Some(&xs), pool, &ctx).unwrap(),
+                "banded contig10 graph with d_null=1 should certify at T=4"
+            );
+
+            // Direct bit-for-bit parity check between `reg2_seed_id10_c16_avx2` and scalar loop.
+            #[cfg(target_arch = "x86_64")]
+            if par::has_avx2_fma() {
+                let c1 = fe.structure().c1_id10_u16(pool).unwrap();
+                let mut anc = vec![0u32; g1];
+                for s in 0..g1 {
+                    let c0 = s * 10;
+                    let off = (0..10).find(|&t| y_ord[c0 + t] > 0.0).unwrap();
+                    anc[s] = (c0 + off) as u32;
+                }
+                let dim_y = ks - 1;
+                let stride = (g1 / nl.max(16_384).min(g1)).max(1);
+                let mut p_avx = vec![-1i32; nl];
+                let mut s_avx = vec![0u32; nl];
+                let mut phi_avx = vec![0.0f64; nl * dim_y];
+                let mut pb_avx = Vec::with_capacity(64);
+                let mut m_avx = vec![0.0f64; dim_y * dim_y];
+                let (mut fs_a, mut fu_a, mut nc_a) = (0usize, 0usize, 0usize);
+                unsafe {
+                    reg2_seed_id10_c16_avx2(
+                        g1, nl, stride, dim_y, 8_000, &y_ord, c1, &anc, &mut p_avx, &mut s_avx, &mut phi_avx,
+                        &mut pb_avx, &mut m_avx, &mut fs_a, &mut fu_a, &mut nc_a,
+                    );
+                }
+                let mut p_ref = vec![-1i32; nl];
+                let mut s_ref = vec![0u32; nl];
+                let mut phi_ref = vec![0.0f64; nl * dim_y];
+                let mut pb_ref = Vec::with_capacity(64);
+                let mut m_ref = vec![0.0f64; dim_y * dim_y];
+                let (mut fs_r, mut fu_r, mut nc_r) = (0usize, 0usize, 0usize);
+                let mut v_edge = [0.0f64; 16];
+                let mut w_cyc = [0.0f64; 16];
+                let mut s_seed = 0usize;
+                while s_seed < g1 {
+                    let c0 = s_seed * 10;
+                    let ca = anc[s_seed] as usize;
+                    let ta = ca - c0;
+                    let fa = c1[ca] as usize;
+                    if p_ref[fa] < 0 {
+                        p_ref[fa] = fa as i32;
+                        s_ref[fa] = 1;
+                        fs_r += 1;
+                    }
+                    for c in (ca + 1)..(c0 + 10) {
+                        if y_ord[c] <= 0.0 {
+                            continue;
+                        }
+                        let tb = c - c0;
+                        let fb = c1[c] as usize;
+                        if p_ref[fb] < 0 {
+                            p_ref[fb] = fb as i32;
+                            s_ref[fb] = 1;
+                            fs_r += 1;
+                        }
+                        if nc_r >= 8_000 && p_ref[fa] == p_ref[fb] {
+                            continue;
+                        }
+                        let ra = find_w(fa, dim_y, &mut p_ref, &mut phi_ref, &mut pb_ref);
+                        let rb = find_w(fb, dim_y, &mut p_ref, &mut phi_ref, &mut pb_ref);
+                        if ra != rb {
+                            for d in 0..dim_y {
+                                v_edge[d] = 0.0;
+                            }
+                            if tb > 0 {
+                                v_edge[tb - 1] += 1.0;
+                            }
+                            if ta > 0 {
+                                v_edge[ta - 1] -= 1.0;
+                            }
+                            let pa_off = fa * dim_y;
+                            let pb_off = fb * dim_y;
+                            fu_r += 1;
+                            if s_ref[ra] < s_ref[rb] {
+                                p_ref[ra] = rb as i32;
+                                s_ref[rb] += s_ref[ra];
+                                let r_off = ra * dim_y;
+                                for d in 0..dim_y {
+                                    phi_ref[r_off + d] = phi_ref[pb_off + d] - phi_ref[pa_off + d] - v_edge[d];
+                                }
+                            } else {
+                                p_ref[rb] = ra as i32;
+                                s_ref[ra] += s_ref[rb];
+                                let r_off = rb * dim_y;
+                                for d in 0..dim_y {
+                                    phi_ref[r_off + d] = v_edge[d] + phi_ref[pa_off + d] - phi_ref[pb_off + d];
+                                }
+                            }
+                        } else if nc_r < 8_000 {
+                            let pa_off = fa * dim_y;
+                            let pb_off = fb * dim_y;
+                            for d in 0..dim_y {
+                                w_cyc[d] = phi_ref[pa_off + d] - phi_ref[pb_off + d];
+                            }
+                            if tb > 0 {
+                                w_cyc[tb - 1] += 1.0;
+                            }
+                            if ta > 0 {
+                                w_cyc[ta - 1] -= 1.0;
+                            }
+                            let mut sq = 0.0f64;
+                            for d in 0..dim_y {
+                                sq += w_cyc[d] * w_cyc[d];
+                            }
+                            if sq > 0.0 {
+                                let inv_sq = 1.0 / sq;
+                                for a in 0..dim_y {
+                                    let wa = w_cyc[a] * inv_sq;
+                                    for b in a..dim_y {
+                                        m_ref[a * dim_y + b] += wa * w_cyc[b];
+                                    }
+                                }
+                                nc_r += 1;
+                            }
+                        }
+                    }
+                    if fs_r == nl && fu_r == nl - 1 && nc_r >= 8_000 {
+                        break;
+                    }
+                    s_seed += stride;
+                }
+                assert_eq!((fs_a, fu_a, nc_a), (fs_r, fu_r, nc_r));
+                assert_eq!(p_avx, p_ref);
+                assert_eq!(s_avx, s_ref);
+                assert_eq!(phi_avx, phi_ref);
+                assert_eq!(m_avx, m_ref);
+            }
+
+            // Flip a single firm's last year to create a true separating boundary zero on an
+            // off-diagonal cell violating the linear trend: must NOT certify.
+            let mut y_sep = y_ord.clone();
+            for s in 0..g1 {
+                let c0 = s * 10;
+                if fe.structure().c1_id10_u16(pool).unwrap()[c0] == 0 {
+                    y_sep[c0] = 0.0;
+                }
+            }
+            assert!(
+                !try_combinatorial_no_sep_cert(fe.structure(), &y_sep, &x_ord, 1, Some(&xs), pool, &ctx).unwrap(),
+                "separated boundary firm MUST NOT certify"
+            );
+
+            crate::par::with_pool(1, |pool1| {
+                let ctx1 = Ctx::quiet(1);
+                assert!(
+                    try_combinatorial_no_sep_cert(fe.structure(), &y_ord, &x_ord, 1, Some(&xs), pool1, &ctx1).unwrap(),
+                    "banded contig10 graph should also certify at T=1"
                 );
             })
             .unwrap();

@@ -11,6 +11,25 @@
 #include <string.h>
 #include "stplugin.h"
 
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+#include <intrin.h>
+static inline int rf_ctz64(uint64_t m) {
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, (unsigned __int64)m);
+    return (int)idx;
+}
+#elif defined(__GNUC__) || defined(__clang__)
+static inline int rf_ctz64(uint64_t m) {
+    return __builtin_ctzll((unsigned long long)m);
+}
+#else
+static inline int rf_ctz64(uint64_t m) {
+    int b = 0;
+    while ((m & 1ULL) == 0ULL) { m >>= 1; b++; }
+    return b;
+}
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 #define RF_HIDDEN __attribute__((visibility("hidden")))
 #define RF_LIKELY(x) __builtin_expect(!!(x), 1)
@@ -30,21 +49,55 @@
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define RF_HAVE_X86_AVX2 1
-static int rf_has_avx2(void) {
+static inline void rf_cpuid_count(uint32_t leaf, uint32_t subleaf, uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx) {
+    __asm__ __volatile__("cpuid"
+        : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+        : "a"(leaf), "c"(subleaf));
+}
+static inline uint32_t rf_xgetbv0(void) {
+    uint32_t eax, edx;
+    __asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(eax), "=d"(edx) : "c"(0u));
+    return eax;
+}
+static int rf_cpu_simd_level(void) {
     static int cached = -1;
     int v = cached;
     if (RF_LIKELY(v >= 0)) return v;
-    v = __builtin_cpu_supports("avx2") ? 1 : 0;
-    cached = v;
-    return v;
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    rf_cpuid_count(0u, 0u, &eax, &ebx, &ecx, &edx);
+    if (eax < 7u) {
+        cached = 0;
+        return 0;
+    }
+    rf_cpuid_count(1u, 0u, &eax, &ebx, &ecx, &edx);
+    const uint32_t need1 = (1u << 27) | (1u << 28) | (1u << 12) | (1u << 23); /* OSXSAVE|AVX|FMA|POPCNT */
+    if ((ecx & need1) != need1) {
+        cached = 0;
+        return 0;
+    }
+    uint32_t xcr0 = rf_xgetbv0();
+    if ((xcr0 & 0x06u) != 0x06u) {
+        cached = 0;
+        return 0;
+    }
+    rf_cpuid_count(7u, 0u, &eax, &ebx, &ecx, &edx);
+    if ((ebx & (1u << 5)) == 0u) { /* AVX2 */
+        cached = 0;
+        return 0;
+    }
+    int lvl = 1;
+    const uint32_t need512 = (1u << 16) | (1u << 17) | (1u << 31); /* AVX512F|AVX512DQ|AVX512VL */
+    if ((xcr0 & 0xE6u) == 0xE6u && (ebx & need512) == need512) {
+        lvl = 2;
+    }
+    cached = lvl;
+    return lvl;
+}
+static int rf_has_avx2(void) {
+    return rf_cpu_simd_level() >= 1;
 }
 static int rf_has_avx512(void) {
-    static int cached = -1;
-    int v = cached;
-    if (RF_LIKELY(v >= 0)) return v;
-    v = (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl")) ? 1 : 0;
-    cached = v;
-    return v;
+    return rf_cpu_simd_level() >= 2;
 }
 #else
 #define RF_HAVE_X86_AVX2 0
@@ -2446,7 +2499,7 @@ static inline void rf_stream_2fe_flush_ones(
     int k = 0;
     uint64_t m = mask;
     while (m) {
-        int b = __builtin_ctzll((unsigned long long)m);
+        int b = rf_ctz64(m);
         idx[k++] = (uint8_t)b;
         m &= m - 1ULL;
     }
