@@ -27889,41 +27889,60 @@ unsafe fn coupled_pass1_nb2_r2_id10_avx2<
 }
 
 #[cfg(target_arch = "x86_64")]
-struct Pass3SegCtx {
+struct Pass3TileCtx {
+    s0: usize,
+    ncells: usize,
+    ld: usize,
+    co_ptr: *const u32,
+    kinds_ptr: *const u8,
     pk_ptr: *const u32,
     c1_ptr: *const u16,
+    contig_bits_ptr: *const u64,
     y_all_ptr: *const f64,
     x_all_ptr: *const f64,
+    n1_next_p: *mut f64,
+    inv_n1_next_p: *mut f64,
     b1_next_p: *mut f64,
     acc1_ptr: *mut f64,
+    cbuf_p: *mut f64,
     p3_acc: *mut Pass3Id10Acc,
-    ncells: usize,
-    sr_hi: usize,
 }
 
-/// Outlined 4-segment hot body for [`coupled_pass3_nb2_r2_id10_avx2`]: passes 6 register arguments
-/// (no 24-arg stack frame), keeps the exact 2-pass L1-resident Pass A -> Pass B algorithm (<= 7
-/// live YMMs) and packs `[wsum, b1sq, gx, sxx]` into one YMM register (`~1 vec-stk | ~0-2 gpr-stk`).
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(32))]
+struct Pass3Run {
+    stats_4: [f64; 4],
+    sw: f64,
+    s2: usize,
+    s_hi: usize,
+    c2_start: usize,
+    ncol: usize,
+    w_p: *const f64,
+}
+
+/// Outlined multi-segment (up to 32 segs per call) 0-spill 2-pass L1 hot body for
+/// [`coupled_pass3_nb2_r2_id10_avx2`]: keeps <= 7 live YMMs across Pass A -> Pass B (`0 vstk`),
+/// eliminates 8x per-tile call overhead, and uses byte-offset `acc1` scatter addressing.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline(never)]
-unsafe fn coupled_pass3_seg4_avx2<
+unsafe fn coupled_pass3_segs_avx2<
     const DO_PREFETCH: bool,
-    const ALL_ID10: bool,
     const C10: bool,
     const USE_C16: bool,
 >(
-    ctx: &Pass3SegCtx,
+    ctx: &Pass3TileCtx,
     sr: usize,
     c2_start: usize,
     w_p: *const f64,
-    inv_arr: &[f64; 4],
+    inv_p: *const f64,
+    n_b: usize,
     stats_4: &mut [f64; 4],
 ) {
     use std::arch::x86_64::*;
 
-    // SAFETY: caller guarantees `sr + 4 <= ctx.sr_hi`, valid pointers for 4 segments of 10 cells,
-    // `c1_ptr` valid for `ncells` when `USE_C16`, and 32B-aligned `p3_acc`.
+    // SAFETY: caller guarantees `n_b` id10 distinct segments at `(sr, c2_start)` with valid
+    // `w_p[0..n_b*10]`, `inv_p[0..n_b]`, `c1_ptr` valid for `ncells` when `USE_C16`, and 32B-aligned `p3_acc`.
     unsafe {
         let pk_ptr = ctx.pk_ptr;
         let c1_ptr = ctx.c1_ptr;
@@ -27931,9 +27950,9 @@ unsafe fn coupled_pass3_seg4_avx2<
         let x_all_ptr = ctx.x_all_ptr;
         let b1_next_p = ctx.b1_next_p;
         let acc1_ptr = ctx.acc1_ptr;
+        let acc1_b = acc1_ptr.cast::<u8>();
         let p3_acc = ctx.p3_acc;
         let ncells = ctx.ncells;
-        let sr_hi = ctx.sr_hi;
         let mut b1_stats = _mm256_loadu_pd(stats_4.as_ptr());
 
         macro_rules! sc_a1_r2 {
@@ -27943,7 +27962,7 @@ unsafe fn coupled_pass3_seg4_avx2<
                 } else {
                     (*pk_ptr.add($base_c + $idx) as usize) >> 8
                 };
-                let a1 = acc1_ptr.add(c1 * 4);
+                let a1 = acc1_b.add(c1 << 5).cast::<f64>();
                 let upd = _mm256_set_m128d($hi, $lo);
                 storeu_pd256(a1, _mm256_add_pd(loadu_pd256(a1), upd));
             }};
@@ -27956,11 +27975,11 @@ unsafe fn coupled_pass3_seg4_avx2<
             }};
         }
 
-        for k in 0..4usize {
+        for k in 0..n_b {
             let sr_k = sr + k;
             let seg_c = c2_start + k * 10;
             let w_k = w_p.add(k * 10);
-            let inv = *inv_arr.get_unchecked(k);
+            let inv = *inv_p.add(k);
             let pref_c: usize = 40;
             if DO_PREFETCH && seg_c + pref_c + 9 < ncells {
                 if C10 {
@@ -27969,12 +27988,12 @@ unsafe fn coupled_pass3_seg4_avx2<
                     } else {
                         (*pk_ptr.add(seg_c + pref_c) as usize) >> 8
                     };
-                    let a1_n = acc1_ptr.wrapping_add(r0_n * 4);
-                    _mm_prefetch::<_MM_HINT_T0>(a1_n.cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_T0>(a1_n.wrapping_add(8).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_T0>(a1_n.wrapping_add(16).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_T0>(a1_n.wrapping_add(24).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_T0>(a1_n.wrapping_add(32).cast::<i8>());
+                    let a1_n = acc1_b.wrapping_add(r0_n << 5).cast::<i8>();
+                    _mm_prefetch::<_MM_HINT_T0>(a1_n);
+                    _mm_prefetch::<_MM_HINT_T0>(a1_n.wrapping_add(64));
+                    _mm_prefetch::<_MM_HINT_T0>(a1_n.wrapping_add(128));
+                    _mm_prefetch::<_MM_HINT_T0>(a1_n.wrapping_add(192));
+                    _mm_prefetch::<_MM_HINT_T0>(a1_n.wrapping_add(256));
                 } else {
                     for off in 0..10 {
                         let c1_n = if USE_C16 {
@@ -27982,7 +28001,7 @@ unsafe fn coupled_pass3_seg4_avx2<
                         } else {
                             (*pk_ptr.add(seg_c + pref_c + off) as usize) >> 8
                         };
-                        _mm_prefetch::<_MM_HINT_T0>(acc1_ptr.add(c1_n * 4).cast::<i8>());
+                        _mm_prefetch::<_MM_HINT_T0>(acc1_b.add(c1_n << 5).cast::<i8>());
                     }
                 }
                 if seg_c + 256 <= ncells {
@@ -27991,18 +28010,13 @@ unsafe fn coupled_pass3_seg4_avx2<
                     _mm_prefetch::<_MM_HINT_NTA>(x_all_ptr.add(seg_c + 240).cast::<i8>());
                     _mm_prefetch::<_MM_HINT_NTA>(x_all_ptr.add(seg_c + 248).cast::<i8>());
                 }
-                if ALL_ID10 && sr_k + 25 < sr_hi {
-                    let w_pf = w_k.add(240);
-                    _mm_prefetch::<_MM_HINT_NTA>(w_pf.cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_NTA>(w_pf.add(8).cast::<i8>());
-                }
             }
             let y_k = y_all_ptr.add(seg_c);
             let x_k = x_all_ptr.add(seg_c);
             let vgx_p = (*p3_acc).vgx.as_mut_ptr();
             let vsxx_p = (*p3_acc).vsxx.as_mut_ptr();
 
-            // Pass A: stream 4 + 4 + 2 into L1 accumulators (<= 7 live YMMs).
+            // Pass A: stream 4 + 4 + 2 into L1 accumulators (<= 7 live YMMs, 0 vector spills).
             let b1_pair = {
                 let w0 = _mm256_loadu_pd(w_k);
                 let x0 = _mm256_loadu_pd(x_k);
@@ -28118,34 +28132,34 @@ unsafe fn coupled_pass3_seg4_avx2<
 #[target_feature(enable = "avx2,fma")]
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn coupled_pass3_tail_avx2<const FUSE: bool, const ALL_ID10: bool, const USE_C16: bool>(
-    ctx: &Pass3SegCtx,
+    ctx: &Pass3TileCtx,
     mut sr: usize,
+    sr_hi: usize,
     mut c2_start: usize,
     mut w_p: *const f64,
-    ld: usize,
     mut ncol: usize,
-    co_s0: *const u32,
-    kinds_s0: *const u8,
-    n1_next_p: *mut f64,
-    inv_n1_next_p: *mut f64,
-    cbuf_p: *mut f64,
     sw_loc: &mut f64,
     stats_4: &mut [f64; 4],
 ) -> (usize, usize, usize) {
     use std::arch::x86_64::*;
 
-    // SAFETY: caller guarantees valid pointers over `sr..ctx.sr_hi` and cells `c2_start..`.
+    // SAFETY: caller guarantees valid pointers over `sr..sr_hi` and cells `c2_start..`.
     unsafe {
+        let s0 = ctx.s0;
+        let ld = ctx.ld;
+        let co_s0 = ctx.co_ptr.add(s0);
+        let kinds_s0 = ctx.kinds_ptr.add(s0);
         let pk_ptr = ctx.pk_ptr;
         let c1_ptr = ctx.c1_ptr;
         let y_all_ptr = ctx.y_all_ptr;
         let x_all_ptr = ctx.x_all_ptr;
+        let n1_next_p = ctx.n1_next_p;
+        let inv_n1_next_p = ctx.inv_n1_next_p;
         let b1_next_p = ctx.b1_next_p;
         let acc1_ptr = ctx.acc1_ptr;
+        let cbuf_p = ctx.cbuf_p;
         let p3_acc = ctx.p3_acc;
-        let sr_hi = ctx.sr_hi;
         let mut sw = *sw_loc;
         let mut wsum_loc = stats_4[0];
         let mut b1sq_loc = stats_4[1];
@@ -28256,7 +28270,6 @@ unsafe fn coupled_pass3_tail_avx2<const FUSE: bool, const ALL_ID10: bool, const 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn coupled_pass3_nb2_r2_id10_avx2<
     const DO_PREFETCH: bool,
     const FUSE: bool,
@@ -28264,58 +28277,36 @@ unsafe fn coupled_pass3_nb2_r2_id10_avx2<
     const CONTIG10: bool,
     const USE_C16: bool,
 >(
-    s2: usize,
-    s_hi: usize,
-    mut c2_start: usize,
-    s0: usize,
-    ncells: usize,
-    ld: usize,
-    mut ncol: usize,
-    co_ptr: *const u32,
-    kinds_ptr: *const u8,
-    pk_ptr: *const u32,
-    c1_ptr: *const u16,
-    contig_bits_ptr: *const u64,
-    mut w_p: *const f64,
-    y_all_ptr: *const f64,
-    x_all_ptr: *const f64,
-    n1_next_p: *mut f64,
-    inv_n1_next_p: *mut f64,
-    b1_next_p: *mut f64,
-    acc1_ptr: *mut f64,
-    cbuf_p: *mut f64,
-    p3_acc: *mut Pass3Id10Acc,
-    stats: &mut FusedTaskStats,
-    gx0: &mut f64,
-    sxx0: &mut f64,
-) -> (usize, usize, usize) {
+    ctx: &Pass3TileCtx,
+    run: &mut Pass3Run,
+) {
     use std::arch::x86_64::*;
 
-    // SAFETY: caller guarantees `s0 <= s2 <= s_hi <= seg_end <= st.g1`, valid pointers for `s2..s_hi` and cells `c2_start..`,
-    // `c1_ptr` valid for `ncells` when `USE_C16`, aligned `p3_acc` (`Pass3Id10Acc`), and `cbuf_p` with `ms >= 10` and stride `ld` when `FUSE`.
+    // SAFETY: caller guarantees `ctx.s0 <= run.s2 <= run.s_hi <= seg_end <= st.g1`, valid pointers for
+    // `run.s2..run.s_hi` and cells `run.c2_start..`, `c1_ptr` valid for `ncells` when `USE_C16`,
+    // aligned `p3_acc` (`Pass3Id10Acc`), and `cbuf_p` with `ms >= 10` and stride `ld` when `FUSE`.
     unsafe {
-        let co_s0 = co_ptr.add(s0);
-        let kinds_s0 = kinds_ptr.add(s0);
+        let s0 = ctx.s0;
+        let ld = ctx.ld;
+        let co_s0 = ctx.co_ptr.add(s0);
+        let kinds_s0 = ctx.kinds_ptr.add(s0);
+        let pk_ptr = ctx.pk_ptr;
+        let contig_bits_ptr = ctx.contig_bits_ptr;
+        let n1_next_p = ctx.n1_next_p;
+        let inv_n1_next_p = ctx.inv_n1_next_p;
+        let cbuf_p = ctx.cbuf_p;
         let id_c0_8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         let mask_ff_8 = _mm256_set1_epi32(0xff);
-        let vone4 = _mm256_set1_pd(1.0);
-        let vzero4 = _mm256_setzero_pd();
-        let mut sr = s2 - s0;
-        let sr_hi = s_hi - s0;
-        let mut sw_loc = stats.sw;
-        let mut stats_4 = Align32([stats.wsum, stats.b1sq, *gx0, *sxx0]);
-        let seg_ctx = Pass3SegCtx {
-            pk_ptr,
-            c1_ptr,
-            y_all_ptr,
-            x_all_ptr,
-            b1_next_p,
-            acc1_ptr,
-            p3_acc,
-            ncells,
-            sr_hi,
-        };
+        let mut sr = run.s2 - s0;
+        let sr_hi = run.s_hi - s0;
+        let mut c2_start = run.c2_start;
+        let mut ncol = run.ncol;
+        let mut w_p = run.w_p;
+        let mut sw_loc = run.sw;
         const DISTINCT4: u32 = u32::from_ne_bytes([crate::structure::SEG_C1_DISTINCT; 4]);
+        const BATCH_SEGS: usize = 32;
+        let mut inv_buf = std::mem::MaybeUninit::<Align32<BATCH_SEGS>>::uninit();
+        let inv_ptr = inv_buf.as_mut_ptr().cast::<f64>();
 
         macro_rules! sum10_avx2 {
             ($v0:expr, $v1:expr, $v2:expr) => {{
@@ -28327,126 +28318,162 @@ unsafe fn coupled_pass3_nb2_r2_id10_avx2<
         }
 
         while sr + 4 <= sr_hi && (!FUSE || ncol + 4 <= ld) {
-            if !ALL_ID10
-                && (*co_s0.add(sr + 1) as usize != c2_start + 10
-                    || *co_s0.add(sr + 2) as usize != c2_start + 20
-                    || *co_s0.add(sr + 3) as usize != c2_start + 30
-                    || *co_s0.add(sr + 4) as usize != c2_start + 40)
-            {
-                break;
-            }
-            if kinds_s0.add(sr).cast::<u32>().read_unaligned() != DISTINCT4 {
-                break;
-            }
-            if !ALL_ID10 && !is_id10x4_avx2(pk_ptr.add(c2_start), id_c0_8, mask_ff_8) {
-                break;
-            }
-
-            macro_rules! sum_w10_avx2 {
-                ($k:expr) => {{
-                    let w_k = w_p.add($k * 10);
-                    let n1_k = sum10_avx2!(_mm256_loadu_pd(w_k), _mm256_loadu_pd(w_k.add(4)), _mm_loadu_pd(w_k.add(8)));
-                    sw_loc += n1_k;
-                    n1_k
-                }};
-            }
-            let n1_0 = sum_w10_avx2!(0);
-            let n1_1 = sum_w10_avx2!(1);
-            let n1_2 = sum_w10_avx2!(2);
-            let n1_3 = sum_w10_avx2!(3);
-            let vn1 = _mm256_set_pd(n1_3, n1_2, n1_1, n1_0);
-            let vinv = _mm256_div_pd(vone4, vn1);
-            let gt_mask = _mm256_cmp_pd::<_CMP_GT_OQ>(vn1, vzero4);
-            let vinv_safe = _mm256_and_pd(vinv, gt_mask);
-            _mm256_storeu_pd(n1_next_p.add(sr), vn1);
-            _mm256_storeu_pd(inv_n1_next_p.add(sr), vinv_safe);
-            let mut inv_arr = Align32([0.0f64; 4]);
-            _mm256_store_pd(inv_arr.0.as_mut_ptr(), vinv);
-
-            if FUSE {
-                let vf = _mm256_sqrt_pd(vinv);
-                let vf0 = _mm256_permute4x64_pd::<0x00>(vf);
-                let vf1 = _mm256_permute4x64_pd::<0x55>(vf);
-                let vf2 = _mm256_permute4x64_pd::<0xaa>(vf);
-                let vf3 = _mm256_permute4x64_pd::<0xff>(vf);
-                for &off in &[0usize, 4usize] {
-                    let c0 = _mm256_mul_pd(_mm256_loadu_pd(w_p.add(off)), vf0);
-                    let c1 = _mm256_mul_pd(_mm256_loadu_pd(w_p.add(10 + off)), vf1);
-                    let c2 = _mm256_mul_pd(_mm256_loadu_pd(w_p.add(20 + off)), vf2);
-                    let c3 = _mm256_mul_pd(_mm256_loadu_pd(w_p.add(30 + off)), vf3);
-                    let t0 = _mm256_unpacklo_pd(c0, c1);
-                    let t1 = _mm256_unpackhi_pd(c0, c1);
-                    let t2 = _mm256_unpacklo_pd(c2, c3);
-                    let t3 = _mm256_unpackhi_pd(c2, c3);
-                    _mm256_storeu_pd(cbuf_p.add(off * ld + ncol), _mm256_permute2f128_pd::<0x20>(t0, t2));
-                    _mm256_storeu_pd(cbuf_p.add((off + 1) * ld + ncol), _mm256_permute2f128_pd::<0x20>(t1, t3));
-                    _mm256_storeu_pd(cbuf_p.add((off + 2) * ld + ncol), _mm256_permute2f128_pd::<0x31>(t0, t2));
-                    _mm256_storeu_pd(cbuf_p.add((off + 3) * ld + ncol), _mm256_permute2f128_pd::<0x31>(t1, t3));
+            let max_by_sr = (sr_hi - sr) & !3;
+            let max_b = if FUSE {
+                max_by_sr.min((ld - ncol) & !3).min(BATCH_SEGS)
+            } else {
+                max_by_sr.min(BATCH_SEGS)
+            };
+            let vone4 = _mm256_set1_pd(1.0);
+            let vzero4 = _mm256_setzero_pd();
+            let mut n_b = 0usize;
+            while n_b < max_b {
+                let sr_q = sr + n_b;
+                let c2_q = c2_start + n_b * 10;
+                if !ALL_ID10
+                    && (*co_s0.add(sr_q + 1) as usize != c2_q + 10
+                        || *co_s0.add(sr_q + 2) as usize != c2_q + 20
+                        || *co_s0.add(sr_q + 3) as usize != c2_q + 30
+                        || *co_s0.add(sr_q + 4) as usize != c2_q + 40)
+                {
+                    break;
                 }
-                let q0 = _mm_mul_pd(_mm_loadu_pd(w_p.add(8)), _mm256_castpd256_pd128(vf0));
-                let q1 = _mm_mul_pd(_mm_loadu_pd(w_p.add(18)), _mm256_castpd256_pd128(vf1));
-                let q2 = _mm_mul_pd(_mm_loadu_pd(w_p.add(28)), _mm256_castpd256_pd128(vf2));
-                let q3 = _mm_mul_pd(_mm_loadu_pd(w_p.add(38)), _mm256_castpd256_pd128(vf3));
-                _mm256_storeu_pd(cbuf_p.add(8 * ld + ncol), _mm256_set_m128d(_mm_unpacklo_pd(q2, q3), _mm_unpacklo_pd(q0, q1)));
-                _mm256_storeu_pd(cbuf_p.add(9 * ld + ncol), _mm256_set_m128d(_mm_unpackhi_pd(q2, q3), _mm_unpackhi_pd(q0, q1)));
-                ncol += 4;
+                if kinds_s0.add(sr_q).cast::<u32>().read_unaligned() != DISTINCT4 {
+                    break;
+                }
+                if !ALL_ID10 && !is_id10x4_avx2(pk_ptr.add(c2_q), id_c0_8, mask_ff_8) {
+                    break;
+                }
+
+                let wp_q = w_p.add(n_b * 10);
+                macro_rules! sum_w10_avx2 {
+                    ($k:expr) => {{
+                        let w_k = wp_q.add($k * 10);
+                        let n1_k = sum10_avx2!(_mm256_loadu_pd(w_k), _mm256_loadu_pd(w_k.add(4)), _mm_loadu_pd(w_k.add(8)));
+                        sw_loc += n1_k;
+                        n1_k
+                    }};
+                }
+                let n1_0 = sum_w10_avx2!(0);
+                let n1_1 = sum_w10_avx2!(1);
+                let n1_2 = sum_w10_avx2!(2);
+                let n1_3 = sum_w10_avx2!(3);
+                let vn1 = _mm256_set_pd(n1_3, n1_2, n1_1, n1_0);
+                let vinv = _mm256_div_pd(vone4, vn1);
+                let gt_mask = _mm256_cmp_pd::<_CMP_GT_OQ>(vn1, vzero4);
+                let vinv_safe = _mm256_and_pd(vinv, gt_mask);
+                _mm256_storeu_pd(n1_next_p.add(sr_q), vn1);
+                _mm256_storeu_pd(inv_n1_next_p.add(sr_q), vinv_safe);
+                _mm256_store_pd(inv_ptr.add(n_b), vinv);
+
+                if FUSE {
+                    let nc_q = ncol + n_b;
+                    let vf = _mm256_sqrt_pd(vinv);
+                    let vf0 = _mm256_permute4x64_pd::<0x00>(vf);
+                    let vf1 = _mm256_permute4x64_pd::<0x55>(vf);
+                    let vf2 = _mm256_permute4x64_pd::<0xaa>(vf);
+                    let vf3 = _mm256_permute4x64_pd::<0xff>(vf);
+                    for &off in &[0usize, 4usize] {
+                        let c0 = _mm256_mul_pd(_mm256_loadu_pd(wp_q.add(off)), vf0);
+                        let c1 = _mm256_mul_pd(_mm256_loadu_pd(wp_q.add(10 + off)), vf1);
+                        let c2 = _mm256_mul_pd(_mm256_loadu_pd(wp_q.add(20 + off)), vf2);
+                        let c3 = _mm256_mul_pd(_mm256_loadu_pd(wp_q.add(30 + off)), vf3);
+                        let t0 = _mm256_unpacklo_pd(c0, c1);
+                        let t1 = _mm256_unpackhi_pd(c0, c1);
+                        let t2 = _mm256_unpacklo_pd(c2, c3);
+                        let t3 = _mm256_unpackhi_pd(c2, c3);
+                        _mm256_storeu_pd(cbuf_p.add(off * ld + nc_q), _mm256_permute2f128_pd::<0x20>(t0, t2));
+                        _mm256_storeu_pd(cbuf_p.add((off + 1) * ld + nc_q), _mm256_permute2f128_pd::<0x20>(t1, t3));
+                        _mm256_storeu_pd(cbuf_p.add((off + 2) * ld + nc_q), _mm256_permute2f128_pd::<0x31>(t0, t2));
+                        _mm256_storeu_pd(cbuf_p.add((off + 3) * ld + nc_q), _mm256_permute2f128_pd::<0x31>(t1, t3));
+                    }
+                    let q0 = _mm_mul_pd(_mm_loadu_pd(wp_q.add(8)), _mm256_castpd256_pd128(vf0));
+                    let q1 = _mm_mul_pd(_mm_loadu_pd(wp_q.add(18)), _mm256_castpd256_pd128(vf1));
+                    let q2 = _mm_mul_pd(_mm_loadu_pd(wp_q.add(28)), _mm256_castpd256_pd128(vf2));
+                    let q3 = _mm_mul_pd(_mm_loadu_pd(wp_q.add(38)), _mm256_castpd256_pd128(vf3));
+                    _mm256_storeu_pd(cbuf_p.add(8 * ld + nc_q), _mm256_set_m128d(_mm_unpacklo_pd(q2, q3), _mm_unpacklo_pd(q0, q1)));
+                    _mm256_storeu_pd(cbuf_p.add(9 * ld + nc_q), _mm256_set_m128d(_mm_unpackhi_pd(q2, q3), _mm_unpackhi_pd(q0, q1)));
+                }
+                n_b += 4;
+            }
+            if n_b == 0 {
+                break;
             }
 
-            let all4_c10 = if CONTIG10 {
+            if CONTIG10 {
                 let s_idx = s0 + sr;
                 let wi = s_idx >> 6;
                 let bit = s_idx & 63;
                 let w0 = *contig_bits_ptr.add(wi);
-                let mask4 = if bit <= 60 {
-                    (w0 >> bit) & 0xf
+                let mask_n = (1u64 << n_b) - 1;
+                let bits_n = if bit + n_b <= 64 {
+                    (w0 >> bit) & mask_n
                 } else {
-                    let w1 = *contig_bits_ptr.add(wi + 1);
-                    ((w0 >> bit) | (w1 << (64 - bit))) & 0xf
+                    ((w0 >> bit) | (*contig_bits_ptr.add(wi + 1) << (64 - bit))) & mask_n
                 };
-                mask4 == 0xf
+                if bits_n == mask_n {
+                    coupled_pass3_segs_avx2::<DO_PREFETCH, true, USE_C16>(ctx, sr, c2_start, w_p, inv_ptr, n_b, &mut run.stats_4);
+                } else if bits_n == 0 {
+                    coupled_pass3_segs_avx2::<DO_PREFETCH, false, USE_C16>(ctx, sr, c2_start, w_p, inv_ptr, n_b, &mut run.stats_4);
+                } else {
+                    let mut off = 0usize;
+                    while off < n_b {
+                        let is_c10 = ((bits_n >> off) & 1) != 0;
+                        let mut end = off + 1;
+                        while end < n_b && (((bits_n >> end) & 1) != 0) == is_c10 {
+                            end += 1;
+                        }
+                        let run_len = end - off;
+                        if is_c10 {
+                            coupled_pass3_segs_avx2::<DO_PREFETCH, true, USE_C16>(
+                                ctx, sr + off, c2_start + off * 10, w_p.add(off * 10), inv_ptr.add(off), run_len, &mut run.stats_4,
+                            );
+                        } else {
+                            coupled_pass3_segs_avx2::<DO_PREFETCH, false, USE_C16>(
+                                ctx, sr + off, c2_start + off * 10, w_p.add(off * 10), inv_ptr.add(off), run_len, &mut run.stats_4,
+                            );
+                        }
+                        off = end;
+                    }
+                }
             } else {
-                false
-            };
-            if CONTIG10 && all4_c10 {
-                coupled_pass3_seg4_avx2::<DO_PREFETCH, ALL_ID10, true, USE_C16>(&seg_ctx, sr, c2_start, w_p, &inv_arr.0, &mut stats_4.0);
-            } else {
-                coupled_pass3_seg4_avx2::<DO_PREFETCH, ALL_ID10, false, USE_C16>(&seg_ctx, sr, c2_start, w_p, &inv_arr.0, &mut stats_4.0);
+                coupled_pass3_segs_avx2::<DO_PREFETCH, false, USE_C16>(ctx, sr, c2_start, w_p, inv_ptr, n_b, &mut run.stats_4);
             }
-            sr += 4;
-            c2_start += 40;
-            w_p = w_p.add(40);
-            if FUSE && ncol == ld {
+
+            sr += n_b;
+            c2_start += n_b * 10;
+            w_p = w_p.add(n_b * 10);
+            if FUSE {
+                ncol += n_b;
+                if ncol == ld {
+                    break;
+                }
+            }
+            if n_b < max_b {
                 break;
             }
         }
 
         if sr < sr_hi && (!FUSE || ncol < ld) {
             let (sr_n, c2_n, ncol_n) = coupled_pass3_tail_avx2::<FUSE, ALL_ID10, USE_C16>(
-                &seg_ctx,
+                ctx,
                 sr,
+                sr_hi,
                 c2_start,
                 w_p,
-                ld,
                 ncol,
-                co_s0,
-                kinds_s0,
-                n1_next_p,
-                inv_n1_next_p,
-                cbuf_p,
                 &mut sw_loc,
-                &mut stats_4.0,
+                &mut run.stats_4,
             );
             sr = sr_n;
             c2_start = c2_n;
             ncol = ncol_n;
         }
 
-        stats.sw = sw_loc;
-        stats.wsum = stats_4.0[0];
-        stats.b1sq = stats_4.0[1];
-        *gx0 = stats_4.0[2];
-        *sxx0 = stats_4.0[3];
-        (s0 + sr, c2_start, ncol)
+        run.sw = sw_loc;
+        run.s2 = s0 + sr;
+        run.c2_start = c2_start;
+        run.ncol = ncol;
     }
 }
 
@@ -28652,6 +28679,34 @@ unsafe fn coupled_step_and_next_nb2_s1_r2_avx2<const FIT_VALID: bool, const PACK
     let mut eta_tile = Align32([0.0f64; 512]);
     let mut mu_tile = Align32([0.0f64; 512]);
     let mut tile_in_buf = stream_eta;
+    let save_dg1 = !d_gamma_1.is_empty();
+    let all_id10 = fast_ms10 && st.all_id10_nb2();
+    let c1_u16 = if all_id10 { st.c1_id10_u16_cached().filter(|sl| sl.len() >= ncells) } else { None };
+    let c1_p = c1_u16.map_or(std::ptr::null(), |sl| sl.as_ptr());
+    let use_c16 = !c1_p.is_null();
+    let contig_ptr = seg_contig10.map_or(std::ptr::null(), |b| b.as_ptr());
+    let use_c10 = all_id10 && !contig_ptr.is_null();
+    let c10_p = if use_c10 { contig_ptr } else { std::ptr::null() };
+    let dg1_pass1_ptr = if save_dg1 { d_gamma_1.as_mut_ptr() } else { std::ptr::null_mut() };
+    let p1_ctx = Pass1Id10Ctx {
+        seg_end,
+        row0,
+        s0,
+        ncells,
+        co_ptr: seg_off.as_ptr(),
+        pk_ptr,
+        c1_ptr: c1_p,
+        contig_bits_ptr: c10_p,
+        cw_all_ptr,
+        x_all_ptr,
+        ep_all_ptr,
+        b1_ptr,
+        inv_n1_ptr,
+        g0_ptr,
+        g1_ptr,
+        d_gamma_1_ptr: dg1_pass1_ptr,
+        b0,
+    };
 
     let mut s = s0;
     while s < seg_end {
@@ -28661,34 +28716,7 @@ unsafe fn coupled_step_and_next_nb2_s1_r2_avx2<const FIT_VALID: bool, const PACK
                 let eout_rel_ptr = unsafe {
                     if tile_in_buf { eta_tile.0.as_mut_ptr() } else { eout_base_ptr.add(tile_start) }
                 };
-                let save_dg1 = !d_gamma_1.is_empty();
-                let all_id10 = st.all_id10_nb2();
-                let c1_u16 = if all_id10 { st.c1_id10_u16_cached().filter(|sl| sl.len() >= ncells) } else { None };
-                let c1_p = c1_u16.map_or(std::ptr::null(), |sl| sl.as_ptr());
-                let use_c16 = !c1_p.is_null();
-                let contig_ptr = seg_contig10.map_or(std::ptr::null(), |b| b.as_ptr());
-                let use_c10 = all_id10 && !contig_ptr.is_null();
-                let dg1_pass1_ptr = if save_dg1 { d_gamma_1.as_mut_ptr() } else { std::ptr::null_mut() };
                 let (ns, nseg_c) = unsafe {
-                    let p1_ctx = Pass1Id10Ctx {
-                        seg_end,
-                        row0,
-                        s0,
-                        ncells,
-                        co_ptr: seg_off.as_ptr(),
-                        pk_ptr,
-                        c1_ptr: c1_p,
-                        contig_bits_ptr: if use_c10 { contig_ptr } else { std::ptr::null() },
-                        cw_all_ptr,
-                        x_all_ptr,
-                        ep_all_ptr,
-                        b1_ptr,
-                        inv_n1_ptr,
-                        g0_ptr,
-                        g1_ptr,
-                        d_gamma_1_ptr: dg1_pass1_ptr,
-                        b0,
-                    };
                     macro_rules! call_p1 {
                         ($dp:expr, $sd:expr, $ai:expr, $c10:expr, $u16:expr) => {
                             coupled_pass1_nb2_r2_id10_avx2::<FIT_VALID, $dp, $sd, $ai, $c10, $u16>(
@@ -28921,7 +28949,8 @@ unsafe fn coupled_step_and_next_nb2_s1_r2_avx2<const FIT_VALID: bool, const PACK
                 stats.ok = false;
                 ok_fused = false;
             } else {
-                let mut c2_start = seg_off[seg_tile_start] as usize;
+                let mut c2_start = row0 + tile_start;
+                debug_assert_eq!(c2_start, seg_off[seg_tile_start] as usize);
                 let mut s2 = seg_tile_start;
                 let s_tile_end = s;
                 let mu_all_ptr = mu_out.as_ptr();
@@ -28938,38 +28967,59 @@ unsafe fn coupled_step_and_next_nb2_s1_r2_avx2<const FIT_VALID: bool, const PACK
                                     mu_all_ptr.add(c2_start - row0)
                                 }
                             };
-                            let all_id10 = st.all_id10_nb2();
-                            let c1_u16 = if all_id10 { st.c1_id10_u16_cached().filter(|sl| sl.len() >= ncells) } else { None };
-                            let c1_p = c1_u16.map_or(std::ptr::null(), |sl| sl.as_ptr());
-                            let use_c16 = !c1_p.is_null();
-                            let contig_ptr = seg_contig10.map_or(std::ptr::null(), |b| b.as_ptr());
-                            let use_c10 = all_id10 && !contig_ptr.is_null();
-                            let c10_p = if use_c10 { contig_ptr } else { std::ptr::null() };
                             let cbuf_p = if fuse { buf.cbuf.as_mut_ptr() } else { std::ptr::null_mut() };
                             // SAFETY: bounds and alignment verified above.
                             let (ns2, nc2_start, nncol) = unsafe {
-                                let p3_acc_ptr = &mut p3_acc as *mut Pass3Id10Acc;
+                                let p3_ctx = Pass3TileCtx {
+                                    s0,
+                                    ncells,
+                                    ld,
+                                    co_ptr: seg_off.as_ptr(),
+                                    kinds_ptr: kinds.as_ptr(),
+                                    pk_ptr,
+                                    c1_ptr: c1_p,
+                                    contig_bits_ptr: c10_p,
+                                    y_all_ptr,
+                                    x_all_ptr,
+                                    n1_next_p: n1_next.as_mut_ptr(),
+                                    inv_n1_next_p: inv_n1_next.as_mut_ptr(),
+                                    b1_next_p: b1_next.as_mut_ptr(),
+                                    acc1_ptr,
+                                    cbuf_p,
+                                    p3_acc: &mut p3_acc as *mut Pass3Id10Acc,
+                                };
+                                let mut p3_run = Pass3Run {
+                                    stats_4: [stats.wsum, stats.b1sq, gx0, sxx0],
+                                    sw: stats.sw,
+                                    s2,
+                                    s_hi: s_tile_end,
+                                    c2_start,
+                                    ncol,
+                                    w_p: w_cur_ptr,
+                                };
                                 macro_rules! call_p3 {
-                                    ($fs:expr, $ai:expr, $c10:expr, $u16:expr, $cb:expr, $c1p:expr) => {
-                                        coupled_pass3_nb2_r2_id10_avx2::<DO_PREFETCH, $fs, $ai, $c10, $u16>(
-                                            s2, s_tile_end, c2_start, s0, ncells, ld, ncol, seg_off.as_ptr(), kinds.as_ptr(), pk_ptr, $c1p, c10_p,
-                                            w_cur_ptr, y_all_ptr, x_all_ptr, n1_next.as_mut_ptr(), inv_n1_next.as_mut_ptr(),
-                                            b1_next.as_mut_ptr(), acc1_ptr, $cb, p3_acc_ptr, &mut stats, &mut gx0, &mut sxx0,
-                                        )
+                                    ($fs:expr, $ai:expr, $c10:expr, $u16:expr) => {
+                                        coupled_pass3_nb2_r2_id10_avx2::<DO_PREFETCH, $fs, $ai, $c10, $u16>(&p3_ctx, &mut p3_run)
                                     };
                                 }
                                 match (fuse, all_id10, use_c10, use_c16) {
-                                    (true, true, true, true) => call_p3!(true, true, true, true, cbuf_p, c1_p),
-                                    (true, true, true, false) => call_p3!(true, true, true, false, cbuf_p, std::ptr::null()),
-                                    (true, true, false, true) => call_p3!(true, true, false, true, cbuf_p, c1_p),
-                                    (true, true, false, false) => call_p3!(true, true, false, false, cbuf_p, std::ptr::null()),
-                                    (true, false, _, _) => call_p3!(true, false, false, false, cbuf_p, std::ptr::null()),
-                                    (false, true, true, true) => call_p3!(false, true, true, true, std::ptr::null_mut(), c1_p),
-                                    (false, true, true, false) => call_p3!(false, true, true, false, std::ptr::null_mut(), std::ptr::null()),
-                                    (false, true, false, true) => call_p3!(false, true, false, true, std::ptr::null_mut(), c1_p),
-                                    (false, true, false, false) => call_p3!(false, true, false, false, std::ptr::null_mut(), std::ptr::null()),
-                                    (false, false, _, _) => call_p3!(false, false, false, false, std::ptr::null_mut(), std::ptr::null()),
+                                    (true, true, true, true) => call_p3!(true, true, true, true),
+                                    (true, true, true, false) => call_p3!(true, true, true, false),
+                                    (true, true, false, true) => call_p3!(true, true, false, true),
+                                    (true, true, false, false) => call_p3!(true, true, false, false),
+                                    (true, false, _, _) => call_p3!(true, false, false, false),
+                                    (false, true, true, true) => call_p3!(false, true, true, true),
+                                    (false, true, true, false) => call_p3!(false, true, true, false),
+                                    (false, true, false, true) => call_p3!(false, true, false, true),
+                                    (false, true, false, false) => call_p3!(false, true, false, false),
+                                    (false, false, _, _) => call_p3!(false, false, false, false),
                                 }
+                                stats.sw = p3_run.sw;
+                                stats.wsum = p3_run.stats_4[0];
+                                stats.b1sq = p3_run.stats_4[1];
+                                gx0 = p3_run.stats_4[2];
+                                sxx0 = p3_run.stats_4[3];
+                                (p3_run.s2, p3_run.c2_start, p3_run.ncol)
                             };
                             if ns2 > s2_prev {
                                 a0_regs_dirty = true;
@@ -32244,108 +32294,44 @@ unsafe fn sinkhorn_div_ln_avx2(sy1_ptr: *const f64, sm_ptr: *const f64, a1_out: 
 }
 
 #[cfg(target_arch = "x86_64")]
-fn ylny_lut_1024() -> &'static [f64; 1024] {
-    static LUT: std::sync::OnceLock<Box<[f64; 1024]>> = std::sync::OnceLock::new();
-    LUT.get_or_init(|| {
-        let mut t = vec![0.0f64; 1024].into_boxed_slice();
-        for k in 2..1024usize {
-            let kf = k as f64;
-            t[k] = kf * kf.ln();
-        }
-        t.try_into().expect("exact 1024 length")
-    })
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[cold]
-#[inline(never)]
-unsafe fn sinkhorn_sum_ylny_flush_avx2(buf: *const f64, cnt: usize) -> f64 {
-    use std::arch::x86_64::*;
-
-    // SAFETY: caller guarantees `buf` holds `cnt` strictly positive `f64`s and AVX2+FMA verified.
-    unsafe {
-        let mut acc = _mm256_setzero_pd();
-        let mut i = 0usize;
-        while i + 4 <= cnt {
-            let yv = _mm256_loadu_pd(buf.add(i));
-            acc = _mm256_add_pd(acc, _mm256_mul_pd(yv, crate::glm::family::ln_pd_avx2(yv)));
-            i += 4;
-        }
-        let s2 = _mm_add_pd(_mm256_castpd256_pd128(acc), _mm256_extractf128_pd::<1>(acc));
-        let mut s = _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2));
-        while i < cnt {
-            let yi = *buf.add(i);
-            s += yi * yi.ln();
-            i += 1;
-        }
-        s
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline(never)]
 unsafe fn sinkhorn_sum_ylny_avx2(y_p: *const f64, len: usize) -> f64 {
     use std::arch::x86_64::*;
 
     // SAFETY: caller guarantees `y_p` covers `len` doubles and AVX2+FMA verified.
+    // Branchless paired 2x4 `ln_pd_avx2_x2` handles both scaled continuous `y` (where all
+    // positive values are non-integers) and integer counts with zero LUT/L1d footprint and zero
+    // branch mispredictions.
     unsafe {
         let vzero = _mm256_setzero_pd();
-        let v1023 = _mm256_set1_pd(1023.0);
-        let lut = ylny_lut_1024().as_ptr();
-        let mut s0 = 0.0f64;
-        let mut s1 = 0.0f64;
-        let mut s2 = 0.0f64;
-        let mut s3 = 0.0f64;
-        let mut obuf = [0.0f64; 64];
-        let mut on = 0usize;
+        let vone = _mm256_set1_pd(1.0);
+        let mut acc0 = _mm256_setzero_pd();
+        let mut acc1 = _mm256_setzero_pd();
         let mut i = 0usize;
         while i + 8 <= len {
             let y0 = _mm256_loadu_pd(y_p.add(i));
             let y1 = _mm256_loadu_pd(y_p.add(i + 4));
-            let r0 = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(y0);
-            let r1 = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(y1);
-            let ok0 = _mm256_and_pd(
-                _mm256_cmp_pd::<_CMP_EQ_OQ>(y0, r0),
-                _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(y0, vzero), _mm256_cmp_pd::<_CMP_LE_OQ>(y0, v1023)),
-            );
-            let ok1 = _mm256_and_pd(
-                _mm256_cmp_pd::<_CMP_EQ_OQ>(y1, r1),
-                _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(y1, vzero), _mm256_cmp_pd::<_CMP_LE_OQ>(y1, v1023)),
-            );
-            let idx0 = _mm256_cvttpd_epi32(_mm256_and_pd(y0, ok0));
-            let idx1 = _mm256_cvttpd_epi32(_mm256_and_pd(y1, ok1));
-            let a0 = _mm_cvtsi128_si64(idx0) as u64;
-            let a1 = _mm_extract_epi64::<1>(idx0) as u64;
-            let b0 = _mm_cvtsi128_si64(idx1) as u64;
-            let b1 = _mm_extract_epi64::<1>(idx1) as u64;
-            s0 += *lut.add((a0 as u32) as usize) + *lut.add((b0 as u32) as usize);
-            s1 += *lut.add((a0 >> 32) as usize) + *lut.add((b0 >> 32) as usize);
-            s2 += *lut.add((a1 as u32) as usize) + *lut.add((b1 as u32) as usize);
-            s3 += *lut.add((a1 >> 32) as usize) + *lut.add((b1 >> 32) as usize);
-            let mut bad = ((_mm256_movemask_pd(ok0) | (_mm256_movemask_pd(ok1) << 4)) as u32) ^ 0xFF;
-            if bad != 0 {
-                while bad != 0 {
-                    let bit = bad.trailing_zeros() as usize;
-                    bad &= bad - 1;
-                    let v = *y_p.add(i + bit);
-                    if v > 0.0 {
-                        *obuf.as_mut_ptr().add(on) = v;
-                        on += 1;
-                    }
-                }
-                if on >= 56 {
-                    s0 += sinkhorn_sum_ylny_flush_avx2(obuf.as_ptr(), on);
-                    on = 0;
-                }
-            }
+            let gt0 = _mm256_cmp_pd::<_CMP_GT_OQ>(y0, vzero);
+            let gt1 = _mm256_cmp_pd::<_CMP_GT_OQ>(y1, vzero);
+            let arg0 = _mm256_blendv_pd(vone, y0, gt0);
+            let arg1 = _mm256_blendv_pd(vone, y1, gt1);
+            let (l0, l1) = crate::glm::family::ln_pd_avx2_x2(arg0, arg1);
+            acc0 = _mm256_fmadd_pd(_mm256_and_pd(y0, gt0), l0, acc0);
+            acc1 = _mm256_fmadd_pd(_mm256_and_pd(y1, gt1), l1, acc1);
             i += 8;
         }
-        if on != 0 {
-            s0 += sinkhorn_sum_ylny_flush_avx2(obuf.as_ptr(), on);
+        while i + 4 <= len {
+            let y0 = _mm256_loadu_pd(y_p.add(i));
+            let gt0 = _mm256_cmp_pd::<_CMP_GT_OQ>(y0, vzero);
+            let arg0 = _mm256_blendv_pd(vone, y0, gt0);
+            let l0 = crate::glm::family::ln_pd_avx2(arg0);
+            acc0 = _mm256_fmadd_pd(_mm256_and_pd(y0, gt0), l0, acc0);
+            i += 4;
         }
-        let mut csum = (s0 + s1) + (s2 + s3);
+        let acc = _mm256_add_pd(acc0, acc1);
+        let s2 = _mm_add_pd(_mm256_castpd256_pd128(acc), _mm256_extractf128_pd::<1>(acc));
+        let mut csum = _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2));
         while i < len {
             let yi = *y_p.add(i);
             if yi > 0.0 {
@@ -32787,10 +32773,7 @@ unsafe fn sinkhorn_p1_k1_id10_avx512(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn sinkhorn_p1_k1_id10_avx2<const USE_C16: bool>(
+struct SinkhornP1Ctx {
     s0: usize,
     n_segs: usize,
     ncells: usize,
@@ -32798,6 +32781,7 @@ unsafe fn sinkhorn_p1_k1_id10_avx2<const USE_C16: bool>(
     co_ptr: *const u32,
     pk_ptr: *const u32,
     c1_ptr: *const u16,
+    contig_bits_ptr: *const u64,
     kinds_ptr: *const u8,
     y_all_ptr: *const f64,
     x_all_ptr: *const f64,
@@ -32808,6 +32792,100 @@ unsafe fn sinkhorn_p1_k1_id10_avx2<const USE_C16: bool>(
     acc_gx0: *mut f64,
     acc_sxx0: *mut f64,
     acc_syx0: *mut f64,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[cold]
+#[inline(never)]
+unsafe fn sinkhorn_p1_k1_cold_seg_avx2<const USE_C16: bool>(
+    ctx: &SinkhornP1Ctx,
+    idx: usize,
+    c_start: usize,
+    c_end: usize,
+    is_same: bool,
+    max_abs_x: &mut f64,
+    all_sy1_pos: &mut bool,
+    any_x_nonfinite: &mut bool,
+    gx0: &mut f64,
+    sxx0: &mut f64,
+    syx_tot0: &mut f64,
+) {
+    // SAFETY: caller guarantees valid segment bounds `c_start..c_end <= ctx.ncells`.
+    unsafe {
+        let nc = c_end - c_start;
+        let pk_ptr = ctx.pk_ptr;
+        let c1_ptr = ctx.c1_ptr;
+        let y_all_ptr = ctx.y_all_ptr;
+        let x_all_ptr = ctx.x_all_ptr;
+        let acc_sy0_ptr = ctx.acc_sy0_ptr;
+        let acc_sm0_ptr = ctx.acc_sm0_ptr;
+        let acc_last_pairs_ptr = ctx.acc_last_pairs_ptr;
+        let mut sy = 0.0f64;
+        for c in c_start..c_end {
+            sy += *y_all_ptr.add(c);
+        }
+        *ctx.sy1_t_ptr.add(idx) = sy;
+        if nc > 0 {
+            if !(sy > 0.0 && sy.is_finite()) {
+                *all_sy1_pos = false;
+            }
+            let a1 = sy / (nc as f64);
+            if is_same {
+                let c1 = if USE_C16 { *c1_ptr.add(c_start) as usize } else { (*pk_ptr.add(c_start) as usize) >> 8 };
+                for c in c_start..c_end {
+                    let c0 = if USE_C16 { c - c_start } else { (*pk_ptr.add(c) as usize) & 0xff };
+                    *acc_sy0_ptr.add(c0) += *y_all_ptr.add(c);
+                    *acc_sm0_ptr.add(c0) += a1;
+                }
+                let dst = acc_last_pairs_ptr.add(c1 * 2);
+                *dst += sy;
+                *dst.add(1) += (nc as f64) * a1;
+            } else {
+                for c in c_start..c_end {
+                    let p = *pk_ptr.add(c) as usize;
+                    let c0 = p & 0xff;
+                    let c1 = p >> 8;
+                    let yi = *y_all_ptr.add(c);
+                    *acc_sy0_ptr.add(c0) += yi;
+                    *acc_sm0_ptr.add(c0) += a1;
+                    let dst = acc_last_pairs_ptr.add(c1 * 2);
+                    *dst += yi;
+                    *dst.add(1) += a1;
+                }
+            }
+            let w = a1.max(1e-3);
+            let inv_nc = 1.0 / (nc as f64);
+            let n0 = (nc as f64) * w;
+            let r_mean = (sy - n0) / n0;
+            let mut sx0 = 0.0f64;
+            let mut syx0 = 0.0f64;
+            let mut sxx_loc = 0.0f64;
+            for c in c_start..c_end {
+                let yi = *y_all_ptr.add(c);
+                let xv = *x_all_ptr.add(c);
+                if xv.is_finite() {
+                    *max_abs_x = (*max_abs_x).max(xv.abs());
+                } else {
+                    *any_x_nonfinite = true;
+                }
+                sx0 += xv;
+                syx0 += yi * xv;
+                sxx_loc += xv * xv;
+            }
+            let wsx0 = w * sx0;
+            *gx0 += (syx0 - wsx0) - wsx0 * r_mean;
+            *sxx0 += w * (sxx_loc - sx0 * sx0 * inv_nc);
+            *syx_tot0 += syx0;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(never)]
+unsafe fn sinkhorn_p1_k1_id10_inner_avx2<const CONTIG10: bool, const USE_C16: bool>(
+    ctx: &SinkhornP1Ctx,
 ) -> (f64, bool, bool) {
     use std::arch::x86_64::*;
 
@@ -32815,6 +32893,23 @@ unsafe fn sinkhorn_p1_k1_id10_avx2<const USE_C16: bool>(
     // `codes_within` verified, `acc_sy0_ptr` and `acc_sm0_ptr` cover 10 doubles, `acc_last_pairs_ptr` covers
     // `2 * g_last` doubles (interleaved `[sy_last, sm_last]`), and all slice bounds cover `s0..s0+n_segs` and `0..ncells`.
     unsafe {
+        let s0 = ctx.s0;
+        let n_segs = ctx.n_segs;
+        let ncells = ctx.ncells;
+        let do_prefetch = ctx.do_prefetch;
+        let co_ptr = ctx.co_ptr;
+        let pk_ptr = ctx.pk_ptr;
+        let c1_ptr = ctx.c1_ptr;
+        let contig_bits_ptr = ctx.contig_bits_ptr;
+        let kinds_ptr = ctx.kinds_ptr;
+        let y_all_ptr = ctx.y_all_ptr;
+        let x_all_ptr = ctx.x_all_ptr;
+        let sy1_t_ptr = ctx.sy1_t_ptr;
+        let acc_sy0_ptr = ctx.acc_sy0_ptr;
+        let acc_sm0_ptr = ctx.acc_sm0_ptr;
+        let acc_last_pairs_ptr = ctx.acc_last_pairs_ptr;
+        let acc_last_b = acc_last_pairs_ptr.cast::<u8>();
+
         let id_c0_8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         let mask_ff_8 = _mm256_set1_epi32(0xff);
         let mut a0_sy_0 = _mm256_loadu_pd(acc_sy0_ptr);
@@ -32830,18 +32925,10 @@ unsafe fn sinkhorn_p1_k1_id10_avx2<const USE_C16: bool>(
         let mut max_abs_x = 0.0f64;
         let mut all_sy1_pos = true;
         let mut any_x_nonfinite = false;
-        let mut gx0 = *acc_gx0;
-        let mut sxx0 = *acc_sxx0;
-        let mut syx_tot0 = *acc_syx0;
+        let mut gx0 = *ctx.acc_gx0;
+        let mut sxx0 = *ctx.acc_sxx0;
+        let mut syx_tot0 = *ctx.acc_syx0;
         const INV10: f64 = 1.0 / 10.0;
-
-        macro_rules! fold10_avx2 {
-            ($v0:expr, $v1:expr, $v2:expr) => {{
-                let s4 = _mm256_add_pd($v0, $v1);
-                let s2 = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd::<1>(s4)), $v2);
-                _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2))
-            }};
-        }
 
         for idx in 0..n_segs {
             let s = s0 + idx;
@@ -32860,25 +32947,32 @@ unsafe fn sinkhorn_p1_k1_id10_avx2<const USE_C16: bool>(
                 nc == 10 && !is_same && is_id10_avx2(pk_ptr.add(c_start), id_c0_8, mask_ff_8)
             };
             if fast_id10 {
+                let is_c10 = CONTIG10 && ((*contig_bits_ptr.add(s >> 6) >> (s & 63)) & 1) != 0;
                 if do_prefetch && c_start + 39 < ncells {
-                    if USE_C16 {
+                    if is_c10 {
+                        let r0_n = if USE_C16 { *c1_ptr.add(c_start + 30) as usize } else { (*pk_ptr.add(c_start + 30) as usize) >> 8 };
+                        let dst_n = acc_last_b.wrapping_add(r0_n << 4).cast::<i8>();
+                        _mm_prefetch::<_MM_HINT_T0>(dst_n);
+                        _mm_prefetch::<_MM_HINT_T0>(dst_n.wrapping_add(64));
+                        _mm_prefetch::<_MM_HINT_T0>(dst_n.wrapping_add(128));
+                    } else if USE_C16 {
                         let nx = c1_ptr.add(c_start + 30);
                         for off in 0..10usize {
                             let c1_n = *nx.add(off) as usize;
-                            _mm_prefetch::<_MM_HINT_T0>(acc_last_pairs_ptr.add(c1_n * 2).cast::<i8>());
-                        }
-                        if c_start + 48 <= ncells {
-                            _mm_prefetch::<_MM_HINT_NTA>(y_all_ptr.add(c_start + 40).cast::<i8>());
-                            _mm_prefetch::<_MM_HINT_NTA>(y_all_ptr.add(c_start + 48).cast::<i8>());
-                            _mm_prefetch::<_MM_HINT_NTA>(x_all_ptr.add(c_start + 40).cast::<i8>());
-                            _mm_prefetch::<_MM_HINT_NTA>(x_all_ptr.add(c_start + 48).cast::<i8>());
+                            _mm_prefetch::<_MM_HINT_T0>(acc_last_b.add(c1_n << 4).cast::<i8>());
                         }
                     } else {
                         let nx = pk_ptr.add(c_start + 30);
                         for off in 0..10usize {
                             let c1_n = (*nx.add(off) as usize) >> 8;
-                            _mm_prefetch::<_MM_HINT_T0>(acc_last_pairs_ptr.add(c1_n * 2).cast::<i8>());
+                            _mm_prefetch::<_MM_HINT_T0>(acc_last_b.add(c1_n << 4).cast::<i8>());
                         }
+                    }
+                    if USE_C16 && c_start + 48 <= ncells {
+                        _mm_prefetch::<_MM_HINT_NTA>(y_all_ptr.add(c_start + 40).cast::<i8>());
+                        _mm_prefetch::<_MM_HINT_NTA>(y_all_ptr.add(c_start + 48).cast::<i8>());
+                        _mm_prefetch::<_MM_HINT_NTA>(x_all_ptr.add(c_start + 40).cast::<i8>());
+                        _mm_prefetch::<_MM_HINT_NTA>(x_all_ptr.add(c_start + 48).cast::<i8>());
                     }
                 }
                 let yp = y_all_ptr.add(c_start);
@@ -32904,101 +32998,99 @@ unsafe fn sinkhorn_p1_k1_id10_avx2<const USE_C16: bool>(
                 vmax_x4 = _mm256_max_pd(vmax_x4, _mm256_max_pd(ax0, ax1));
                 vmax_x2 = _mm_max_pd(vmax_x2, ax2);
 
-                let sy = fold10_avx2!(vy0, vy1, vy2);
-                let sx0 = fold10_avx2!(vx0, vx1, vx2);
-                let syx0 = fold10_avx2!(_mm256_mul_pd(vy0, vx0), _mm256_mul_pd(vy1, vx1), _mm_mul_pd(vy2, vx2));
-                let sxx_loc = fold10_avx2!(_mm256_mul_pd(vx0, vx0), _mm256_mul_pd(vx1, vx1), _mm_mul_pd(vx2, vx2));
+                let sy4 = _mm256_add_pd(vy0, vy1);
+                let sx4 = _mm256_add_pd(vx0, vx1);
+                let sy2 = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(sy4), _mm256_extractf128_pd::<1>(sy4)), vy2);
+                let sx2 = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(sx4), _mm256_extractf128_pd::<1>(sx4)), vx2);
+                let sysx = _mm_add_pd(_mm_unpacklo_pd(sy2, sx2), _mm_unpackhi_pd(sy2, sx2));
+
+                let yx4 = _mm256_fmadd_pd(vy1, vx1, _mm256_mul_pd(vy0, vx0));
+                let xx4 = _mm256_fmadd_pd(vx1, vx1, _mm256_mul_pd(vx0, vx0));
+                let yx2 = _mm_add_pd(_mm_fmadd_pd(vy2, vx2, _mm256_castpd256_pd128(yx4)), _mm256_extractf128_pd::<1>(yx4));
+                let xx2 = _mm_add_pd(_mm_fmadd_pd(vx2, vx2, _mm256_castpd256_pd128(xx4)), _mm256_extractf128_pd::<1>(xx4));
+                let yxxx = _mm_add_pd(_mm_unpacklo_pd(yx2, xx2), _mm_unpackhi_pd(yx2, xx2));
+
+                let sy = _mm_cvtsd_f64(sysx);
+                let sx0 = _mm_cvtsd_f64(_mm_unpackhi_pd(sysx, sysx));
+                let syx0 = _mm_cvtsd_f64(yxxx);
+                let sxx_loc = _mm_cvtsd_f64(_mm_unpackhi_pd(yxxx, yxxx));
 
                 *sy1_t_ptr.add(idx) = sy;
                 if !(sy > 0.0 && sy.is_finite()) {
                     all_sy1_pos = false;
                 }
-                let a1 = sy / 10.0;
+                let a1 = sy * INV10;
                 sm0_id10 += a1;
-                let w = a1.max(1e-3);
-                let n0 = 10.0 * w;
-                let r_mean = (sy - n0) / n0;
+                let (w, r_mean) = if a1 >= 1e-3 {
+                    (a1, 0.0)
+                } else {
+                    (1e-3, (sy - 1e-2) * 100.0)
+                };
                 let wsx0 = w * sx0;
                 gx0 += (syx0 - wsx0) - wsx0 * r_mean;
                 sxx0 += w * (sxx_loc - sx0 * sx0 * INV10);
                 syx_tot0 += syx0;
 
-                if USE_C16 {
-                    let cs = c1_ptr.add(c_start);
-                    for p in 0..10usize {
-                        let c1 = *cs.add(p) as usize;
-                        let dst = acc_last_pairs_ptr.add(c1 * 2);
-                        _mm_storeu_pd(dst, _mm_add_pd(_mm_loadu_pd(dst), _mm_set_pd(a1, *yp.add(p))));
-                    }
+                if is_c10 {
+                    let r0 = if USE_C16 { *c1_ptr.add(c_start) as usize } else { (*pk_ptr.add(c_start) as usize) >> 8 };
+                    let dst = acc_last_b.add(r0 << 4).cast::<f64>();
+                    let va1 = _mm256_set1_pd(a1);
+                    let lo0 = _mm256_unpacklo_pd(vy0, va1);
+                    let hi0 = _mm256_unpackhi_pd(vy0, va1);
+                    _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), _mm256_permute2f128_pd::<0x20>(lo0, hi0)));
+                    _mm256_storeu_pd(dst.add(4), _mm256_add_pd(_mm256_loadu_pd(dst.add(4)), _mm256_permute2f128_pd::<0x31>(lo0, hi0)));
+                    let lo1 = _mm256_unpacklo_pd(vy1, va1);
+                    let hi1 = _mm256_unpackhi_pd(vy1, va1);
+                    _mm256_storeu_pd(dst.add(8), _mm256_add_pd(_mm256_loadu_pd(dst.add(8)), _mm256_permute2f128_pd::<0x20>(lo1, hi1)));
+                    _mm256_storeu_pd(dst.add(12), _mm256_add_pd(_mm256_loadu_pd(dst.add(12)), _mm256_permute2f128_pd::<0x31>(lo1, hi1)));
+                    let va1_2 = _mm256_castpd256_pd128(va1);
+                    let p89 = _mm256_set_m128d(_mm_unpackhi_pd(vy2, va1_2), _mm_unpacklo_pd(vy2, va1_2));
+                    _mm256_storeu_pd(dst.add(16), _mm256_add_pd(_mm256_loadu_pd(dst.add(16)), p89));
                 } else {
-                    let pp = pk_ptr.add(c_start);
-                    for p in 0..10usize {
-                        let c1 = (*pp.add(p) as usize) >> 8;
-                        let dst = acc_last_pairs_ptr.add(c1 * 2);
-                        _mm_storeu_pd(dst, _mm_add_pd(_mm_loadu_pd(dst), _mm_set_pd(a1, *yp.add(p))));
+                    let va1_2 = _mm_set1_pd(a1);
+                    let y01 = _mm256_castpd256_pd128(vy0);
+                    let y23 = _mm256_extractf128_pd::<1>(vy0);
+                    let y45 = _mm256_castpd256_pd128(vy1);
+                    let y67 = _mm256_extractf128_pd::<1>(vy1);
+                    macro_rules! sc_p1 {
+                        ($p:expr, $v:expr) => {{
+                            let c1 = if USE_C16 {
+                                *c1_ptr.add(c_start + $p) as usize
+                            } else {
+                                (*pk_ptr.add(c_start + $p) as usize) >> 8
+                            };
+                            let dst = acc_last_b.add(c1 << 4).cast::<f64>();
+                            _mm_storeu_pd(dst, _mm_add_pd(_mm_loadu_pd(dst), $v));
+                        }};
                     }
+                    sc_p1!(0, _mm_unpacklo_pd(y01, va1_2));
+                    sc_p1!(1, _mm_unpackhi_pd(y01, va1_2));
+                    sc_p1!(2, _mm_unpacklo_pd(y23, va1_2));
+                    sc_p1!(3, _mm_unpackhi_pd(y23, va1_2));
+                    sc_p1!(4, _mm_unpacklo_pd(y45, va1_2));
+                    sc_p1!(5, _mm_unpackhi_pd(y45, va1_2));
+                    sc_p1!(6, _mm_unpacklo_pd(y67, va1_2));
+                    sc_p1!(7, _mm_unpackhi_pd(y67, va1_2));
+                    sc_p1!(8, _mm_unpacklo_pd(vy2, va1_2));
+                    sc_p1!(9, _mm_unpackhi_pd(vy2, va1_2));
                 }
             } else {
                 _mm256_storeu_pd(acc_sy0_ptr, a0_sy_0);
                 _mm256_storeu_pd(acc_sy0_ptr.add(4), a0_sy_1);
                 _mm_storeu_pd(acc_sy0_ptr.add(8), a0_sy_2);
-                let mut sy = 0.0f64;
-                for c in c_start..c_end {
-                    sy += *y_all_ptr.add(c);
-                }
-                *sy1_t_ptr.add(idx) = sy;
-                if nc > 0 {
-                    if !(sy > 0.0 && sy.is_finite()) {
-                        all_sy1_pos = false;
-                    }
-                    let a1 = sy / (nc as f64);
-                    if is_same {
-                        let c1 = if USE_C16 { *c1_ptr.add(c_start) as usize } else { (*pk_ptr.add(c_start) as usize) >> 8 };
-                        for c in c_start..c_end {
-                            let c0 = if USE_C16 { c - c_start } else { (*pk_ptr.add(c) as usize) & 0xff };
-                            *acc_sy0_ptr.add(c0) += *y_all_ptr.add(c);
-                            *acc_sm0_ptr.add(c0) += a1;
-                        }
-                        let dst = acc_last_pairs_ptr.add(c1 * 2);
-                        *dst += sy;
-                        *dst.add(1) += (nc as f64) * a1;
-                    } else {
-                        for c in c_start..c_end {
-                            let p = *pk_ptr.add(c) as usize;
-                            let c0 = p & 0xff;
-                            let c1 = p >> 8;
-                            let yi = *y_all_ptr.add(c);
-                            *acc_sy0_ptr.add(c0) += yi;
-                            *acc_sm0_ptr.add(c0) += a1;
-                            let dst = acc_last_pairs_ptr.add(c1 * 2);
-                            *dst += yi;
-                            *dst.add(1) += a1;
-                        }
-                    }
-                    let w = a1.max(1e-3);
-                    let inv_nc = 1.0 / (nc as f64);
-                    let n0 = (nc as f64) * w;
-                    let r_mean = (sy - n0) / n0;
-                    let mut sx0 = 0.0f64;
-                    let mut syx0 = 0.0f64;
-                    let mut sxx_loc = 0.0f64;
-                    for c in c_start..c_end {
-                        let yi = *y_all_ptr.add(c);
-                        let xv = *x_all_ptr.add(c);
-                        if xv.is_finite() {
-                            max_abs_x = max_abs_x.max(xv.abs());
-                        } else {
-                            any_x_nonfinite = true;
-                        }
-                        sx0 += xv;
-                        syx0 += yi * xv;
-                        sxx_loc += xv * xv;
-                    }
-                    let wsx0 = w * sx0;
-                    gx0 += (syx0 - wsx0) - wsx0 * r_mean;
-                    sxx0 += w * (sxx_loc - sx0 * sx0 * inv_nc);
-                    syx_tot0 += syx0;
-                }
+                sinkhorn_p1_k1_cold_seg_avx2::<USE_C16>(
+                    ctx,
+                    idx,
+                    c_start,
+                    c_end,
+                    is_same,
+                    &mut max_abs_x,
+                    &mut all_sy1_pos,
+                    &mut any_x_nonfinite,
+                    &mut gx0,
+                    &mut sxx0,
+                    &mut syx_tot0,
+                );
                 a0_sy_0 = _mm256_loadu_pd(acc_sy0_ptr);
                 a0_sy_1 = _mm256_loadu_pd(acc_sy0_ptr.add(4));
                 a0_sy_2 = _mm_loadu_pd(acc_sy0_ptr.add(8));
@@ -33012,13 +33104,60 @@ unsafe fn sinkhorn_p1_k1_id10_avx2<const USE_C16: bool>(
                 *acc_sm0_ptr.add(j) += sm0_id10;
             }
         }
-        *acc_gx0 = gx0;
-        *acc_sxx0 = sxx0;
-        *acc_syx0 = syx_tot0;
+        *ctx.acc_gx0 = gx0;
+        *ctx.acc_sxx0 = sxx0;
+        *ctx.acc_syx0 = syx_tot0;
         let mx2 = _mm_max_pd(_mm_max_pd(_mm256_castpd256_pd128(vmax_x4), _mm256_extractf128_pd::<1>(vmax_x4)), vmax_x2);
         let mx1 = _mm_cvtsd_f64(mx2).max(_mm_cvtsd_f64(_mm_unpackhi_pd(mx2, mx2)));
         (max_abs_x.max(mx1), all_sy1_pos, any_x_nonfinite)
     }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sinkhorn_p1_k1_id10_avx2<const USE_C16: bool>(
+    s0: usize,
+    n_segs: usize,
+    ncells: usize,
+    do_prefetch: bool,
+    co_ptr: *const u32,
+    pk_ptr: *const u32,
+    c1_ptr: *const u16,
+    kinds_ptr: *const u8,
+    y_all_ptr: *const f64,
+    x_all_ptr: *const f64,
+    sy1_t_ptr: *mut f64,
+    acc_sy0_ptr: *mut f64,
+    acc_sm0_ptr: *mut f64,
+    acc_last_pairs_ptr: *mut f64,
+    acc_gx0: *mut f64,
+    acc_sxx0: *mut f64,
+    acc_syx0: *mut f64,
+) -> (f64, bool, bool) {
+    let ctx = SinkhornP1Ctx {
+        s0,
+        n_segs,
+        ncells,
+        do_prefetch,
+        co_ptr,
+        pk_ptr,
+        c1_ptr,
+        contig_bits_ptr: std::ptr::null(),
+        kinds_ptr,
+        y_all_ptr,
+        x_all_ptr,
+        sy1_t_ptr,
+        acc_sy0_ptr,
+        acc_sm0_ptr,
+        acc_last_pairs_ptr,
+        acc_gx0,
+        acc_sxx0,
+        acc_syx0,
+    };
+    // SAFETY: caller upholds `sinkhorn_p1_k1_id10_inner_avx2` contract.
+    unsafe { sinkhorn_p1_k1_id10_inner_avx2::<false, USE_C16>(&ctx) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -33320,7 +33459,6 @@ unsafe fn sinkhorn_p2_k1_id10_avx512<const USE_BETA0: bool>(
 struct SinkhornP2BatchCtx {
     ncells: usize,
     do_prefetch: bool,
-    do_beta: bool,
     pk_ptr: *const u32,
     c1_ptr: *const u16,
     contig_bits_ptr: *const u64,
@@ -33335,7 +33473,7 @@ struct SinkhornP2BatchCtx {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline(never)]
-unsafe fn sinkhorn_p2_k1_batch_avx2<const USE_BETA0: bool, const CONTIG10: bool, const USE_C16: bool>(
+unsafe fn sinkhorn_p2_k1_batch_avx2<const USE_BETA0: bool, const DO_BETA: bool, const CONTIG10: bool, const USE_C16: bool>(
     ctx: &SinkhornP2BatchCtx,
     s: usize,
     seg_c: usize,
@@ -33348,7 +33486,6 @@ unsafe fn sinkhorn_p2_k1_batch_avx2<const USE_BETA0: bool, const CONTIG10: bool,
 
     let ncells = ctx.ncells;
     let do_prefetch = ctx.do_prefetch;
-    let do_beta = USE_BETA0 && ctx.do_beta;
     let pk_ptr = ctx.pk_ptr;
     let c1_ptr = ctx.c1_ptr;
     let contig_bits_ptr = ctx.contig_bits_ptr;
@@ -33367,11 +33504,12 @@ unsafe fn sinkhorn_p2_k1_batch_avx2<const USE_BETA0: bool, const CONTIG10: bool,
         let mut acc0 = _mm256_loadu_pd(acc_sm0_ptr);
         let mut acc1 = _mm256_loadu_pd(acc_sm0_ptr.add(4));
         let mut acc2 = _mm_loadu_pd(acc_sm0_ptr.add(8));
-        let mut smx_loc = *smx_tot;
-        let mut smxx_loc = *smxx_tot;
-        let mut al_tile = Align32([0.0f64; 40]);
-        let mut r0_arr = [0usize; 4];
-        let alp = al_tile.0.as_mut_ptr();
+        let mut smx_loc = if DO_BETA { *smx_tot } else { 0.0 };
+        let mut smxx_loc = if DO_BETA { *smxx_tot } else { 0.0 };
+        let mut al_tile = std::mem::MaybeUninit::<Align32<40>>::uninit();
+        let mut r0_arr = std::mem::MaybeUninit::<[usize; 4]>::uninit();
+        let alp = al_tile.as_mut_ptr().cast::<f64>();
+        let r0_p = r0_arr.as_mut_ptr().cast::<usize>();
 
         let mut b_seg = 0usize;
         while b_seg < n_b {
@@ -33393,7 +33531,8 @@ unsafe fn sinkhorn_p2_k1_batch_avx2<const USE_BETA0: bool, const CONTIG10: bool,
 
             let v1e100 = _mm256_set1_pd(1e100);
             let v1e100_2 = _mm_set1_pd(1e100);
-            let mut sm_arr = [0.0f64; 4];
+            let mut sm_arr = std::mem::MaybeUninit::<[f64; 4]>::uninit();
+            let sm_p = sm_arr.as_mut_ptr().cast::<f64>();
             for q in 0..4usize {
                 let c_q = c_cur + q * 10;
                 let is_c10 = CONTIG10 && ((c10_mask >> q) & 1) != 0;
@@ -33406,7 +33545,7 @@ unsafe fn sinkhorn_p2_k1_batch_avx2<const USE_BETA0: bool, const CONTIG10: bool,
                         _mm_prefetch::<_MM_HINT_T0>(acc_sm_last_ptr.add(r0_n + 8).cast::<i8>());
                     }
                     let r0 = if USE_C16 { *c1_ptr.add(c_q) as usize } else { (*pk_ptr.add(c_q) as usize) >> 8 };
-                    *r0_arr.get_unchecked_mut(q) = r0;
+                    *r0_p.add(q) = r0;
                     let ap = a_last_ptr.add(r0);
                     (_mm256_loadu_pd(ap), _mm256_loadu_pd(ap.add(4)), _mm_loadu_pd(ap.add(8)))
                 } else {
@@ -33455,22 +33594,26 @@ unsafe fn sinkhorn_p2_k1_batch_avx2<const USE_BETA0: bool, const CONTIG10: bool,
                 u2 = _mm_min_pd(u2, v1e100_2);
                 let s4 = _mm256_add_pd(u0, u1);
                 let s2 = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd::<1>(s4)), u2);
-                *sm_arr.get_unchecked_mut(q) = _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2));
+                *sm_p.add(q) = _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2));
             }
 
             let vzero4 = _mm256_setzero_pd();
             let vsy4 = _mm256_loadu_pd(sy1_ptr.add(s_cur));
-            let vsm4 = _mm256_loadu_pd(sm_arr.as_ptr());
+            let vsm4 = _mm256_loadu_pd(sm_p);
             let gt0 = _mm256_cmp_pd::<_CMP_GT_OQ>(vsm4, vzero4);
             let va1 = _mm256_blendv_pd(vzero4, _mm256_min_pd(_mm256_div_pd(vsy4, vsm4), _mm256_set1_pd(1e30)), gt0);
-            let mut a1_arr = [0.0f64; 4];
-            _mm256_storeu_pd(a1_arr.as_mut_ptr(), va1);
-            let mut m1_arr = [0.0f64; 4];
-            let mut smx_arr = [0.0f64; 4];
-            let mut smxx_arr = [0.0f64; 4];
+            let mut a1_arr = std::mem::MaybeUninit::<[f64; 4]>::uninit();
+            let a1_p = a1_arr.as_mut_ptr().cast::<f64>();
+            _mm256_storeu_pd(a1_p, va1);
+            let mut m1_arr = std::mem::MaybeUninit::<[f64; 4]>::uninit();
+            let mut smx_arr = std::mem::MaybeUninit::<[f64; 4]>::uninit();
+            let mut smxx_arr = std::mem::MaybeUninit::<[f64; 4]>::uninit();
+            let m1_p = m1_arr.as_mut_ptr().cast::<f64>();
+            let smx_p = smx_arr.as_mut_ptr().cast::<f64>();
+            let smxx_p = smxx_arr.as_mut_ptr().cast::<f64>();
 
             for q in 0..4usize {
-                let a1_4 = _mm256_set1_pd(*a1_arr.get_unchecked(q));
+                let a1_4 = _mm256_set1_pd(*a1_p.add(q));
                 let a1_2 = _mm256_castpd256_pd128(a1_4);
                 let xp = x_all_ptr.add(c_cur + q * 10);
 
@@ -33480,7 +33623,7 @@ unsafe fn sinkhorn_p2_k1_batch_avx2<const USE_BETA0: bool, const CONTIG10: bool,
                 let c0_0 = _mm256_mul_pd(a1e0, al0);
                 acc0 = _mm256_add_pd(acc0, c0_0);
                 let cl_0 = _mm256_mul_pd(a1e0, a0_0);
-                let (mu0, mx0, mxx0) = if do_beta {
+                let (mu0, mx0, mxx0) = if DO_BETA {
                     let mu0 = _mm256_mul_pd(c0_0, a0_0);
                     let x0 = _mm256_loadu_pd(xp);
                     let mx0 = _mm256_mul_pd(mu0, x0);
@@ -33497,7 +33640,7 @@ unsafe fn sinkhorn_p2_k1_batch_avx2<const USE_BETA0: bool, const CONTIG10: bool,
                 let c0_1 = _mm256_mul_pd(a1e1, al1);
                 acc1 = _mm256_add_pd(acc1, c0_1);
                 let cl_1 = _mm256_mul_pd(a1e1, a0_1);
-                let (m1_4, mx_4, mxx_4) = if do_beta {
+                let (m1_4, mx_4, mxx_4) = if DO_BETA {
                     let mu1 = _mm256_mul_pd(c0_1, a0_1);
                     let x1 = _mm256_loadu_pd(xp.add(4));
                     let mx1 = _mm256_mul_pd(mu1, x1);
@@ -33513,7 +33656,7 @@ unsafe fn sinkhorn_p2_k1_batch_avx2<const USE_BETA0: bool, const CONTIG10: bool,
                 let c0_2 = _mm_mul_pd(a1e2, al2);
                 acc2 = _mm_add_pd(acc2, c0_2);
                 let cl_2 = _mm_mul_pd(a1e2, a0_2);
-                if do_beta {
+                if DO_BETA {
                     let mu2 = _mm_mul_pd(c0_2, a0_2);
                     let x2 = _mm_loadu_pd(xp.add(8));
                     let mx2 = _mm_mul_pd(mu2, x2);
@@ -33527,14 +33670,14 @@ unsafe fn sinkhorn_p2_k1_batch_avx2<const USE_BETA0: bool, const CONTIG10: bool,
                             _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2))
                         }};
                     }
-                    *m1_arr.get_unchecked_mut(q) = hsum42!(m1_4, mu2);
-                    *smx_arr.get_unchecked_mut(q) = hsum42!(mx_4, mx2);
-                    *smxx_arr.get_unchecked_mut(q) = hsum42!(mxx_4, mxx2);
+                    *m1_p.add(q) = hsum42!(m1_4, mu2);
+                    *smx_p.add(q) = hsum42!(mx_4, mx2);
+                    *smxx_p.add(q) = hsum42!(mxx_4, mxx2);
                 }
 
                 let is_c10 = CONTIG10 && ((c10_mask >> q) & 1) != 0;
                 if is_c10 {
-                    let dst = acc_sm_last_ptr.add(*r0_arr.get_unchecked(q));
+                    let dst = acc_sm_last_ptr.add(*r0_p.add(q));
                     _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), cl_0));
                     _mm256_storeu_pd(dst.add(4), _mm256_add_pd(_mm256_loadu_pd(dst.add(4)), cl_1));
                     _mm_storeu_pd(dst.add(8), _mm_add_pd(_mm_loadu_pd(dst.add(8)), cl_2));
@@ -33565,13 +33708,13 @@ unsafe fn sinkhorn_p2_k1_batch_avx2<const USE_BETA0: bool, const CONTIG10: bool,
                     add_sm_last!(9, _mm_cvtsd_f64(_mm_unpackhi_pd(cl_2, cl_2)));
                 }
             }
-            if do_beta {
+            if DO_BETA {
                 let vone4 = _mm256_set1_pd(1.0);
-                let vm1 = _mm256_loadu_pd(m1_arr.as_ptr());
+                let vm1 = _mm256_loadu_pd(m1_p);
                 let m1_gt0 = _mm256_cmp_pd::<_CMP_GT_OQ>(vm1, vzero4);
                 let vinv_m1 = _mm256_blendv_pd(vzero4, _mm256_div_pd(vone4, vm1), m1_gt0);
-                let vsmx = _mm256_loadu_pd(smx_arr.as_ptr());
-                let vsmxx = _mm256_loadu_pd(smxx_arr.as_ptr());
+                let vsmx = _mm256_loadu_pd(smx_p);
+                let vsmxx = _mm256_loadu_pd(smxx_p);
                 let vsmx_sc = _mm256_mul_pd(vsmx, _mm256_mul_pd(vsy4, vinv_m1));
                 let vhb = _mm256_blendv_pd(vzero4, _mm256_fnmadd_pd(_mm256_mul_pd(vsmx, vsmx), vinv_m1, vsmxx), m1_gt0);
                 let s2_x = _mm_add_pd(_mm256_castpd256_pd128(vsmx_sc), _mm256_extractf128_pd::<1>(vsmx_sc));
@@ -33584,8 +33727,10 @@ unsafe fn sinkhorn_p2_k1_batch_avx2<const USE_BETA0: bool, const CONTIG10: bool,
         _mm256_storeu_pd(acc_sm0_ptr, acc0);
         _mm256_storeu_pd(acc_sm0_ptr.add(4), acc1);
         _mm_storeu_pd(acc_sm0_ptr.add(8), acc2);
-        *smx_tot = smx_loc;
-        *smxx_tot = smxx_loc;
+        if DO_BETA {
+            *smx_tot = smx_loc;
+            *smxx_tot = smxx_loc;
+        }
     }
 }
 
@@ -33758,7 +33903,6 @@ unsafe fn sinkhorn_p2_k1_id10_avx2<const USE_BETA0: bool, const CONTIG10: bool, 
         let ctx = SinkhornP2BatchCtx {
             ncells,
             do_prefetch,
-            do_beta,
             pk_ptr,
             c1_ptr,
             contig_bits_ptr,
@@ -33771,7 +33915,8 @@ unsafe fn sinkhorn_p2_k1_id10_avx2<const USE_BETA0: bool, const CONTIG10: bool, 
         };
 
         const BATCH_SEGS: usize = 32;
-        let mut eb_tile = Align32([0.0f64; BATCH_SEGS * 10]);
+        let mut eb_tile = std::mem::MaybeUninit::<Align32<{ BATCH_SEGS * 10 }>>::uninit();
+        let eb_ptr = eb_tile.as_mut_ptr().cast::<f64>();
 
         while s < s1 {
             let mut seg_c = *co_ptr.add(s) as usize;
@@ -33798,17 +33943,29 @@ unsafe fn sinkhorn_p2_k1_id10_avx2<const USE_BETA0: bool, const CONTIG10: bool, 
                     }
                 }
                 if USE_BETA0 {
-                    sinkhorn_exp_k1_clamp_avx2(x_all_ptr.add(seg_c), b0, lin_lim, eb_tile.0.as_mut_ptr(), n_b * 10);
+                    sinkhorn_exp_k1_clamp_avx2(x_all_ptr.add(seg_c), b0, lin_lim, eb_ptr, n_b * 10);
                 }
-                sinkhorn_p2_k1_batch_avx2::<USE_BETA0, CONTIG10, USE_C16>(
-                    &ctx,
-                    s,
-                    seg_c,
-                    n_b,
-                    eb_tile.0.as_ptr(),
-                    &mut smx_tot,
-                    &mut smxx_tot,
-                );
+                if do_beta {
+                    sinkhorn_p2_k1_batch_avx2::<USE_BETA0, true, CONTIG10, USE_C16>(
+                        &ctx,
+                        s,
+                        seg_c,
+                        n_b,
+                        eb_ptr,
+                        &mut smx_tot,
+                        &mut smxx_tot,
+                    );
+                } else {
+                    sinkhorn_p2_k1_batch_avx2::<USE_BETA0, false, CONTIG10, USE_C16>(
+                        &ctx,
+                        s,
+                        seg_c,
+                        n_b,
+                        eb_ptr,
+                        &mut smx_tot,
+                        &mut smxx_tot,
+                    );
+                }
                 seg_c += n_b * 10;
                 s += n_b;
             }
@@ -33946,18 +34103,35 @@ fn poisson_sinkhorn_passes_1_2(
                         )
                     } else {
                         let c1_u16 = if st.all_id10_nb2() { st.c1_id10_u16_cached().filter(|sl| sl.len() >= n) } else { None };
-                        if let Some(c1_sl) = c1_u16 {
-                            sinkhorn_p1_k1_id10_avx2::<true>(
-                                s0, n_segs, n, do_pref_last, st.seg_off.as_ptr(), pk.as_ptr(), c1_sl.as_ptr(), kinds_ptr, y.as_ptr(), x_rows.as_ptr(),
-                                sy1_t.as_mut_ptr(), acc_sy0.as_mut_ptr(), acc_sm0.as_mut_ptr(), acc_last_pairs.as_mut_ptr(), acc_gx.as_mut_ptr(),
-                                acc_sxx.as_mut_ptr(), acc_syx.as_mut_ptr(),
-                            )
-                        } else {
-                            sinkhorn_p1_k1_id10_avx2::<false>(
-                                s0, n_segs, n, do_pref_last, st.seg_off.as_ptr(), pk.as_ptr(), std::ptr::null(), kinds_ptr, y.as_ptr(), x_rows.as_ptr(),
-                                sy1_t.as_mut_ptr(), acc_sy0.as_mut_ptr(), acc_sm0.as_mut_ptr(), acc_last_pairs.as_mut_ptr(), acc_gx.as_mut_ptr(),
-                                acc_sxx.as_mut_ptr(), acc_syx.as_mut_ptr(),
-                            )
+                        let c1_p = c1_u16.map_or(std::ptr::null(), |sl| sl.as_ptr());
+                        let use_c16 = !c1_p.is_null();
+                        let c10_p = contig_bits.map_or(std::ptr::null(), |cb| cb.as_ptr());
+                        let use_c10 = st.all_id10_nb2() && !c10_p.is_null();
+                        let p1_ctx = SinkhornP1Ctx {
+                            s0,
+                            n_segs,
+                            ncells: n,
+                            do_prefetch: do_pref_last,
+                            co_ptr: st.seg_off.as_ptr(),
+                            pk_ptr: pk.as_ptr(),
+                            c1_ptr: c1_p,
+                            contig_bits_ptr: if use_c10 { c10_p } else { std::ptr::null() },
+                            kinds_ptr,
+                            y_all_ptr: y.as_ptr(),
+                            x_all_ptr: x_rows.as_ptr(),
+                            sy1_t_ptr: sy1_t.as_mut_ptr(),
+                            acc_sy0_ptr: acc_sy0.as_mut_ptr(),
+                            acc_sm0_ptr: acc_sm0.as_mut_ptr(),
+                            acc_last_pairs_ptr: acc_last_pairs.as_mut_ptr(),
+                            acc_gx0: acc_gx.as_mut_ptr(),
+                            acc_sxx0: acc_sxx.as_mut_ptr(),
+                            acc_syx0: acc_syx.as_mut_ptr(),
+                        };
+                        match (use_c10, use_c16) {
+                            (true, true) => sinkhorn_p1_k1_id10_inner_avx2::<true, true>(&p1_ctx),
+                            (true, false) => sinkhorn_p1_k1_id10_inner_avx2::<true, false>(&p1_ctx),
+                            (false, true) => sinkhorn_p1_k1_id10_inner_avx2::<false, true>(&p1_ctx),
+                            (false, false) => sinkhorn_p1_k1_id10_inner_avx2::<false, false>(&p1_ctx),
                         }
                     }
                 };
@@ -36882,15 +37056,10 @@ unsafe fn sinkhorn_pass2_tile_avx2(mu_p: *const f64, y_p: *const f64, eta_p: *mu
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn sinkhorn_pass1_pure_tile_id10_avx2<const USE_BETA0: bool, const DO_PREFETCH: bool, const CONTIG10: bool, const USE_C16: bool>(
-    mut s: usize,
+struct SinkhornP1TileCtx {
     s1: usize,
-    mut seg_c: usize,
-    tile_lim: usize,
     ncells: usize,
+    base_c: usize,
     co_ptr: *const u32,
     pk_ptr: *const u32,
     c1_ptr: *const u16,
@@ -36903,29 +37072,175 @@ unsafe fn sinkhorn_pass1_pure_tile_id10_avx2<const USE_BETA0: bool, const DO_PRE
     b0: f64,
     mu_t_base: *mut f64,
     eta_t_base: *mut f64,
-    base_c: usize,
-) -> (usize, usize) {
+}
+
+/// Outlined Loop 1 for [`sinkhorn_pass1_pure_tile_id10_avx2`]: isolates `a0`/`la0` from the
+/// `sinkhorn_lin_exp_k1_avx2` and `sinkhorn_div_ln_avx2` calls (0 vector spills vs 36), uses
+/// direct `p02`/`p13` `unpacklo/hi` (0 `vpermpd 0xD8`), and byte-offset `c1 << 4` addressing.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(never)]
+unsafe fn sinkhorn_p1_pure_loop1_avx2<const USE_BETA0: bool, const DO_PREFETCH: bool, const CONTIG10: bool, const USE_C16: bool>(
+    ctx: &SinkhornP1TileCtx,
+    s: usize,
+    seg_c: usize,
+    n_b: usize,
+    ebp: *const f64,
+    lp: *const f64,
+    ukp: *mut f64,
+    sm_p: *mut f64,
+) {
     use std::arch::x86_64::*;
 
-    // SAFETY: caller guarantees `s <= s1 <= st.g1`, `tile_lim - base_c <= mu_t.len()`, `c1_ptr` valid for `ncells` and `all_id10_nb2` when `USE_C16`,
-    // valid `a0`/`la0`/`a1_pairs`/`sy1`/`x`/`pk`.
+    // SAFETY: caller guarantees `n_b` id10 segments starting at `(s, seg_c)` and valid pointers.
     unsafe {
+        let ncells = ctx.ncells;
+        let base_c = ctx.base_c;
+        let pk_ptr = ctx.pk_ptr;
+        let c1_ptr = ctx.c1_ptr;
+        let contig_bits_ptr = ctx.contig_bits_ptr;
+        let a0_ptr = ctx.a0_ptr;
+        let la0_ptr = ctx.la0_ptr;
+        let a1_pairs_ptr = ctx.a1_pairs_ptr;
+        let a1_pairs_b = a1_pairs_ptr.cast::<u8>();
+        let eta_t_base = ctx.eta_t_base;
+
         let a0_0 = _mm256_loadu_pd(a0_ptr);
         let a0_1 = _mm256_loadu_pd(a0_ptr.add(4));
         let a0_2 = _mm_loadu_pd(a0_ptr.add(8));
         let la0_0 = _mm256_loadu_pd(la0_ptr);
         let la0_1 = _mm256_loadu_pd(la0_ptr.add(4));
         let la0_2 = _mm_loadu_pd(la0_ptr.add(8));
-        let id_c0_8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-        let mask_ff_8 = _mm256_set1_epi32(0xff);
+
+        for q in 0..n_b {
+            let c_q = seg_c + q * 10;
+            let s_q = s + q;
+            let is_c10 = CONTIG10 && ((*contig_bits_ptr.add(s_q >> 6) >> (s_q & 63)) & 1) != 0;
+            let (g0, lg0, g1, lg1, g2, lg2) = if is_c10 {
+                if DO_PREFETCH && c_q + 49 < ncells {
+                    let r0_n = if USE_C16 { *c1_ptr.add(c_q + 40) as usize } else { (*pk_ptr.add(c_q + 40) as usize) >> 8 };
+                    let ap = a1_pairs_b.wrapping_add(r0_n << 4).cast::<i8>();
+                    _mm_prefetch::<_MM_HINT_T0>(ap);
+                    _mm_prefetch::<_MM_HINT_T0>(ap.wrapping_add(64));
+                    _mm_prefetch::<_MM_HINT_T0>(ap.wrapping_add(128));
+                }
+                let r0 = if USE_C16 { *c1_ptr.add(c_q) as usize } else { (*pk_ptr.add(c_q) as usize) >> 8 };
+                let ap = a1_pairs_b.add(r0 << 4).cast::<f64>();
+                let p02 = _mm256_set_m128d(_mm_loadu_pd(ap.add(4)), _mm_loadu_pd(ap));
+                let p13 = _mm256_set_m128d(_mm_loadu_pd(ap.add(6)), _mm_loadu_pd(ap.add(2)));
+                let p46 = _mm256_set_m128d(_mm_loadu_pd(ap.add(12)), _mm_loadu_pd(ap.add(8)));
+                let p57 = _mm256_set_m128d(_mm_loadu_pd(ap.add(14)), _mm_loadu_pd(ap.add(10)));
+                let p8 = _mm_loadu_pd(ap.add(16));
+                let p9 = _mm_loadu_pd(ap.add(18));
+                (
+                    _mm256_unpacklo_pd(p02, p13),
+                    _mm256_unpackhi_pd(p02, p13),
+                    _mm256_unpacklo_pd(p46, p57),
+                    _mm256_unpackhi_pd(p46, p57),
+                    _mm_unpacklo_pd(p8, p9),
+                    _mm_unpackhi_pd(p8, p9),
+                )
+            } else {
+                if DO_PREFETCH && c_q + 49 < ncells {
+                    if USE_C16 {
+                        let nx = c1_ptr.add(c_q + 40);
+                        for off in 0..10usize {
+                            _mm_prefetch::<_MM_HINT_T0>(a1_pairs_b.add((*nx.add(off) as usize) << 4).cast::<i8>());
+                        }
+                    } else {
+                        let nx = pk_ptr.add(c_q + 40);
+                        for off in 0..10usize {
+                            _mm_prefetch::<_MM_HINT_T0>(a1_pairs_b.add(((*nx.add(off) as usize) >> 8) << 4).cast::<i8>());
+                        }
+                    }
+                }
+                macro_rules! ld_pair {
+                    ($i:expr) => {{
+                        let c1 = if USE_C16 { *c1_ptr.add(c_q + $i) as usize } else { (*pk_ptr.add(c_q + $i) as usize) >> 8 };
+                        _mm_loadu_pd(a1_pairs_b.add(c1 << 4).cast::<f64>())
+                    }};
+                }
+                let p02 = _mm256_set_m128d(ld_pair!(2), ld_pair!(0));
+                let p13 = _mm256_set_m128d(ld_pair!(3), ld_pair!(1));
+                let p46 = _mm256_set_m128d(ld_pair!(6), ld_pair!(4));
+                let p57 = _mm256_set_m128d(ld_pair!(7), ld_pair!(5));
+                let p8 = ld_pair!(8);
+                let p9 = ld_pair!(9);
+                (
+                    _mm256_unpacklo_pd(p02, p13),
+                    _mm256_unpackhi_pd(p02, p13),
+                    _mm256_unpacklo_pd(p46, p57),
+                    _mm256_unpackhi_pd(p46, p57),
+                    _mm_unpacklo_pd(p8, p9),
+                    _mm_unpackhi_pd(p8, p9),
+                )
+            };
+
+            let mut uk0 = _mm256_mul_pd(a0_0, g0);
+            let mut uk1 = _mm256_mul_pd(a0_1, g1);
+            let mut uk2 = _mm_mul_pd(a0_2, g2);
+            let mut be0 = _mm256_add_pd(la0_0, lg0);
+            let mut be1 = _mm256_add_pd(la0_1, lg1);
+            let mut be2 = _mm_add_pd(la0_2, lg2);
+            if USE_BETA0 {
+                uk0 = _mm256_mul_pd(uk0, _mm256_loadu_pd(ebp.add(q * 10)));
+                uk1 = _mm256_mul_pd(uk1, _mm256_loadu_pd(ebp.add(q * 10 + 4)));
+                uk2 = _mm_mul_pd(uk2, _mm_loadu_pd(ebp.add(q * 10 + 8)));
+                be0 = _mm256_add_pd(be0, _mm256_loadu_pd(lp.add(q * 10)));
+                be1 = _mm256_add_pd(be1, _mm256_loadu_pd(lp.add(q * 10 + 4)));
+                be2 = _mm_add_pd(be2, _mm_loadu_pd(lp.add(q * 10 + 8)));
+            }
+            _mm256_storeu_pd(ukp.add(q * 10), uk0);
+            _mm256_storeu_pd(ukp.add(q * 10 + 4), uk1);
+            _mm_storeu_pd(ukp.add(q * 10 + 8), uk2);
+            let ep = eta_t_base.add(c_q - base_c);
+            _mm256_storeu_pd(ep, be0);
+            _mm256_storeu_pd(ep.add(4), be1);
+            _mm_storeu_pd(ep.add(8), be2);
+            let s4 = _mm256_add_pd(uk0, uk1);
+            let s2 = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd::<1>(s4)), uk2);
+            *sm_p.add(q) = _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2));
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(never)]
+unsafe fn sinkhorn_pass1_pure_tile_id10_avx2<const USE_BETA0: bool, const DO_PREFETCH: bool, const CONTIG10: bool, const USE_C16: bool>(
+    ctx: &SinkhornP1TileCtx,
+    mut s: usize,
+    mut seg_c: usize,
+    tile_lim: usize,
+) -> (usize, usize) {
+    use std::arch::x86_64::*;
+
+    // SAFETY: caller guarantees `s <= ctx.s1 <= st.g1`, `tile_lim - ctx.base_c <= mu_t.len()`, `c1_ptr` valid for `ncells` and `all_id10_nb2` when `USE_C16`,
+    // valid `a0`/`la0`/`a1_pairs`/`sy1`/`x`/`pk`.
+    unsafe {
+        let s1 = ctx.s1;
+        let base_c = ctx.base_c;
+        let co_ptr = ctx.co_ptr;
+        let pk_ptr = ctx.pk_ptr;
+        let sy1_ptr = ctx.sy1_ptr;
+        let x_all_ptr = ctx.x_all_ptr;
+        let b0 = ctx.b0;
+        let mu_t_base = ctx.mu_t_base;
+        let eta_t_base = ctx.eta_t_base;
 
         const BATCH_SEGS: usize = 32;
-        let mut lin_tile = Align32([0.0f64; BATCH_SEGS * 10]);
-        let mut eb_tile = Align32([0.0f64; BATCH_SEGS * 10]);
-        let mut uk_tile = Align32([0.0f64; BATCH_SEGS * 10]);
-        let mut sm_arr = Align32([0.0f64; BATCH_SEGS]);
-        let mut a1_arr = Align32([0.0f64; BATCH_SEGS]);
-        let mut la1_arr = Align32([0.0f64; BATCH_SEGS]);
+        let mut lin_tile = std::mem::MaybeUninit::<Align32<{ BATCH_SEGS * 10 }>>::uninit();
+        let mut eb_tile = std::mem::MaybeUninit::<Align32<{ BATCH_SEGS * 10 }>>::uninit();
+        let mut uk_tile = std::mem::MaybeUninit::<Align32<{ BATCH_SEGS * 10 }>>::uninit();
+        let mut sm_arr = std::mem::MaybeUninit::<Align32<BATCH_SEGS>>::uninit();
+        let mut a1_arr = std::mem::MaybeUninit::<Align32<BATCH_SEGS>>::uninit();
+        let mut la1_arr = std::mem::MaybeUninit::<Align32<BATCH_SEGS>>::uninit();
+        let lp = lin_tile.as_mut_ptr().cast::<f64>();
+        let ebp = eb_tile.as_mut_ptr().cast::<f64>();
+        let ukp = uk_tile.as_mut_ptr().cast::<f64>();
+        let sm_p = sm_arr.as_mut_ptr().cast::<f64>();
+        let a1_p = a1_arr.as_mut_ptr().cast::<f64>();
+        let la1_p = la1_arr.as_mut_ptr().cast::<f64>();
 
         while s + 4 <= s1 && seg_c + 40 <= tile_lim {
             let max_by_tile = ((tile_lim - seg_c) / 10) & !3;
@@ -36934,6 +37249,8 @@ unsafe fn sinkhorn_pass1_pure_tile_id10_avx2<const USE_BETA0: bool, const DO_PRE
             if CONTIG10 || USE_C16 {
                 n_b = max_b;
             } else {
+                let id_c0_8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+                let mask_ff_8 = _mm256_set1_epi32(0xff);
                 let mut sc_chk = seg_c;
                 while n_b < max_b {
                     if *co_ptr.add(s + n_b + 1) as usize != sc_chk + 10
@@ -36953,101 +37270,18 @@ unsafe fn sinkhorn_pass1_pure_tile_id10_avx2<const USE_BETA0: bool, const DO_PRE
             }
 
             if USE_BETA0 {
-                sinkhorn_lin_exp_k1_avx2(x_all_ptr.add(seg_c), b0, lin_tile.0.as_mut_ptr(), eb_tile.0.as_mut_ptr(), n_b * 10);
+                sinkhorn_lin_exp_k1_avx2(x_all_ptr.add(seg_c), b0, lp, ebp, n_b * 10);
             }
 
-            let lp = lin_tile.0.as_ptr();
-            let ebp = eb_tile.0.as_ptr();
-            let ukp = uk_tile.0.as_mut_ptr();
-            for q in 0..n_b {
-                let c_q = seg_c + q * 10;
-                let s_q = s + q;
-                let is_c10 = CONTIG10 && ((*contig_bits_ptr.add(s_q >> 6) >> (s_q & 63)) & 1) != 0;
-                let (p01, p23, p45, p67, p8, p9) = if is_c10 {
-                    if DO_PREFETCH && c_q + 69 < ncells {
-                        let r0_n = if USE_C16 { *c1_ptr.add(c_q + 60) as usize } else { (*pk_ptr.add(c_q + 60) as usize) >> 8 };
-                        let ap = a1_pairs_ptr.add(r0_n * 2);
-                        _mm_prefetch::<_MM_HINT_T0>(ap.cast::<i8>());
-                        _mm_prefetch::<_MM_HINT_T0>(ap.add(8).cast::<i8>());
-                        _mm_prefetch::<_MM_HINT_T0>(ap.add(16).cast::<i8>());
-                    }
-                    let r0 = if USE_C16 { *c1_ptr.add(c_q) as usize } else { (*pk_ptr.add(c_q) as usize) >> 8 };
-                    let ap = a1_pairs_ptr.add(r0 * 2);
-                    (
-                        _mm256_loadu_pd(ap),
-                        _mm256_loadu_pd(ap.add(4)),
-                        _mm256_loadu_pd(ap.add(8)),
-                        _mm256_loadu_pd(ap.add(12)),
-                        _mm_loadu_pd(ap.add(16)),
-                        _mm_loadu_pd(ap.add(18)),
-                    )
-                } else {
-                    if DO_PREFETCH && c_q + 69 < ncells {
-                        if USE_C16 {
-                            let nx = c1_ptr.add(c_q + 60);
-                            for off in 0..10usize {
-                                _mm_prefetch::<_MM_HINT_T0>(a1_pairs_ptr.add((*nx.add(off) as usize) * 2).cast::<i8>());
-                            }
-                        } else {
-                            let nx = pk_ptr.add(c_q + 60);
-                            for off in 0..10usize {
-                                _mm_prefetch::<_MM_HINT_T0>(a1_pairs_ptr.add(((*nx.add(off) as usize) >> 8) * 2).cast::<i8>());
-                            }
-                        }
-                    }
-                    macro_rules! ld_pair {
-                        ($i:expr) => {{
-                            let c1 = if USE_C16 { *c1_ptr.add(c_q + $i) as usize } else { (*pk_ptr.add(c_q + $i) as usize) >> 8 };
-                            _mm_loadu_pd(a1_pairs_ptr.add(c1 * 2))
-                        }};
-                    }
-                    (
-                        _mm256_set_m128d(ld_pair!(1), ld_pair!(0)),
-                        _mm256_set_m128d(ld_pair!(3), ld_pair!(2)),
-                        _mm256_set_m128d(ld_pair!(5), ld_pair!(4)),
-                        _mm256_set_m128d(ld_pair!(7), ld_pair!(6)),
-                        ld_pair!(8),
-                        ld_pair!(9),
-                    )
-                };
-                let g0 = _mm256_permute4x64_pd::<0xD8>(_mm256_unpacklo_pd(p01, p23));
-                let lg0 = _mm256_permute4x64_pd::<0xD8>(_mm256_unpackhi_pd(p01, p23));
-                let g1 = _mm256_permute4x64_pd::<0xD8>(_mm256_unpacklo_pd(p45, p67));
-                let lg1 = _mm256_permute4x64_pd::<0xD8>(_mm256_unpackhi_pd(p45, p67));
-                let g2 = _mm_unpacklo_pd(p8, p9);
-                let lg2 = _mm_unpackhi_pd(p8, p9);
+            sinkhorn_p1_pure_loop1_avx2::<USE_BETA0, DO_PREFETCH, CONTIG10, USE_C16>(
+                ctx, s, seg_c, n_b, ebp, lp, ukp, sm_p,
+            );
 
-                let mut uk0 = _mm256_mul_pd(a0_0, g0);
-                let mut uk1 = _mm256_mul_pd(a0_1, g1);
-                let mut uk2 = _mm_mul_pd(a0_2, g2);
-                let mut be0 = _mm256_add_pd(la0_0, lg0);
-                let mut be1 = _mm256_add_pd(la0_1, lg1);
-                let mut be2 = _mm_add_pd(la0_2, lg2);
-                if USE_BETA0 {
-                    uk0 = _mm256_mul_pd(uk0, _mm256_loadu_pd(ebp.add(q * 10)));
-                    uk1 = _mm256_mul_pd(uk1, _mm256_loadu_pd(ebp.add(q * 10 + 4)));
-                    uk2 = _mm_mul_pd(uk2, _mm_loadu_pd(ebp.add(q * 10 + 8)));
-                    be0 = _mm256_add_pd(be0, _mm256_loadu_pd(lp.add(q * 10)));
-                    be1 = _mm256_add_pd(be1, _mm256_loadu_pd(lp.add(q * 10 + 4)));
-                    be2 = _mm_add_pd(be2, _mm_loadu_pd(lp.add(q * 10 + 8)));
-                }
-                _mm256_storeu_pd(ukp.add(q * 10), uk0);
-                _mm256_storeu_pd(ukp.add(q * 10 + 4), uk1);
-                _mm_storeu_pd(ukp.add(q * 10 + 8), uk2);
-                let ep = eta_t_base.add(c_q - base_c);
-                _mm256_storeu_pd(ep, be0);
-                _mm256_storeu_pd(ep.add(4), be1);
-                _mm_storeu_pd(ep.add(8), be2);
-                let s4 = _mm256_add_pd(uk0, uk1);
-                let s2 = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd::<1>(s4)), uk2);
-                *sm_arr.0.get_unchecked_mut(q) = _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2));
-            }
-
-            sinkhorn_div_ln_avx2(sy1_ptr.add(s), sm_arr.0.as_ptr(), a1_arr.0.as_mut_ptr(), la1_arr.0.as_mut_ptr(), n_b);
+            sinkhorn_div_ln_avx2(sy1_ptr.add(s), sm_p, a1_p, la1_p, n_b);
 
             for q in 0..n_b {
-                let va1_4 = _mm256_set1_pd(*a1_arr.0.get_unchecked(q));
-                let vla1_4 = _mm256_set1_pd(*la1_arr.0.get_unchecked(q));
+                let va1_4 = _mm256_set1_pd(*a1_p.add(q));
+                let vla1_4 = _mm256_set1_pd(*la1_p.add(q));
                 let rel = (seg_c + q * 10) - base_c;
                 let mp = mu_t_base.add(rel);
                 let ep = eta_t_base.add(rel);
@@ -37733,31 +37967,45 @@ unsafe fn sinkhorn_fused_nb2_r2_avx2<const WANT_DRIFT: bool>(
             // SAFETY: pointers and tile bounds verified above.
             (s, seg_c) = unsafe {
                 if pure_feasible {
+                    let sp1_ctx = SinkhornP1TileCtx {
+                        s1,
+                        ncells,
+                        base_c,
+                        co_ptr,
+                        pk_ptr,
+                        c1_ptr: c1_p,
+                        contig_bits_ptr,
+                        a0_ptr,
+                        la0_ptr,
+                        a1_pairs_ptr,
+                        sy1_ptr,
+                        x_all_ptr,
+                        b0,
+                        mu_t_base: mu_t.as_mut_ptr(),
+                        eta_t_base: eta_t.as_mut_ptr(),
+                    };
                     macro_rules! call_sp1 {
-                        ($ub:expr, $dp:expr, $c10:expr, $u16:expr, $c1p:expr) => {
-                            sinkhorn_pass1_pure_tile_id10_avx2::<$ub, $dp, $c10, $u16>(
-                                s, s1, seg_c, tile_lim, ncells, co_ptr, pk_ptr, $c1p, contig_bits_ptr, a0_ptr, la0_ptr, a1_pairs_ptr, sy1_ptr, x_all_ptr,
-                                b0, mu_t.as_mut_ptr(), eta_t.as_mut_ptr(), base_c,
-                            )
+                        ($ub:expr, $dp:expr, $c10:expr, $u16:expr) => {
+                            sinkhorn_pass1_pure_tile_id10_avx2::<$ub, $dp, $c10, $u16>(&sp1_ctx, s, seg_c, tile_lim)
                         };
                     }
                     match (use_beta0, do_prefetch, has_c10, use_c16) {
-                        (true, true, true, true) => call_sp1!(true, true, true, true, c1_p),
-                        (true, true, true, false) => call_sp1!(true, true, true, false, std::ptr::null()),
-                        (true, true, false, true) => call_sp1!(true, true, false, true, c1_p),
-                        (true, true, false, false) => call_sp1!(true, true, false, false, std::ptr::null()),
-                        (true, false, true, true) => call_sp1!(true, false, true, true, c1_p),
-                        (true, false, true, false) => call_sp1!(true, false, true, false, std::ptr::null()),
-                        (true, false, false, true) => call_sp1!(true, false, false, true, c1_p),
-                        (true, false, false, false) => call_sp1!(true, false, false, false, std::ptr::null()),
-                        (false, true, true, true) => call_sp1!(false, true, true, true, c1_p),
-                        (false, true, true, false) => call_sp1!(false, true, true, false, std::ptr::null()),
-                        (false, true, false, true) => call_sp1!(false, true, false, true, c1_p),
-                        (false, true, false, false) => call_sp1!(false, true, false, false, std::ptr::null()),
-                        (false, false, true, true) => call_sp1!(false, false, true, true, c1_p),
-                        (false, false, true, false) => call_sp1!(false, false, true, false, std::ptr::null()),
-                        (false, false, false, true) => call_sp1!(false, false, false, true, c1_p),
-                        (false, false, false, false) => call_sp1!(false, false, false, false, std::ptr::null()),
+                        (true, true, true, true) => call_sp1!(true, true, true, true),
+                        (true, true, true, false) => call_sp1!(true, true, true, false),
+                        (true, true, false, true) => call_sp1!(true, true, false, true),
+                        (true, true, false, false) => call_sp1!(true, true, false, false),
+                        (true, false, true, true) => call_sp1!(true, false, true, true),
+                        (true, false, true, false) => call_sp1!(true, false, true, false),
+                        (true, false, false, true) => call_sp1!(true, false, false, true),
+                        (true, false, false, false) => call_sp1!(true, false, false, false),
+                        (false, true, true, true) => call_sp1!(false, true, true, true),
+                        (false, true, true, false) => call_sp1!(false, true, true, false),
+                        (false, true, false, true) => call_sp1!(false, true, false, true),
+                        (false, true, false, false) => call_sp1!(false, true, false, false),
+                        (false, false, true, true) => call_sp1!(false, false, true, true),
+                        (false, false, true, false) => call_sp1!(false, false, true, false),
+                        (false, false, false, true) => call_sp1!(false, false, false, true),
+                        (false, false, false, false) => call_sp1!(false, false, false, false),
                     }
                 } else {
                     match (use_beta0, do_prefetch) {
@@ -37849,38 +38097,66 @@ unsafe fn sinkhorn_fused_nb2_r2_avx2<const WANT_DRIFT: bool>(
                     let e_p = eta_t.as_ptr().add(c2_start - base_c);
                     if pure_feasible {
                         let cbuf_p = if fuse { buf.cbuf.as_mut_ptr() } else { std::ptr::null_mut() };
-                        let p3_acc_ptr = &mut p3_acc as *mut Pass3Id10Acc;
+                        let p3_ctx = Pass3TileCtx {
+                            s0,
+                            ncells,
+                            ld,
+                            co_ptr,
+                            kinds_ptr,
+                            pk_ptr,
+                            c1_ptr: c1_p,
+                            contig_bits_ptr,
+                            y_all_ptr,
+                            x_all_ptr,
+                            n1_next_p: n1_out.as_mut_ptr(),
+                            inv_n1_next_p: inv_n1_out.as_mut_ptr(),
+                            b1_next_p: b1_out.as_mut_ptr(),
+                            acc1_ptr,
+                            cbuf_p,
+                            p3_acc: &mut p3_acc as *mut Pass3Id10Acc,
+                        };
+                        let mut p3_run = Pass3Run {
+                            stats_4: [stats.wsum, stats.b1sq, gx0, sxx0],
+                            sw: stats.sw,
+                            s2,
+                            s_hi: s,
+                            c2_start,
+                            ncol,
+                            w_p,
+                        };
                         macro_rules! call_sp3 {
-                            ($dp:expr, $fs:expr, $ai:expr, $c10:expr, $u16:expr, $cb:expr, $c1p:expr) => {
-                                coupled_pass3_nb2_r2_id10_avx2::<$dp, $fs, $ai, $c10, $u16>(
-                                    s2, s, c2_start, s0, ncells, ld, ncol, co_ptr, kinds_ptr, pk_ptr, $c1p, contig_bits_ptr, w_p,
-                                    y_all_ptr, x_all_ptr, n1_out.as_mut_ptr(), inv_n1_out.as_mut_ptr(), b1_out.as_mut_ptr(),
-                                    acc1_ptr, $cb, p3_acc_ptr, &mut stats, &mut gx0, &mut sxx0,
-                                )
+                            ($dp:expr, $fs:expr, $ai:expr, $c10:expr, $u16:expr) => {
+                                coupled_pass3_nb2_r2_id10_avx2::<$dp, $fs, $ai, $c10, $u16>(&p3_ctx, &mut p3_run)
                             };
                         }
                         match (do_prefetch, fuse, all_id10, has_c10, use_c16) {
-                            (true, true, true, true, true) => call_sp3!(true, true, true, true, true, cbuf_p, c1_p),
-                            (true, true, true, true, false) => call_sp3!(true, true, true, true, false, cbuf_p, std::ptr::null()),
-                            (true, true, true, false, true) => call_sp3!(true, true, true, false, true, cbuf_p, c1_p),
-                            (true, true, true, false, false) => call_sp3!(true, true, true, false, false, cbuf_p, std::ptr::null()),
-                            (true, true, false, _, _) => call_sp3!(true, true, false, false, false, cbuf_p, std::ptr::null()),
-                            (true, false, true, true, true) => call_sp3!(true, false, true, true, true, std::ptr::null_mut(), c1_p),
-                            (true, false, true, true, false) => call_sp3!(true, false, true, true, false, std::ptr::null_mut(), std::ptr::null()),
-                            (true, false, true, false, true) => call_sp3!(true, false, true, false, true, std::ptr::null_mut(), c1_p),
-                            (true, false, true, false, false) => call_sp3!(true, false, true, false, false, std::ptr::null_mut(), std::ptr::null()),
-                            (true, false, false, _, _) => call_sp3!(true, false, false, false, false, std::ptr::null_mut(), std::ptr::null()),
-                            (false, true, true, true, true) => call_sp3!(false, true, true, true, true, cbuf_p, c1_p),
-                            (false, true, true, true, false) => call_sp3!(false, true, true, true, false, cbuf_p, std::ptr::null()),
-                            (false, true, true, false, true) => call_sp3!(false, true, true, false, true, cbuf_p, c1_p),
-                            (false, true, true, false, false) => call_sp3!(false, true, true, false, false, cbuf_p, std::ptr::null()),
-                            (false, true, false, _, _) => call_sp3!(false, true, false, false, false, cbuf_p, std::ptr::null()),
-                            (false, false, true, true, true) => call_sp3!(false, false, true, true, true, std::ptr::null_mut(), c1_p),
-                            (false, false, true, true, false) => call_sp3!(false, false, true, true, false, std::ptr::null_mut(), std::ptr::null()),
-                            (false, false, true, false, true) => call_sp3!(false, false, true, false, true, std::ptr::null_mut(), c1_p),
-                            (false, false, true, false, false) => call_sp3!(false, false, true, false, false, std::ptr::null_mut(), std::ptr::null()),
-                            (false, false, false, _, _) => call_sp3!(false, false, false, false, false, std::ptr::null_mut(), std::ptr::null()),
+                            (true, true, true, true, true) => call_sp3!(true, true, true, true, true),
+                            (true, true, true, true, false) => call_sp3!(true, true, true, true, false),
+                            (true, true, true, false, true) => call_sp3!(true, true, true, false, true),
+                            (true, true, true, false, false) => call_sp3!(true, true, true, false, false),
+                            (true, true, false, _, _) => call_sp3!(true, true, false, false, false),
+                            (true, false, true, true, true) => call_sp3!(true, false, true, true, true),
+                            (true, false, true, true, false) => call_sp3!(true, false, true, true, false),
+                            (true, false, true, false, true) => call_sp3!(true, false, true, false, true),
+                            (true, false, true, false, false) => call_sp3!(true, false, true, false, false),
+                            (true, false, false, _, _) => call_sp3!(true, false, false, false, false),
+                            (false, true, true, true, true) => call_sp3!(false, true, true, true, true),
+                            (false, true, true, true, false) => call_sp3!(false, true, true, true, false),
+                            (false, true, true, false, true) => call_sp3!(false, true, true, false, true),
+                            (false, true, true, false, false) => call_sp3!(false, true, true, false, false),
+                            (false, true, false, _, _) => call_sp3!(false, true, false, false, false),
+                            (false, false, true, true, true) => call_sp3!(false, false, true, true, true),
+                            (false, false, true, true, false) => call_sp3!(false, false, true, true, false),
+                            (false, false, true, false, true) => call_sp3!(false, false, true, false, true),
+                            (false, false, true, false, false) => call_sp3!(false, false, true, false, false),
+                            (false, false, false, _, _) => call_sp3!(false, false, false, false, false),
                         }
+                        stats.sw = p3_run.sw;
+                        stats.wsum = p3_run.stats_4[0];
+                        stats.b1sq = p3_run.stats_4[1];
+                        gx0 = p3_run.stats_4[2];
+                        sxx0 = p3_run.stats_4[3];
+                        (p3_run.s2, p3_run.c2_start, p3_run.ncol)
                     } else {
                         match (do_prefetch, fuse, all_id10) {
                             (true, true, true) => sinkhorn_pass3_nb2_r2_id10_avx2::<true, true, true>(
@@ -57657,5 +57933,169 @@ mod tests {
                 assert_eq!(d_t1, d_t4, "serial pa dots mismatch r={r} weighted={weighted}");
             }
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn p160_pass3_and_sinkhorn_avx2_exact_parity() {
+        if !has_avx2_fma() {
+            return;
+        }
+        // 1. `sinkhorn_sum_ylny_avx2` boundary coverage around 0, 1, 1023, 1024, 4095, 4096, negatives, fractions, >64 outliers.
+        let mut y_edge = vec![0.0, -0.0, 1.0, 2.0, 1023.0, 1024.0, 4095.0, 4096.0, -0.5, -5.0, 3.5, 100.25, 4095.5, 5000.0];
+        for k in 0..80usize {
+            y_edge.push(4096.0 + k as f64);
+            y_edge.push((k % 4096) as f64);
+        }
+        let exp_edge: f64 = y_edge.iter().filter(|&&v| v > 0.0).map(|&v| v * v.ln()).sum();
+        let got_edge = unsafe { sinkhorn_sum_ylny_avx2(y_edge.as_ptr(), y_edge.len()) };
+        assert!((got_edge - exp_edge).abs() <= 1e-11 * exp_edge.abs().max(1.0), "ylny edge {got_edge} vs {exp_edge}");
+
+        // 2. `sinkhorn_p1_k1_id10_inner_avx2::<CONTIG10, USE_C16>` + `coupled_pass3_nb2_r2_id10_avx2` parity (`g1 >= 256` for contig10).
+        let g1 = 275usize;
+        let g2 = 64usize;
+        let n = g1 * 10;
+        let mut f1 = Vec::with_capacity(n);
+        let mut f2 = Vec::with_capacity(n);
+        let mut f3 = Vec::with_capacity(n);
+        let mut y_v = Vec::with_capacity(n);
+        let mut x_v = Vec::with_capacity(n);
+        let mut rng = 0x5160_cafe_1234_5678u64;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng >> 32
+        };
+        for s in 0..g1 {
+            let r0 = ((s * 5) % (g2 - 10)) as u32;
+            let is_c10 = s % 3 != 0;
+            for j in 0..10u32 {
+                f1.push(s as u32);
+                f2.push(j);
+                f3.push(if is_c10 { r0 + j } else { (r0 + j * 3) % g2 as u32 });
+                y_v.push(if s % 17 == 0 { 1e-4 } else { (next() % 12) as f64 });
+                x_v.push(((next() % 200) as f64) * 0.01 - 1.0);
+            }
+        }
+        let mk = |codes: Vec<u32>, g: usize| Term {
+            factors: vec![0],
+            codes: codes.into(),
+            g,
+            intercept: true,
+            slopes: Vec::new(),
+            slope_vars: Vec::new(),
+            save: false,
+        };
+        let terms = vec![mk(f1, g1), mk(f2, 10), mk(f3, g2)];
+        with_pool(1, |pool| {
+            let st = crate::structure::build_with_large_cap_sorted(&terms, Some(&[true, false, false]), n, 32, 32, pool).unwrap();
+            let (pk, _) = st.force_packed_nb2(pool).unwrap();
+            let c1_sl = st.force_c1_id10_u16(pool).unwrap();
+            let kinds = st.force_seg_c1_kind(pool).unwrap();
+            let c10_bits = st.seg_contig10_bits(pool).unwrap();
+
+            let mut sy1_ref = vec![0.0; g1];
+            let mut sy0_ref = [0.0; 10];
+            let mut sm0_ref = [0.0; 10];
+            let mut lp_ref = vec![0.0; 2 * g2];
+            let (mut gx_ref, mut sxx_ref, mut syx_ref) = (0.0, 0.0, 0.0);
+            let r0 = unsafe {
+                sinkhorn_p1_k1_id10_avx2::<false>(
+                    0, g1, n, true, st.seg_off.as_ptr(), pk.as_ptr(), std::ptr::null(), kinds.as_ptr(),
+                    y_v.as_ptr(), x_v.as_ptr(), sy1_ref.as_mut_ptr(), sy0_ref.as_mut_ptr(), sm0_ref.as_mut_ptr(),
+                    lp_ref.as_mut_ptr(), &mut gx_ref, &mut sxx_ref, &mut syx_ref,
+                )
+            };
+
+            let mut sy1_c = vec![0.0; g1];
+            let mut sy0_c = [0.0; 10];
+            let mut sm0_c = [0.0; 10];
+            let mut lp_c = vec![0.0; 2 * g2];
+            let (mut gx_c, mut sxx_c, mut syx_c) = (0.0, 0.0, 0.0);
+            let ctx = SinkhornP1Ctx {
+                s0: 0,
+                n_segs: g1,
+                ncells: n,
+                do_prefetch: true,
+                co_ptr: st.seg_off.as_ptr(),
+                pk_ptr: pk.as_ptr(),
+                c1_ptr: c1_sl.as_ptr(),
+                contig_bits_ptr: c10_bits.as_ptr(),
+                kinds_ptr: kinds.as_ptr(),
+                y_all_ptr: y_v.as_ptr(),
+                x_all_ptr: x_v.as_ptr(),
+                sy1_t_ptr: sy1_c.as_mut_ptr(),
+                acc_sy0_ptr: sy0_c.as_mut_ptr(),
+                acc_sm0_ptr: sm0_c.as_mut_ptr(),
+                acc_last_pairs_ptr: lp_c.as_mut_ptr(),
+                acc_gx0: &mut gx_c,
+                acc_sxx0: &mut sxx_c,
+                acc_syx0: &mut syx_c,
+            };
+            let r1 = unsafe { sinkhorn_p1_k1_id10_inner_avx2::<true, true>(&ctx) };
+            assert_eq!(r0.0.to_bits(), r1.0.to_bits());
+            assert_eq!(r0.1, r1.1);
+            assert_eq!(r0.2, r1.2);
+            assert_eq!(sy1_c, sy1_ref);
+            assert_eq!(sy0_c, sy0_ref);
+            assert_eq!(sm0_c, sm0_ref);
+            for (i, (&a, &b)) in lp_c.iter().zip(&lp_ref).enumerate() {
+                assert!((a - b).abs() <= 1e-13, "lp[{i}] {a} vs {b}");
+            }
+            assert!((gx_c - gx_ref).abs() <= 1e-12 && (sxx_c - sxx_ref).abs() <= 1e-12 && (syx_c - syx_ref).abs() <= 1e-12);
+
+            // 3. `coupled_pass3_nb2_r2_id10_avx2` (`CONTIG10=true, USE_C16=true` vs `CONTIG10=false, USE_C16=false`, >32 segs + tail).
+            let w_v: Vec<f64> = (0..n).map(|i| 0.5 + ((i * 37) % 100) as f64 * 0.01).collect();
+            for fuse in [false, true] {
+                let ld = 64usize;
+                let mut n1_a = vec![0.0; g1];
+                let mut in1_a = vec![0.0; g1];
+                let mut b1_a = vec![0.0; g1 * 2];
+                let mut acc1_a = vec![0.0; g2 * 4];
+                let mut cbuf_a = vec![0.0; 10 * ld];
+                let mut p3_a = Pass3Id10Acc::zeroed();
+                let mut run_a = Pass3Run { stats_4: [0.0; 4], sw: 0.0, s2: 0, s_hi: 51, c2_start: 0, ncol: 0, w_p: w_v.as_ptr() };
+                let ctx_a = Pass3TileCtx {
+                    s0: 0, ncells: n, ld, co_ptr: st.seg_off.as_ptr(), kinds_ptr: kinds.as_ptr(), pk_ptr: pk.as_ptr(),
+                    c1_ptr: std::ptr::null(), contig_bits_ptr: std::ptr::null(), y_all_ptr: y_v.as_ptr(), x_all_ptr: x_v.as_ptr(),
+                    n1_next_p: n1_a.as_mut_ptr(), inv_n1_next_p: in1_a.as_mut_ptr(), b1_next_p: b1_a.as_mut_ptr(),
+                    acc1_ptr: acc1_a.as_mut_ptr(), cbuf_p: cbuf_a.as_mut_ptr(), p3_acc: &mut p3_a,
+                };
+                let mut n1_b = vec![0.0; g1];
+                let mut in1_b = vec![0.0; g1];
+                let mut b1_b = vec![0.0; g1 * 2];
+                let mut acc1_b = vec![0.0; g2 * 4];
+                let mut cbuf_b = vec![0.0; 10 * ld];
+                let mut p3_b = Pass3Id10Acc::zeroed();
+                let mut run_b = Pass3Run { stats_4: [0.0; 4], sw: 0.0, s2: 0, s_hi: 51, c2_start: 0, ncol: 0, w_p: w_v.as_ptr() };
+                let ctx_b = Pass3TileCtx {
+                    s0: 0, ncells: n, ld, co_ptr: st.seg_off.as_ptr(), kinds_ptr: kinds.as_ptr(), pk_ptr: pk.as_ptr(),
+                    c1_ptr: c1_sl.as_ptr(), contig_bits_ptr: c10_bits.as_ptr(), y_all_ptr: y_v.as_ptr(), x_all_ptr: x_v.as_ptr(),
+                    n1_next_p: n1_b.as_mut_ptr(), inv_n1_next_p: in1_b.as_mut_ptr(), b1_next_p: b1_b.as_mut_ptr(),
+                    acc1_ptr: acc1_b.as_mut_ptr(), cbuf_p: cbuf_b.as_mut_ptr(), p3_acc: &mut p3_b,
+                };
+                unsafe {
+                    if fuse {
+                        coupled_pass3_nb2_r2_id10_avx2::<true, true, true, false, false>(&ctx_a, &mut run_a);
+                        coupled_pass3_nb2_r2_id10_avx2::<true, true, true, true, true>(&ctx_b, &mut run_b);
+                    } else {
+                        coupled_pass3_nb2_r2_id10_avx2::<true, false, true, false, false>(&ctx_a, &mut run_a);
+                        coupled_pass3_nb2_r2_id10_avx2::<true, false, true, true, true>(&ctx_b, &mut run_b);
+                    }
+                }
+                assert_eq!((run_a.s2, run_a.c2_start, run_a.ncol), (run_b.s2, run_b.c2_start, run_b.ncol));
+                assert_eq!(run_a.sw.to_bits(), run_b.sw.to_bits());
+                assert_eq!(n1_a, n1_b);
+                assert_eq!(in1_a, in1_b);
+                assert_eq!(b1_a, b1_b);
+                assert_eq!(cbuf_a, cbuf_b);
+                for i in 0..4 {
+                    assert_eq!(run_a.stats_4[i].to_bits(), run_b.stats_4[i].to_bits(), "stats_4[{i}] fuse={fuse}");
+                }
+                for (i, (&a, &b)) in acc1_a.iter().zip(&acc1_b).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "acc1[{i}] fuse={fuse}");
+                }
+            }
+        })
+        .unwrap();
     }
 }

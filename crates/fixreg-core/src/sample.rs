@@ -401,14 +401,254 @@ fn separated(family: Family, ysum: f64, count: f64) -> bool {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn count_range_avx2(h: &mut [u32], t: TermCodes, alive: &[bool], sep_bits: Option<(Family, &[u64])>, r: Range<usize>) {
+    use std::arch::x86_64::*;
+
+    let r_start = r.start;
+    let codes = &t.codes[r.clone()];
+    let al = &alive[r];
+    let len = codes.len();
+    let g = t.g;
+    let c_ptr = codes.as_ptr();
+    let al_ptr = al.as_ptr();
+    let h_ptr = h.as_mut_ptr();
+    let do_pref = g >= 16_384;
+    let vg = _mm256_set1_epi32(g as u32 as i32);
+
+    macro_rules! codes_lt_g_64 {
+        ($p:expr) => {{
+            let p = ($p).cast::<__m256i>();
+            let m0 = _mm256_max_epu32(_mm256_loadu_si256(p), _mm256_loadu_si256(p.add(1)));
+            let m1 = _mm256_max_epu32(_mm256_loadu_si256(p.add(2)), _mm256_loadu_si256(p.add(3)));
+            let m2 = _mm256_max_epu32(_mm256_loadu_si256(p.add(4)), _mm256_loadu_si256(p.add(5)));
+            let m3 = _mm256_max_epu32(_mm256_loadu_si256(p.add(6)), _mm256_loadu_si256(p.add(7)));
+            let mx = _mm256_max_epu32(_mm256_max_epu32(m0, m1), _mm256_max_epu32(m2, m3));
+            _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_max_epu32(mx, vg), mx))) == 0
+        }};
+    }
+    macro_rules! codes_lt_g_16 {
+        ($p:expr) => {{
+            let p = ($p).cast::<__m256i>();
+            let mx = _mm256_max_epu32(_mm256_loadu_si256(p), _mm256_loadu_si256(p.add(1)));
+            _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_max_epu32(mx, vg), mx))) == 0
+        }};
+    }
+
+    // SAFETY: `codes.len() == al.len() == len`, `g <= u32::MAX`, and slice bounds are asserted per branch.
+    unsafe {
+        match sep_bits {
+            None => {
+                assert!(h.len() >= g);
+                let mut k = 0usize;
+                while k + 64 <= len {
+                    let ap = al_ptr.add(k).cast::<u64>();
+                    let w0 = ap.read_unaligned();
+                    let w1 = ap.add(1).read_unaligned();
+                    let w2 = ap.add(2).read_unaligned();
+                    let w3 = ap.add(3).read_unaligned();
+                    let w4 = ap.add(4).read_unaligned();
+                    let w5 = ap.add(5).read_unaligned();
+                    let w6 = ap.add(6).read_unaligned();
+                    let w7 = ap.add(7).read_unaligned();
+                    let all_alive = (w0 & w1 & w2 & w3 & w4 & w5 & w6 & w7) == 0x0101_0101_0101_0101u64;
+                    let any_alive = (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) != 0;
+                    if all_alive {
+                        assert!(codes_lt_g_64!(c_ptr.add(k)));
+                        if do_pref && k + 80 <= len && codes_lt_g_16!(c_ptr.add(k + 64)) {
+                            let mut b = 0usize;
+                            while b < 64 {
+                                let idx = k + b;
+                                _mm_prefetch::<_MM_HINT_T0>(h_ptr.add(*c_ptr.add(idx + 12) as usize).cast::<i8>());
+                                _mm_prefetch::<_MM_HINT_T0>(h_ptr.add(*c_ptr.add(idx + 13) as usize).cast::<i8>());
+                                _mm_prefetch::<_MM_HINT_T0>(h_ptr.add(*c_ptr.add(idx + 14) as usize).cast::<i8>());
+                                _mm_prefetch::<_MM_HINT_T0>(h_ptr.add(*c_ptr.add(idx + 15) as usize).cast::<i8>());
+                                *h_ptr.add(*c_ptr.add(idx) as usize) += 1;
+                                *h_ptr.add(*c_ptr.add(idx + 1) as usize) += 1;
+                                *h_ptr.add(*c_ptr.add(idx + 2) as usize) += 1;
+                                *h_ptr.add(*c_ptr.add(idx + 3) as usize) += 1;
+                                b += 4;
+                            }
+                        } else {
+                            for b in 0..64 {
+                                *h_ptr.add(*c_ptr.add(k + b) as usize) += 1;
+                            }
+                        }
+                    } else if any_alive {
+                        for b in 0..64 {
+                            let idx = k + b;
+                            if *al_ptr.add(idx) {
+                                let c = *c_ptr.add(idx) as usize;
+                                assert!(c < g);
+                                *h_ptr.add(c) += 1;
+                            }
+                        }
+                    }
+                    k += 64;
+                }
+                while k < len {
+                    if *al_ptr.add(k) {
+                        let c = *c_ptr.add(k) as usize;
+                        assert!(c < g);
+                        *h_ptr.add(c) += 1;
+                    }
+                    k += 1;
+                }
+            }
+            Some((_, y_nz)) => {
+                assert!(h.len() >= 2 * g);
+                assert!(((r_start + len - 1) >> 6) < y_nz.len());
+                let y_ptr = y_nz.as_ptr();
+                let h_aligned = (h_ptr as usize) & 7 == 0;
+                let h64_ptr = h_ptr.cast::<u64>();
+                let mut k = 0usize;
+
+                macro_rules! bump_pair_checked {
+                    ($c:expr, $bit:expr) => {{
+                        let cc: usize = $c;
+                        assert!(cc < g);
+                        let p = h_ptr.add(cc * 2).cast::<u64>();
+                        let inc = 1u64 | (($bit as u64) << 32);
+                        p.write_unaligned(p.read_unaligned().wrapping_add(inc));
+                    }};
+                }
+
+                let head_rem = (64 - (r_start & 63)) & 63;
+                let head_end = head_rem.min(len);
+                if head_end > 0 {
+                    let yw = *y_ptr.add(r_start >> 6);
+                    while k < head_end {
+                        if *al_ptr.add(k) {
+                            let c = *c_ptr.add(k) as usize;
+                            let bit = (yw >> ((r_start + k) & 63)) & 1;
+                            bump_pair_checked!(c, bit);
+                        }
+                        k += 1;
+                    }
+                }
+
+                while k + 64 <= len {
+                    let yw = *y_ptr.add((r_start + k) >> 6);
+                    let ap = al_ptr.add(k).cast::<u64>();
+                    let w0 = ap.read_unaligned();
+                    let w1 = ap.add(1).read_unaligned();
+                    let w2 = ap.add(2).read_unaligned();
+                    let w3 = ap.add(3).read_unaligned();
+                    let w4 = ap.add(4).read_unaligned();
+                    let w5 = ap.add(5).read_unaligned();
+                    let w6 = ap.add(6).read_unaligned();
+                    let w7 = ap.add(7).read_unaligned();
+                    let all_alive = (w0 & w1 & w2 & w3 & w4 & w5 & w6 & w7) == 0x0101_0101_0101_0101u64;
+                    let any_alive = (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) != 0;
+                    if all_alive {
+                        assert!(codes_lt_g_64!(c_ptr.add(k)));
+                        if yw == 0 {
+                            if do_pref && k + 80 <= len && codes_lt_g_16!(c_ptr.add(k + 64)) {
+                                let mut b = 0usize;
+                                while b < 64 {
+                                    let idx = k + b;
+                                    _mm_prefetch::<_MM_HINT_T0>(h_ptr.add((*c_ptr.add(idx + 12) as usize) * 2).cast::<i8>());
+                                    _mm_prefetch::<_MM_HINT_T0>(h_ptr.add((*c_ptr.add(idx + 13) as usize) * 2).cast::<i8>());
+                                    _mm_prefetch::<_MM_HINT_T0>(h_ptr.add((*c_ptr.add(idx + 14) as usize) * 2).cast::<i8>());
+                                    _mm_prefetch::<_MM_HINT_T0>(h_ptr.add((*c_ptr.add(idx + 15) as usize) * 2).cast::<i8>());
+                                    *h_ptr.add((*c_ptr.add(idx) as usize) * 2) += 1;
+                                    *h_ptr.add((*c_ptr.add(idx + 1) as usize) * 2) += 1;
+                                    *h_ptr.add((*c_ptr.add(idx + 2) as usize) * 2) += 1;
+                                    *h_ptr.add((*c_ptr.add(idx + 3) as usize) * 2) += 1;
+                                    b += 4;
+                                }
+                            } else {
+                                for b in 0..64 {
+                                    *h_ptr.add((*c_ptr.add(k + b) as usize) * 2) += 1;
+                                }
+                            }
+                        } else {
+                            let mut bits = yw;
+                            let pref_safe = do_pref && k + 80 <= len && codes_lt_g_16!(c_ptr.add(k + 64));
+                            if h_aligned {
+                                if pref_safe {
+                                    let mut b = 0usize;
+                                    while b < 64 {
+                                        let idx = k + b;
+                                        _mm_prefetch::<_MM_HINT_T0>(h64_ptr.add(*c_ptr.add(idx + 12) as usize).cast::<i8>());
+                                        _mm_prefetch::<_MM_HINT_T0>(h64_ptr.add(*c_ptr.add(idx + 13) as usize).cast::<i8>());
+                                        _mm_prefetch::<_MM_HINT_T0>(h64_ptr.add(*c_ptr.add(idx + 14) as usize).cast::<i8>());
+                                        _mm_prefetch::<_MM_HINT_T0>(h64_ptr.add(*c_ptr.add(idx + 15) as usize).cast::<i8>());
+                                        let c0 = *c_ptr.add(idx) as usize;
+                                        *h64_ptr.add(c0) = (*h64_ptr.add(c0)).wrapping_add(1u64 + ((bits & 1) << 32));
+                                        bits >>= 1;
+                                        let c1 = *c_ptr.add(idx + 1) as usize;
+                                        *h64_ptr.add(c1) = (*h64_ptr.add(c1)).wrapping_add(1u64 + ((bits & 1) << 32));
+                                        bits >>= 1;
+                                        let c2 = *c_ptr.add(idx + 2) as usize;
+                                        *h64_ptr.add(c2) = (*h64_ptr.add(c2)).wrapping_add(1u64 + ((bits & 1) << 32));
+                                        bits >>= 1;
+                                        let c3 = *c_ptr.add(idx + 3) as usize;
+                                        *h64_ptr.add(c3) = (*h64_ptr.add(c3)).wrapping_add(1u64 + ((bits & 1) << 32));
+                                        bits >>= 1;
+                                        b += 4;
+                                    }
+                                } else {
+                                    for b in 0..64 {
+                                        let c = *c_ptr.add(k + b) as usize;
+                                        *h64_ptr.add(c) = (*h64_ptr.add(c)).wrapping_add(1u64 + ((bits & 1) << 32));
+                                        bits >>= 1;
+                                    }
+                                }
+                            } else {
+                                for b in 0..64 {
+                                    let p = h_ptr.add((*c_ptr.add(k + b) as usize) * 2).cast::<u64>();
+                                    p.write_unaligned(p.read_unaligned().wrapping_add(1u64 + ((bits & 1) << 32)));
+                                    bits >>= 1;
+                                }
+                            }
+                        }
+                    } else if any_alive {
+                        let mut bits = yw;
+                        for b in 0..64 {
+                            let idx = k + b;
+                            if *al_ptr.add(idx) {
+                                let c = *c_ptr.add(idx) as usize;
+                                bump_pair_checked!(c, bits & 1);
+                            }
+                            bits >>= 1;
+                        }
+                    }
+                    k += 64;
+                }
+
+                if k < len {
+                    let yw = *y_ptr.add((r_start + k) >> 6);
+                    while k < len {
+                        if *al_ptr.add(k) {
+                            let c = *c_ptr.add(k) as usize;
+                            let bit = (yw >> ((r_start + k) & 63)) & 1;
+                            bump_pair_checked!(c, bit);
+                        }
+                        k += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Adds the alive observations of `r` (and, with `sep_bits`, those with a nonzero outcome bitset
 /// at `t.g + level`) into `h`.
 fn count_range(h: &mut [u32], t: TermCodes, alive: &[bool], sep_bits: Option<(Family, &[u64])>, r: Range<usize>) {
     let r_start = r.start;
     let codes = &t.codes[r.clone()];
-    let al = &alive[r];
+    let al = &alive[r.clone()];
     let len = codes.len();
     if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 64 && t.g <= u32::MAX as usize && crate::par::has_avx2_fma() {
+        // SAFETY: AVX2 verified, `len >= 64`, `t.g <= u32::MAX`, and `r` bounds checked above.
+        unsafe { count_range_avx2(h, t, alive, sep_bits, r) };
         return;
     }
     let g = t.g;
@@ -799,62 +1039,163 @@ fn pass_parallel(t: TermCodes, is_sorted: bool, alive: &mut [bool], sep_bits: Op
             let mut s_drop = 0u64;
             let mut f_drop = 0u64;
             let mut idx = 0usize;
+            let codes_p = codes.as_ptr();
+            let al_p = al.as_mut_ptr();
             match sep_bits {
                 None => {
+                    if !singletons {
+                        return (0, 0);
+                    }
                     while idx < len {
-                        let c = codes[idx];
-                        let start = idx;
-                        idx += 1;
-                        while idx < len && codes[idx] == c {
-                            idx += 1;
-                        }
-                        if singletons {
-                            let mut cnt = 0u32;
-                            let mut first_alive = 0usize;
-                            for (k, &a) in al[start..idx].iter().enumerate() {
-                                if a {
-                                    cnt += 1;
-                                    if cnt == 1 {
-                                        first_alive = start + k;
-                                    } else {
-                                        break;
-                                    }
+                        // SAFETY: `idx < len == codes.len() == al.len()`, `codes` is sorted non-decreasing.
+                        let (start, end) = unsafe {
+                            let c = *codes_p.add(idx);
+                            if idx + 10 <= len && *codes_p.add(idx + 9) == c && (idx + 10 == len || *codes_p.add(idx + 10) != c) {
+                                if *al_p.add(idx) && *al_p.add(idx + 1) {
+                                    idx += 10;
+                                    continue;
+                                }
+                                (idx, idx + 10)
+                            } else {
+                                let mut e = idx + 1;
+                                while e < len && *codes_p.add(e) == c {
+                                    e += 1;
+                                }
+                                (idx, e)
+                            }
+                        };
+                        idx = end;
+                        let mut cnt = 0u32;
+                        let mut first_alive = 0usize;
+                        for (k, &a) in al[start..end].iter().enumerate() {
+                            if a {
+                                cnt += 1;
+                                if cnt == 1 {
+                                    first_alive = start + k;
+                                } else {
+                                    break;
                                 }
                             }
-                            if cnt == 1 {
-                                al[first_alive] = false;
-                                s_drop += 1;
-                            }
+                        }
+                        if cnt == 1 {
+                            al[first_alive] = false;
+                            s_drop += 1;
                         }
                     }
                 }
                 Some((family, y_nz)) => {
+                    if len > 0 {
+                        assert!(((r_start + len - 1) >> 6) < y_nz.len());
+                    }
+                    let y_ptr = y_nz.as_ptr();
                     while idx < len {
-                        let c = codes[idx];
-                        let start = idx;
-                        idx += 1;
-                        while idx < len && codes[idx] == c {
-                            idx += 1;
+                        // SAFETY: `idx < len == codes.len() == al.len()`, `codes` is sorted non-decreasing,
+                        // and `((r_start + len - 1) >> 6) < y_nz.len()` asserted above.
+                        let (start, end) = unsafe {
+                            let c = *codes_p.add(idx);
+                            if idx + 10 <= len && *codes_p.add(idx + 9) == c && (idx + 10 == len || *codes_p.add(idx + 10) != c) {
+                                let w8 = al_p.add(idx).cast::<u64>().read_unaligned();
+                                let w2 = al_p.add(idx + 8).cast::<u16>().read_unaligned();
+                                if w8 == 0x0101_0101_0101_0101u64 && w2 == 0x0101u16 {
+                                    let obs0 = r_start + idx;
+                                    let w0 = obs0 >> 6;
+                                    let sh = obs0 & 63;
+                                    let mask10 = if sh <= 54 {
+                                        (*y_ptr.add(w0) >> sh) & 0x3FF
+                                    } else {
+                                        ((*y_ptr.add(w0) >> sh) | (*y_ptr.add(w0 + 1) << (64 - sh))) & 0x3FF
+                                    };
+                                    let is_sep = match family {
+                                        Family::Poisson => mask10 == 0,
+                                        Family::Logit => mask10 == 0 || mask10 == 0x3FF,
+                                        Family::Gaussian => false,
+                                    };
+                                    if is_sep {
+                                        al[idx..idx + 10].fill(false);
+                                        f_drop += 10;
+                                    }
+                                    idx += 10;
+                                    continue;
+                                }
+                                (idx, idx + 10)
+                            } else {
+                                let mut e = idx + 1;
+                                while e < len && *codes_p.add(e) == c {
+                                    e += 1;
+                                }
+                                (idx, e)
+                            }
+                        };
+                        idx = end;
+                        let run_len = end - start;
+                        if run_len >= 2 && run_len <= 64 {
+                            // SAFETY: `start < end <= len == al.len()` and `run_len <= 64`.
+                            let all_al = unsafe {
+                                let mut m = start;
+                                let mut ok = true;
+                                while m + 8 <= end {
+                                    if al_p.add(m).cast::<u64>().read_unaligned() != 0x0101_0101_0101_0101u64 {
+                                        ok = false;
+                                        break;
+                                    }
+                                    m += 8;
+                                }
+                                if ok {
+                                    while m < end {
+                                        if !*al_p.add(m) {
+                                            ok = false;
+                                            break;
+                                        }
+                                        m += 1;
+                                    }
+                                }
+                                ok
+                            };
+                            if all_al {
+                                let obs0 = r_start + start;
+                                let w0 = obs0 >> 6;
+                                let sh = obs0 & 63;
+                                let full_mask = if run_len == 64 { u64::MAX } else { (1u64 << run_len) - 1 };
+                                // SAFETY: `obs0 + run_len - 1 < r_start + len`, so `w0` (and `w0 + 1` when `sh + run_len > 64`) < `y_nz.len()`.
+                                let bits = unsafe {
+                                    if sh + run_len <= 64 {
+                                        (*y_ptr.add(w0) >> sh) & full_mask
+                                    } else {
+                                        ((*y_ptr.add(w0) >> sh) | (*y_ptr.add(w0 + 1) << (64 - sh))) & full_mask
+                                    }
+                                };
+                                let is_sep = match family {
+                                    Family::Poisson => bits == 0,
+                                    Family::Logit => bits == 0 || bits == full_mask,
+                                    Family::Gaussian => false,
+                                };
+                                if is_sep {
+                                    al[start..end].fill(false);
+                                    f_drop += run_len as u64;
+                                }
+                                continue;
+                            }
                         }
                         let mut cnt = 0u32;
                         let mut pos = 0u32;
-                        for (m, &a) in (start..idx).zip(&al[start..idx]) {
+                        for (m, &a) in (start..end).zip(&al[start..end]) {
                             if a {
                                 cnt += 1;
                                 let obs = r_start + m;
-                                pos += ((y_nz[obs >> 6] >> (obs & 63)) & 1) as u32;
+                                // SAFETY: `obs < r_start + len` so `(obs >> 6) < y_nz.len()`.
+                                pos += ((unsafe { *y_ptr.add(obs >> 6) } >> (obs & 63)) & 1) as u32;
                             }
                         }
                         if cnt > 0 {
                             if singletons && cnt == 1 {
-                                for a in &mut al[start..idx] {
+                                for a in &mut al[start..end] {
                                     if *a {
                                         *a = false;
                                         s_drop += 1;
                                     }
                                 }
                             } else if separated(family, f64::from(pos), f64::from(cnt)) {
-                                for a in &mut al[start..idx] {
+                                for a in &mut al[start..end] {
                                     if *a {
                                         *a = false;
                                         f_drop += 1;
@@ -1176,6 +1517,51 @@ mod tests {
                     }
                 })
                 .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn p160_count_range_and_sorted_mono_exact_parity() {
+        let mut rng = SplitMix64::new(0x160_CAFE_D00D);
+        // Mixed run lengths on sorted term 0 (1, 2, 9, 10, 11, 63, 64, 65) + large-g term 1 (>= 16_384).
+        let run_lens = [1usize, 2, 9, 10, 10, 10, 11, 10, 63, 64, 65, 10, 10, 3, 10, 7, 10, 10];
+        let mut c0 = Vec::new();
+        let mut g0 = 0u32;
+        while c0.len() < 25_000 {
+            let rl = run_lens[(g0 as usize) % run_lens.len()];
+            c0.extend(std::iter::repeat_n(g0, rl));
+            g0 += 1;
+        }
+        let n = c0.len();
+        let g1 = 18_000usize;
+        let c1: Vec<u32> = (0..n).map(|_| (rng.next_u64() % g1 as u64) as u32).collect();
+        let terms = [TermCodes { codes: &c0, g: g0 as usize }, TermCodes { codes: &c1, g: g1 }];
+        let ones = vec![1.0f64; n];
+        let y_pois: Vec<f64> = (0..n)
+            .map(|i| if (i / 10) % 7 == 0 { 0.0 } else if rng.next_u64() % 5 == 0 { 0.0 } else { 1.0 + (rng.next_u64() % 4) as f64 })
+            .collect();
+        let y_logit: Vec<f64> = (0..n)
+            .map(|i| match (i / 10) % 9 { 0 => 0.0, 1 => 1.0, _ => (rng.next_u64() & 1) as f64 })
+            .collect();
+        for (fam, y) in [(None, &y_pois), (Some(Family::Poisson), &y_pois), (Some(Family::Logit), &y_logit), (Some(Family::Gaussian), &y_pois)] {
+            let rule = fam.map(|family| SepRule { y: y.as_slice(), family });
+            for singletons in [false, true] {
+                let mut al_ref = vec![true; n];
+                for i in (0..n).step_by(37) {
+                    al_ref[i] = false;
+                }
+                let init_al = al_ref.clone();
+                let ref_cnt = with_pool(1, |pool| drop_singletons(&terms, &mut al_ref, Some(&ones), rule, singletons, pool)).unwrap();
+                for th in [1usize, 4usize] {
+                    let mut al_got = init_al.clone();
+                    let got_cnt = with_pool(th, |pool| {
+                        drop_singletons_fast(&terms, Some(&[true, false]), &mut al_got, None, rule, singletons, pool)
+                    })
+                    .unwrap();
+                    assert_eq!(got_cnt, ref_cnt, "fam={fam:?} sing={singletons} th={th}");
+                    assert_eq!(al_got, al_ref, "alive mismatch fam={fam:?} sing={singletons} th={th}");
+                }
             }
         }
     }
