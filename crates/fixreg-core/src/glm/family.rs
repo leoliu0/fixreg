@@ -113,12 +113,69 @@ pub(crate) unsafe fn exp_pd_avx512(x: std::arch::x86_64::__m512d) -> std::arch::
     _mm512_mask_blend_pd(nan_mask, res, x)
 }
 
-/// 4-wide AVX2+FMA `exp` matching [`exp`] within <= 1 ulp on normal f64 (<= 2 ulp including subnormals).
+/// 4-wide AVX2+FMA `exp` using the 64-entry L1-resident table (`|r| <= ln(2)/128`, degree-5
+/// polynomial, max relative error `<= 2.5e-16` / `~1.1 ULP`, zero gathers).
+/// Bit-identical per lane to [`exp_tbl64_x2_unchecked_avx2`].
+///
+/// # Safety
+/// Caller must ensure AVX2+FMA is available AND every lane of `x` is finite with `|x| < 700.0`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn exp_tbl64_x1_unchecked_avx2(x: std::arch::x86_64::__m256d) -> std::arch::x86_64::__m256d {
+    use std::arch::x86_64::*;
+
+    let tbl = EXP_TBL64_MANT.0.as_ptr().cast::<f64>();
+    let inv_ln2_64 = _mm256_set1_pd(INV_LN2 * 64.0);
+    let v_round = _mm256_set1_pd(ROUND);
+    let ln2_64_hi = _mm256_set1_pd(LN2_HI / 64.0);
+    let ln2_64_lo = _mm256_set1_pd(LN2_LO / 64.0);
+    let mask63 = _mm256_set1_epi64x(63);
+    let bias_sh6 = _mm256_set1_epi64x(1023 << 6);
+    let c2 = _mm256_set1_pd(EXP_C2);
+    let c3 = _mm256_set1_pd(EXP_C3);
+    let c4 = _mm256_set1_pd(EXP_C4);
+    let c5 = _mm256_set1_pd(EXP_C5);
+    let one = _mm256_set1_pd(1.0);
+
+    let kd = _mm256_fmadd_pd(x, inv_ln2_64, v_round);
+    let k = _mm256_sub_pd(kd, v_round);
+    let r = _mm256_fnmadd_pd(k, ln2_64_lo, _mm256_fnmadd_pd(k, ln2_64_hi, x));
+
+    let ki = _mm256_castpd_si256(kd);
+    let idx = _mm256_and_si256(ki, mask63);
+    let sh = _mm256_slli_epi64::<52>(_mm256_srli_epi64::<6>(_mm256_add_epi64(ki, bias_sh6)));
+
+    let r2 = _mm256_mul_pd(r, r);
+    let p = _mm256_fmadd_pd(r, c5, c4);
+    let q = _mm256_fmadd_pd(r, c3, c2);
+    let poly = _mm256_fmadd_pd(r2, _mm256_fmadd_pd(r2, p, q), _mm256_add_pd(r, one));
+
+    // SAFETY: `idx` lanes are masked by `63`, so every offset is strictly within `0..64`.
+    let t = unsafe {
+        let lo = _mm256_castsi256_si128(idx);
+        let hi = _mm256_extracti128_si256::<1>(idx);
+        _mm256_set_m128d(
+            _mm_set_pd(*tbl.add(_mm_extract_epi64::<1>(hi) as usize), *tbl.add(_mm_cvtsi128_si64(hi) as usize)),
+            _mm_set_pd(*tbl.add(_mm_extract_epi64::<1>(lo) as usize), *tbl.add(_mm_cvtsi128_si64(lo) as usize)),
+        )
+    };
+    let s = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(t), sh));
+    _mm256_mul_pd(poly, s)
+}
+
+/// 4-wide AVX2+FMA `exp` matching [`exp`] within <= 1.1 ulp on normal f64 (<= 2 ulp including subnormals).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
 pub(crate) unsafe fn exp_pd_avx2(x: std::arch::x86_64::__m256d) -> std::arch::x86_64::__m256d {
     use std::arch::x86_64::*;
+    let sign_bit = _mm256_set1_pd(-0.0);
+    let lim = _mm256_set1_pd(700.0);
+    if _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_andnot_pd(sign_bit, x), lim)) == 0xF {
+        // SAFETY: verified AVX2+FMA and all 4 lanes finite with `|x| < 700.0`.
+        return unsafe { exp_tbl64_x1_unchecked_avx2(x) };
+    }
     let nan_mask = _mm256_cmp_pd::<_CMP_UNORD_Q>(x, x);
     let lo_bound = _mm256_set1_pd(-750.0);
     let hi_bound = _mm256_set1_pd(750.0);
@@ -166,63 +223,109 @@ pub(crate) unsafe fn exp_pd_avx2_x2_fast(
     let ok0 = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_andnot_pd(sign_bit, x0), lim);
     let ok1 = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_andnot_pd(sign_bit, x1), lim);
     if _mm256_movemask_pd(_mm256_and_pd(ok0, ok1)) == 0xF {
-        let v_inv_ln2 = _mm256_set1_pd(INV_LN2);
-        let v_round = _mm256_set1_pd(ROUND);
-        let kd0 = _mm256_fmadd_pd(x0, v_inv_ln2, v_round);
-        let kd1 = _mm256_fmadd_pd(x1, v_inv_ln2, v_round);
-        let k0 = _mm256_sub_pd(kd0, v_round);
-        let k1 = _mm256_sub_pd(kd1, v_round);
-        let v_ln2_hi = _mm256_set1_pd(LN2_HI);
-        let v_ln2_lo = _mm256_set1_pd(LN2_LO);
-        let r0 = _mm256_fnmadd_pd(k0, v_ln2_lo, _mm256_fnmadd_pd(k0, v_ln2_hi, x0));
-        let r1 = _mm256_fnmadd_pd(k1, v_ln2_lo, _mm256_fnmadd_pd(k1, v_ln2_hi, x1));
-        let r2_0 = _mm256_mul_pd(r0, r0);
-        let r2_1 = _mm256_mul_pd(r1, r1);
-
-        let c10 = _mm256_set1_pd(EXP_C10);
-        let c8 = _mm256_set1_pd(EXP_C8);
-        let mut pe0 = _mm256_fmadd_pd(r2_0, c10, c8);
-        let mut pe1 = _mm256_fmadd_pd(r2_1, c10, c8);
-        let c11 = _mm256_set1_pd(EXP_C11);
-        let c9 = _mm256_set1_pd(EXP_C9);
-        let mut po0 = _mm256_fmadd_pd(r2_0, c11, c9);
-        let mut po1 = _mm256_fmadd_pd(r2_1, c11, c9);
-
-        let c6 = _mm256_set1_pd(EXP_C6);
-        pe0 = _mm256_fmadd_pd(r2_0, pe0, c6);
-        pe1 = _mm256_fmadd_pd(r2_1, pe1, c6);
-        let c7 = _mm256_set1_pd(EXP_C7);
-        po0 = _mm256_fmadd_pd(r2_0, po0, c7);
-        po1 = _mm256_fmadd_pd(r2_1, po1, c7);
-
-        let c4 = _mm256_set1_pd(EXP_C4);
-        pe0 = _mm256_fmadd_pd(r2_0, pe0, c4);
-        pe1 = _mm256_fmadd_pd(r2_1, pe1, c4);
-        let c5 = _mm256_set1_pd(EXP_C5);
-        po0 = _mm256_fmadd_pd(r2_0, po0, c5);
-        po1 = _mm256_fmadd_pd(r2_1, po1, c5);
-
-        let c2 = _mm256_set1_pd(EXP_C2);
-        pe0 = _mm256_fmadd_pd(r2_0, pe0, c2);
-        pe1 = _mm256_fmadd_pd(r2_1, pe1, c2);
-        let c3 = _mm256_set1_pd(EXP_C3);
-        po0 = _mm256_fmadd_pd(r2_0, po0, c3);
-        po1 = _mm256_fmadd_pd(r2_1, po1, c3);
-
-        let q0 = _mm256_fmadd_pd(r0, po0, pe0);
-        let q1 = _mm256_fmadd_pd(r1, po1, pe1);
-        let c0 = _mm256_set1_pd(1.0);
-        let y0 = _mm256_fmadd_pd(r2_0, q0, _mm256_add_pd(r0, c0));
-        let y1 = _mm256_fmadd_pd(r2_1, q1, _mm256_add_pd(r1, c0));
-
-        // Single-step exact 2^k scaling: for |x| < 700, k in [-1010, 1010] so k + 1023 in [13, 2033].
-        let bias = _mm256_set1_epi64x(1023);
-        let s0 = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(_mm256_castpd_si256(kd0), bias)));
-        let s1 = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(_mm256_castpd_si256(kd1), bias)));
-        return (_mm256_mul_pd(y0, s0), _mm256_mul_pd(y1, s1), true);
+        // SAFETY: verified AVX2+FMA and all 8 lanes finite with `|x| < 700.0`.
+        let (e0, e1) = unsafe { exp_tbl64_x2_unchecked_avx2(x0, x1) };
+        return (e0, e1, true);
     }
     // SAFETY: caller guarantees AVX2+FMA.
     unsafe { (exp_pd_avx2(x0), exp_pd_avx2(x1), false) }
+}
+
+/// Mantissa bits of `2^(j/64)` for `j = 0..64` (exponent `1023` stripped so adding `(q + 1023) << 52`
+/// yields `2^(q + j/64)` directly in one integer add, with zero gathers).
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(64))]
+struct ExpTbl64([u64; 64]);
+
+#[cfg(target_arch = "x86_64")]
+static EXP_TBL64_MANT: ExpTbl64 = ExpTbl64([
+    0x0000000000000000, 0x00002c9a3e778061, 0x000059b0d3158574, 0x0000874518759bc8,
+    0x0000b5586cf9890f, 0x0000e3ec32d3d1a2, 0x00011301d0125b51, 0x0001429aaea92de0,
+    0x000172b83c7d517b, 0x0001a35beb6fcb75, 0x0001d4873168b9aa, 0x0002063b88628cd6,
+    0x0002387a6e756238, 0x00026b4565e27cdd, 0x00029e9df51fdee1, 0x0002d285a6e4030b,
+    0x000306fe0a31b715, 0x00033c08b26416ff, 0x000371a7373aa9cb, 0x0003a7db34e59ff7,
+    0x0003dea64c123422, 0x0004160a21f72e2a, 0x00044e086061892d, 0x000486a2b5c13cd0,
+    0x0004bfdad5362a27, 0x0004f9b2769d2ca7, 0x0005342b569d4f82, 0x00056f4736b527da,
+    0x0005ab07dd485429, 0x0005e76f15ad2148, 0x0006247eb03a5585, 0x0006623882552225,
+    0x0006a09e667f3bcd, 0x0006dfb23c651a2f, 0x00071f75e8ec5f74, 0x00075feb564267c9,
+    0x0007a11473eb0187, 0x0007e2f336cf4e62, 0x00082589994cce13, 0x000868d99b4492ed,
+    0x0008ace5422aa0db, 0x0008f1ae99157736, 0x00093737b0cdc5e5, 0x00097d829fde4e50,
+    0x0009c49182a3f090, 0x000a0c667b5de565, 0x000a5503b23e255d, 0x000a9e6b5579fdbf,
+    0x000ae89f995ad3ad, 0x000b33a2b84f15fb, 0x000b7f76f2fb5e47, 0x000bcc1e904bc1d2,
+    0x000c199bdd85529c, 0x000c67f12e57d14b, 0x000cb720dcef9069, 0x000d072d4a07897c,
+    0x000d5818dcfba487, 0x000da9e603db3285, 0x000dfc97337b9b5f, 0x000e502ee78b3ff6,
+    0x000ea4afa2a490da, 0x000efa1bee615a27, 0x000f50765b6e4540, 0x000fa7c1819e90d8,
+]);
+
+/// Paired 2x4 AVX2+FMA `exp` using the 64-entry L1-resident table (`|r| <= ln(2)/128`, degree-5
+/// polynomial, max relative error `<= 2.5e-16` / `~1.1 ULP`, zero gathers).
+///
+/// # Safety
+/// Caller must ensure AVX2+FMA is available AND every lane of `x0` and `x1` is finite with `|x| < 700.0`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub(crate) unsafe fn exp_tbl64_x2_unchecked_avx2(
+    x0: std::arch::x86_64::__m256d,
+    x1: std::arch::x86_64::__m256d,
+) -> (std::arch::x86_64::__m256d, std::arch::x86_64::__m256d) {
+    use std::arch::x86_64::*;
+
+    let tbl = EXP_TBL64_MANT.0.as_ptr().cast::<f64>();
+    let inv_ln2_64 = _mm256_set1_pd(INV_LN2 * 64.0);
+    let v_round = _mm256_set1_pd(ROUND);
+    let ln2_64_hi = _mm256_set1_pd(LN2_HI / 64.0);
+    let ln2_64_lo = _mm256_set1_pd(LN2_LO / 64.0);
+    let mask63 = _mm256_set1_epi64x(63);
+    let bias_sh6 = _mm256_set1_epi64x(1023 << 6);
+    let c2 = _mm256_set1_pd(EXP_C2);
+    let c3 = _mm256_set1_pd(EXP_C3);
+    let c4 = _mm256_set1_pd(EXP_C4);
+    let c5 = _mm256_set1_pd(EXP_C5);
+    let one = _mm256_set1_pd(1.0);
+
+    let kd0 = _mm256_fmadd_pd(x0, inv_ln2_64, v_round);
+    let kd1 = _mm256_fmadd_pd(x1, inv_ln2_64, v_round);
+    let k0 = _mm256_sub_pd(kd0, v_round);
+    let k1 = _mm256_sub_pd(kd1, v_round);
+    let r0 = _mm256_fnmadd_pd(k0, ln2_64_lo, _mm256_fnmadd_pd(k0, ln2_64_hi, x0));
+    let r1 = _mm256_fnmadd_pd(k1, ln2_64_lo, _mm256_fnmadd_pd(k1, ln2_64_hi, x1));
+
+    let ki0 = _mm256_castpd_si256(kd0);
+    let ki1 = _mm256_castpd_si256(kd1);
+    let idx0 = _mm256_and_si256(ki0, mask63);
+    let idx1 = _mm256_and_si256(ki1, mask63);
+    let sh0 = _mm256_slli_epi64::<52>(_mm256_srli_epi64::<6>(_mm256_add_epi64(ki0, bias_sh6)));
+    let sh1 = _mm256_slli_epi64::<52>(_mm256_srli_epi64::<6>(_mm256_add_epi64(ki1, bias_sh6)));
+
+    let r2_0 = _mm256_mul_pd(r0, r0);
+    let r2_1 = _mm256_mul_pd(r1, r1);
+    let p0 = _mm256_fmadd_pd(r0, c5, c4);
+    let p1 = _mm256_fmadd_pd(r1, c5, c4);
+    let q0 = _mm256_fmadd_pd(r0, c3, c2);
+    let q1 = _mm256_fmadd_pd(r1, c3, c2);
+    let poly0 = _mm256_fmadd_pd(r2_0, _mm256_fmadd_pd(r2_0, p0, q0), _mm256_add_pd(r0, one));
+    let poly1 = _mm256_fmadd_pd(r2_1, _mm256_fmadd_pd(r2_1, p1, q1), _mm256_add_pd(r1, one));
+
+    // SAFETY: `idx0`/`idx1` lanes are masked by `63`, so every offset is strictly within `0..64`.
+    let (t0, t1) = unsafe {
+        let lo0 = _mm256_castsi256_si128(idx0);
+        let hi0 = _mm256_extracti128_si256::<1>(idx0);
+        let t0 = _mm256_set_m128d(
+            _mm_set_pd(*tbl.add(_mm_extract_epi64::<1>(hi0) as usize), *tbl.add(_mm_cvtsi128_si64(hi0) as usize)),
+            _mm_set_pd(*tbl.add(_mm_extract_epi64::<1>(lo0) as usize), *tbl.add(_mm_cvtsi128_si64(lo0) as usize)),
+        );
+        let lo1 = _mm256_castsi256_si128(idx1);
+        let hi1 = _mm256_extracti128_si256::<1>(idx1);
+        let t1 = _mm256_set_m128d(
+            _mm_set_pd(*tbl.add(_mm_extract_epi64::<1>(hi1) as usize), *tbl.add(_mm_cvtsi128_si64(hi1) as usize)),
+            _mm_set_pd(*tbl.add(_mm_extract_epi64::<1>(lo1) as usize), *tbl.add(_mm_cvtsi128_si64(lo1) as usize)),
+        );
+        (t0, t1)
+    };
+    let s0 = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(t0), sh0));
+    let s1 = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(t1), sh1));
+    (_mm256_mul_pd(poly0, s0), _mm256_mul_pd(poly1, s1))
 }
 
 const LN1P_L: [f64; 7] = [

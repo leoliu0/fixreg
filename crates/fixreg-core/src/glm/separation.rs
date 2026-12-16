@@ -969,7 +969,7 @@ fn try_combinatorial_no_sep_cert(
         // Regime 1: require full-rank `M_cyc` (`dim_y + k`), then drop `phi` and finish connectivity.
         let mut m_full_rank = false;
         let mut s_after_m = g1;
-        let mut next_chk = 2_048usize;
+        let mut next_chk = 256usize;
         for s in 0..g1 {
             let c1 = seg_off[s + 1] as usize;
             let ca = seg_anchor_c[s] as usize;
@@ -1125,9 +1125,54 @@ fn try_combinatorial_no_sep_cert(
                         in_giant[f >> 6] |= 1u64 << (f & 63);
                     }
                 }
+                if pool.threads() <= 1 {
+                    for s in s_cur..g1 {
+                        let c1 = seg_off[s + 1] as usize;
+                        let ca = seg_anchor_c[s] as usize;
+                        let (_, fa) = cell_tf(ca);
+                        let fa_in = ((in_giant[fa >> 6] >> (fa & 63)) & 1) != 0;
+                        if !fa_in && parent[fa] < 0 {
+                            parent[fa] = fa as i32;
+                            size[fa] = 1;
+                            f_seen += 1;
+                        }
+                        for c in (ca + 1)..c1 {
+                            if y[c] <= 0.0 {
+                                continue;
+                            }
+                            let (_, fb) = cell_tf(c);
+                            let fb_in = ((in_giant[fb >> 6] >> (fb & 63)) & 1) != 0;
+                            if !fa_in || !fb_in {
+                                if parent[fb] < 0 {
+                                    parent[fb] = fb as i32;
+                                    size[fb] = 1;
+                                    f_seen += 1;
+                                }
+                                if fa != fb && parent[fa] != parent[fb] {
+                                    let ra = find_plain(fa, &mut parent);
+                                    let rb = find_plain(fb, &mut parent);
+                                    if ra != rb {
+                                        f_unions += 1;
+                                        if size[ra] < size[rb] {
+                                            parent[ra] = rb as i32;
+                                            size[rb] += size[ra];
+                                        } else {
+                                            parent[rb] = ra as i32;
+                                            size[ra] += size[rb];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if f_seen == nl && f_unions == nl - 1 {
+                            break;
+                        }
+                    }
+                    break;
+                }
                 let c_lo = s_cur;
                 let c_hi = (s_cur + chunk_segs).min(g1);
-                let n_sub = if c_hi - c_lo >= 2048 && pool.threads() > 1 { 16usize } else { 1usize };
+                let n_sub = if c_hi - c_lo >= 2048 { 16usize } else { 1usize };
                 let scan_sub = |sub: usize| -> Vec<(u32, u32)> {
                     let lo = c_lo + (c_hi - c_lo) * sub / n_sub;
                     let hi = c_lo + (c_hi - c_lo) * (sub + 1) / n_sub;

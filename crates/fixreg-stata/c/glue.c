@@ -2624,6 +2624,29 @@ static RF_NOINLINE int rf_stream_2fe_finish_seg(
 }
 
 #if RF_HAVE_X86_AVX2
+static RF_NOINLINE ST_retcode rf_gather_2fe_r2(
+    ST_IIIDp vdata,
+    int o_base,
+    int nb,
+    int fv0,
+    int fv1,
+    int b0,
+    int b1,
+    double * restrict bf0,
+    double * restrict bf1,
+    double * restrict rp
+) {
+    ST_retcode err_rc = 0;
+    for (int k = 0; k < nb; k++, rp += 2) {
+        int o = o_base + k;
+        err_rc |= vdata(fv0, o, &bf0[k]);
+        err_rc |= vdata(fv1, o, &bf1[k]);
+        err_rc |= vdata(b0, o, &rp[0]);
+        err_rc |= vdata(b1, o, &rp[1]);
+    }
+    return err_rc;
+}
+
 static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_ols_2fe_small_r2_avx2(
     int o1, int o2,
     int fv0, double fb0,
@@ -2637,8 +2660,8 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_ols_2fe_sma
     ST_IIIDp vdata = RF_VDATA_FN;
     ST_double mv = SV_missval;
     const int b0 = bv_in[0], b1 = bv_in[1];
-    RF_ALIGN32 double bf0[160], bf1[160], bmod[160 * 2];
-    RF_ALIGN32 uint32_t codes0[160], codes1[160];
+    RF_ALIGN32 double bf0[640], bf1[640], bmod[640 * 2];
+    RF_ALIGN32 uint32_t codes0[640], codes1[640];
     double seg_sum[2] = { 0.0, 0.0 };
     RF_ALIGN32 double seg_d2[64 * 2];
     uint8_t seg_c1[64];
@@ -2674,18 +2697,8 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_ols_2fe_sma
 
     for (int o_base = o1; o_base <= o2; ) {
         int rem = o2 - o_base + 1;
-        int nb = (rem > 160) ? 160 : rem;
-        ST_retcode err_rc = 0;
-        {
-            double *rp = bmod;
-            for (int k = 0; k < nb; k++, rp += 2) {
-                int o = o_base + k;
-                err_rc |= vdata(fv0, o, &bf0[k]);
-                err_rc |= vdata(fv1, o, &bf1[k]);
-                err_rc |= vdata(b0, o, &rp[0]);
-                err_rc |= vdata(b1, o, &rp[1]);
-            }
-        }
+        int nb = (rem > 640) ? 640 : rem;
+        ST_retcode err_rc = rf_gather_2fe_r2(vdata, o_base, nb, fv0, fv1, b0, b1, bf0, bf1, bmod);
         if (RF_UNLIKELY(err_rc != 0)) {
             for (int k = 0; k < nb; k++) {
                 int o = o_base + k;

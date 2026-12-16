@@ -662,8 +662,42 @@ unsafe fn mu_dev_exp_blk_avx2<const WITH_PREV: bool>(
             }
             pf0 += 8;
         }
-        let mut blk_all_normal = true;
+        // Pass 1: accumulate `vmin_all` and verify all lanes finite with `|eta| < 700.0` so Pass 2
+        // runs branchless 64-entry-table degree-5 `exp` with zero range-check registers live.
+        let sign_bit = _mm256_set1_pd(-0.0);
+        let lim = _mm256_set1_pd(700.0);
+        let mut all_ok = _mm256_set1_epi64x(-1);
         let mut a = 0usize;
+        while a < len {
+            let ev0 = crate::par::loadu_pd256(eta_p.add(a));
+            let ev1 = crate::par::loadu_pd256(eta_p.add(a + 4));
+            // Operand order `min(min(ev0, ev1), vmin_all)` preserves `vmin_all` if `min(ev0, ev1)` is NaN.
+            vmin_all = _mm256_min_pd(_mm256_min_pd(ev0, ev1), vmin_all);
+            let ok0 = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_andnot_pd(sign_bit, ev0), lim);
+            let ok1 = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_andnot_pd(sign_bit, ev1), lim);
+            all_ok = _mm256_and_si256(all_ok, _mm256_castpd_si256(_mm256_and_pd(ok0, ok1)));
+            a += 8;
+        }
+        _mm256_store_pd(vmin_all_out.as_mut_ptr(), vmin_all);
+        if _mm256_movemask_pd(_mm256_castsi256_pd(all_ok)) == 0xF {
+            a = 0;
+            while a < len {
+                if a + 64 < len {
+                    _mm_prefetch::<_MM_HINT_T0>(y_p.add(a + 64).cast::<i8>());
+                    if WITH_PREV {
+                        _mm_prefetch::<_MM_HINT_T0>(prev_p.add(a + 64).cast::<i8>());
+                    }
+                }
+                let ev0 = crate::par::loadu_pd256(eta_p.add(a));
+                let ev1 = crate::par::loadu_pd256(eta_p.add(a + 4));
+                let (ee0, ee1) = super::family::exp_tbl64_x2_unchecked_avx2(ev0, ev1);
+                crate::par::storeu_pd256(mu_p.add(a), _mm256_max_pd(ee0, mu_min));
+                crate::par::storeu_pd256(mu_p.add(a + 4), _mm256_max_pd(ee1, mu_min));
+                a += 8;
+            }
+            return true;
+        }
+        a = 0;
         while a < len {
             if a + 64 < len {
                 _mm_prefetch::<_MM_HINT_T0>(y_p.add(a + 64).cast::<i8>());
@@ -673,15 +707,10 @@ unsafe fn mu_dev_exp_blk_avx2<const WITH_PREV: bool>(
             }
             let ev0 = crate::par::loadu_pd256(eta_p.add(a));
             let ev1 = crate::par::loadu_pd256(eta_p.add(a + 4));
-            // Update `vmin_all` before `exp` so `ev0`/`ev1` die immediately in range reduction (zero YMM spills).
-            // Operand order `min(min(ev0, ev1), vmin_all)` preserves `vmin_all` if `min(ev0, ev1)` is NaN
-            // (x86 `vminpd` returns src2 when src1 is NaN), and any non-normal block re-checks in `CHECK_FIN=true`.
-            vmin_all = _mm256_min_pd(_mm256_min_pd(ev0, ev1), vmin_all);
             let (ee0, ee1, normal) = super::family::exp_pd_avx2_x2_fast(ev0, ev1);
             let (m0, m1) = if normal {
                 (_mm256_max_pd(ee0, mu_min), _mm256_max_pd(ee1, mu_min))
             } else {
-                blk_all_normal = false;
                 (
                     _mm256_blendv_pd(mu_min, ee0, _mm256_cmp_pd::<_CMP_GE_OQ>(ee0, mu_min)),
                     _mm256_blendv_pd(mu_min, ee1, _mm256_cmp_pd::<_CMP_GE_OQ>(ee1, mu_min)),
@@ -691,8 +720,7 @@ unsafe fn mu_dev_exp_blk_avx2<const WITH_PREV: bool>(
             crate::par::storeu_pd256(mu_p.add(a + 4), m1);
             a += 8;
         }
-        _mm256_store_pd(vmin_all_out.as_mut_ptr(), vmin_all);
-        blk_all_normal
+        false
     }
 }
 

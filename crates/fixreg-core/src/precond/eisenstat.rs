@@ -7151,15 +7151,8 @@ unsafe fn ic0_spmv_chunk_w2_avx2_inner<const KS_MODE: usize, const PREF_P: bool,
     unsafe {
         let ks = ctx.ks;
         let ks_pad = ctx.ks_pad;
-        let l_ptr = ctx.l_ptr;
-        let l_col = ctx.l_col;
-        let l_val = ctx.l_val;
-        let u_ptr = ctx.u_ptr;
-        let u_col = ctx.u_col;
-        let u_val = ctx.u_val;
-        let s_ls_bar = ctx.s_ls_bar;
-        let p_ptr = ctx.p_ptr;
-        let pb = p_ptr.cast::<u8>();
+        let row_step = if KS_MODE == 1 { 10 } else { ks_pad };
+        let pb = ctx.p_ptr.cast::<u8>();
         let ps_ptr = ctx.ps_ptr;
         let q_ptr = ctx.q_ptr;
 
@@ -7211,26 +7204,27 @@ unsafe fn ic0_spmv_chunk_w2_avx2_inner<const KS_MODE: usize, const PREF_P: bool,
             };
         }
 
+        let mut row = if KS_MODE != 0 { ctx.s_ls_bar.add(v0 * row_step) } else { std::ptr::null() };
+        let mut lp0 = if v0 < v1 { *ctx.l_ptr.add(v0) as usize } else { 0 };
+        let mut up0 = if v0 < v1 { *ctx.u_ptr.add(v0) as usize } else { 0 };
+
         for i in v0..v1 {
             if KS_MODE != 0 && i + 4 < v1 {
-                let prow = s_ls_bar.add((i + 4) * ks_pad);
+                let prow = row.add(4 * row_step);
                 _mm_prefetch(prow.cast::<i8>(), _MM_HINT_T0);
                 if KS_MODE == 1 || ks_pad > 8 {
                     _mm_prefetch(prow.add(8).cast::<i8>(), _MM_HINT_T0);
                 }
             }
-            let pi = _mm_loadu_pd(p_ptr.add(i * 2));
+            let pi = _mm_loadu_pd(pb.add(i << 4).cast::<f64>());
             let mut s0 = _mm256_set_m128d(_mm_setzero_pd(), pi);
             let mut s1 = _mm256_setzero_pd();
-            let lp0 = *l_ptr.add(i) as usize;
-            let lp1 = *l_ptr.add(i + 1) as usize;
+            let lp1 = *ctx.l_ptr.add(i + 1) as usize;
             let mut e = lp0;
-            while e + 8 <= lp1 {
-                spmv_4edges_avx2!(l_col, l_val, e, s0, s1);
-                spmv_4edges_avx2!(l_col, l_val, e + 4, s0, s1);
-                e += 8;
-            }
-            if e + 4 <= lp1 {
+            lp0 = lp1;
+            let l_col = ctx.l_col;
+            let l_val = ctx.l_val;
+            while e + 4 <= lp1 {
                 spmv_4edges_avx2!(l_col, l_val, e, s0, s1);
                 e += 4;
             }
@@ -7251,15 +7245,12 @@ unsafe fn ic0_spmv_chunk_w2_avx2_inner<const KS_MODE: usize, const PREF_P: bool,
                 let c = *l_col.add(e) as usize;
                 q_rem = _mm_fmadd_pd(_mm_loaddup_pd(l_val.add(e)), _mm_loadu_pd(pb.add(c << 4).cast::<f64>()), q_rem);
             }
-            let up0 = *u_ptr.add(i) as usize;
-            let up1 = *u_ptr.add(i + 1) as usize;
+            let up1 = *ctx.u_ptr.add(i + 1) as usize;
             e = up0;
-            while e + 8 <= up1 {
-                spmv_4edges_avx2!(u_col, u_val, e, s0, s1);
-                spmv_4edges_avx2!(u_col, u_val, e + 4, s0, s1);
-                e += 8;
-            }
-            if e + 4 <= up1 {
+            up0 = up1;
+            let u_col = ctx.u_col;
+            let u_val = ctx.u_val;
+            while e + 4 <= up1 {
                 spmv_4edges_avx2!(u_col, u_val, e, s0, s1);
                 e += 4;
             }
@@ -7282,12 +7273,12 @@ unsafe fn ic0_spmv_chunk_w2_avx2_inner<const KS_MODE: usize, const PREF_P: bool,
             let s01 = _mm256_add_pd(s0, s1);
             let mut qv = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(s01), _mm256_extractf128_pd::<1>(s01)), q_rem);
             if KS_MODE == 1 {
-                let row = s_ls_bar.add(i * 10);
                 let pi0 = _mm256_broadcastsd_pd(pi);
                 let pi1 = _mm256_broadcastsd_pd(_mm_unpackhi_pd(pi, pi));
                 let sv0 = _mm256_loadu_pd(row);
                 let sv1 = _mm256_loadu_pd(row.add(4));
                 let sv2 = _mm_loadu_pd(row.add(8));
+                row = row.add(10);
                 let d0 = _mm256_fmadd_pd(sv1, _mm256_load_pd(ps0_p.add(4)), _mm256_mul_pd(sv0, _mm256_load_pd(ps0_p)));
                 let d1 = _mm256_fmadd_pd(sv1, _mm256_load_pd(ps1_p.add(4)), _mm256_mul_pd(sv0, _mm256_load_pd(ps1_p)));
                 qs0_0 = _mm256_fmadd_pd(sv0, pi0, qs0_0);
@@ -7303,7 +7294,6 @@ unsafe fn ic0_spmv_chunk_w2_avx2_inner<const KS_MODE: usize, const PREF_P: bool,
                 let t128 = _mm_add_pd(_mm_unpacklo_pd(t0, t1), _mm_unpackhi_pd(t0, t1));
                 qv = _mm_add_pd(qv, _mm_add_pd(h128, t128));
             } else if KS_MODE == 2 {
-                let row = s_ls_bar.add(i * ks_pad);
                 let pi0 = _mm256_broadcastsd_pd(pi);
                 let pi1 = _mm256_broadcastsd_pd(_mm_unpackhi_pd(pi, pi));
                 let mut d0 = _mm256_setzero_pd();
@@ -7333,6 +7323,7 @@ unsafe fn ic0_spmv_chunk_w2_avx2_inner<const KS_MODE: usize, const PREF_P: bool,
                     _mm_store_pd(q0_p, _mm_fmadd_pd(sv2, _mm256_castpd256_pd128(pi0), _mm_load_pd(q0_p)));
                     _mm_store_pd(q1_p, _mm_fmadd_pd(sv2, _mm256_castpd256_pd128(pi1), _mm_load_pd(q1_p)));
                 }
+                row = row.add(ks_pad);
             }
             _mm_storeu_pd(q_ptr.add(i * 2), qv);
             pq_v = _mm_fmadd_pd(pi, qv, pq_v);
