@@ -11618,7 +11618,8 @@ fn build_colored_with_perm(
                 let fc = $first_col;
                 let last_c = $last_col;
                 let lc = $lc_p;
-                let sign_flip = std::arch::x86_64::_mm256_set1_epi32(i32::MIN);
+                // Caller guarantees `nl <= i32::MAX`, so all vertex indices in `lc` have sign bit 0
+                // and signed `_mm256_cmpgt_epi32` matches unsigned `u32` ordering with zero `vpxor`.
                 if qe - qs >= 64 {
                     if *lc.add(qs) < fc {
                         let row_c = std::slice::from_raw_parts(lc.add(qs), qe - qs);
@@ -11630,11 +11631,8 @@ fn build_colored_with_perm(
                     }
                     if qs < qe && *lc.add(qs) < fc {
                         if qs + 8 <= qe {
-                            let v = std::arch::x86_64::_mm256_xor_si256(
-                                std::arch::x86_64::_mm256_loadu_si256(lc.add(qs).cast()),
-                                sign_flip,
-                            );
-                            let vfc = std::arch::x86_64::_mm256_set1_epi32((fc ^ 0x8000_0000) as i32);
+                            let v = std::arch::x86_64::_mm256_loadu_si256(lc.add(qs).cast());
+                            let vfc = std::arch::x86_64::_mm256_set1_epi32(fc as i32);
                             let lt = std::arch::x86_64::_mm256_movemask_ps(std::arch::x86_64::_mm256_castsi256_ps(
                                 std::arch::x86_64::_mm256_cmpgt_epi32(vfc, v),
                             )) as u32;
@@ -11657,11 +11655,8 @@ fn build_colored_with_perm(
                         }
                         if qe - qs >= 8 {
                             let blk_start = qe - 8;
-                            let v = std::arch::x86_64::_mm256_xor_si256(
-                                std::arch::x86_64::_mm256_loadu_si256(lc.add(blk_start).cast()),
-                                sign_flip,
-                            );
-                            let vlc = std::arch::x86_64::_mm256_set1_epi32((last_c ^ 0x8000_0000) as i32);
+                            let v = std::arch::x86_64::_mm256_loadu_si256(lc.add(blk_start).cast());
+                            let vlc = std::arch::x86_64::_mm256_set1_epi32(last_c as i32);
                             let gt = std::arch::x86_64::_mm256_movemask_ps(std::arch::x86_64::_mm256_castsi256_ps(
                                 std::arch::x86_64::_mm256_cmpgt_epi32(v, vlc),
                             )) as u32;
@@ -11691,49 +11686,27 @@ fn build_colored_with_perm(
             if q0 >= q1 {
                 return 0.0;
             }
+            // 4-way independent scalar FMA (`vfmadd231ss` with memory operand): avoids LLVM
+            // lowering 128-bit lane-packing into a serial 4-stage `vinsertps` chain (`-8%` on Zen 3).
             // SAFETY: caller guarantees valid row/column bounds within `lc_p`, `lic_p`, and `acc_p`, and AVX2+FMA.
             unsafe {
-                let len = q1 - q0;
-                if len < 4 {
-                    let mut dot = *lic_p.add(q0) * *acc_p.add(*lc_p.add(q0) as usize - col_bias);
-                    if len >= 2 {
-                        dot = (*lic_p.add(q0 + 1)).mul_add(*acc_p.add(*lc_p.add(q0 + 1) as usize - col_bias), dot);
-                        if len == 3 {
-                            dot = (*lic_p.add(q0 + 2)).mul_add(*acc_p.add(*lc_p.add(q0 + 2) as usize - col_bias), dot);
-                        }
-                    }
-                    return dot;
-                }
-                // Tree-pack 4 random `acc_p` L2 loads via parallel depth-2 shuffles (`vunpcklps` + `vmovlhps`)
-                // and fold contiguous 128-bit `lic_p` into `vfmadd231ps` (0 `vinsertps`, 0 `vblendps`).
-                use std::arch::x86_64::*;
-                macro_rules! load_tree4 {
-                    ($q:expr) => {{
-                        let k0 = *lc_p.add($q) as usize - col_bias;
-                        let k1 = *lc_p.add($q + 1) as usize - col_bias;
-                        let k2 = *lc_p.add($q + 2) as usize - col_bias;
-                        let k3 = *lc_p.add($q + 3) as usize - col_bias;
-                        let a01 = _mm_unpacklo_ps(_mm_load_ss(acc_p.add(k0)), _mm_load_ss(acc_p.add(k1)));
-                        let a23 = _mm_unpacklo_ps(_mm_load_ss(acc_p.add(k2)), _mm_load_ss(acc_p.add(k3)));
-                        _mm_movelh_ps(a01, a23)
-                    }};
-                }
+                let mut d0 = 0.0f32;
+                let mut d1 = 0.0f32;
+                let mut d2 = 0.0f32;
+                let mut d3 = 0.0f32;
                 let mut q = q0;
-                let mut v0 = _mm_mul_ps(_mm_loadu_ps(lic_p.add(q)), load_tree4!(q));
-                let mut v1 = _mm_setzero_ps();
-                q += 4;
-                while q + 8 <= q1 {
-                    v0 = _mm_fmadd_ps(_mm_loadu_ps(lic_p.add(q)), load_tree4!(q), v0);
-                    v1 = _mm_fmadd_ps(_mm_loadu_ps(lic_p.add(q + 4)), load_tree4!(q + 4), v1);
-                    q += 8;
-                }
-                if q + 4 <= q1 {
-                    v1 = _mm_fmadd_ps(_mm_loadu_ps(lic_p.add(q)), load_tree4!(q), v1);
+                while q + 4 <= q1 {
+                    let k0 = *lc_p.add(q) as usize - col_bias;
+                    let k1 = *lc_p.add(q + 1) as usize - col_bias;
+                    let k2 = *lc_p.add(q + 2) as usize - col_bias;
+                    let k3 = *lc_p.add(q + 3) as usize - col_bias;
+                    d0 = (*lic_p.add(q)).mul_add(*acc_p.add(k0), d0);
+                    d1 = (*lic_p.add(q + 1)).mul_add(*acc_p.add(k1), d1);
+                    d2 = (*lic_p.add(q + 2)).mul_add(*acc_p.add(k2), d2);
+                    d3 = (*lic_p.add(q + 3)).mul_add(*acc_p.add(k3), d3);
                     q += 4;
                 }
-                let v = _mm_add_ps(v0, v1);
-                let s2 = _mm_add_ps(v, _mm_movehl_ps(v, v));
-                let mut dot = _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps::<0x55>(s2, s2)));
+                let mut dot = (d0 + d1) + (d2 + d3);
                 while q < q1 {
                     dot = (*lic_p.add(q)).mul_add(*acc_p.add(*lc_p.add(q) as usize - col_bias), dot);
                     q += 1;
@@ -13478,8 +13451,9 @@ fn build_colored_with_perm(
                         );
                     }
                     return;
-                } else if avx2_fma {
-                    // SAFETY: `avx2_fma` verified AVX2+FMA support on this CPU.
+                } else if avx2_fma && nl <= i32::MAX as usize {
+                    // SAFETY: `avx2_fma` verified AVX2+FMA support and `nl <= i32::MAX` guarantees
+                    // unsigned `u32` vertex indices have sign bit 0 for `ic0_trim_range_avx2_m!`.
                     unsafe {
                         run_ic0_worker_avx2(
                             tid, nt, bar, nl, c_start, ic0_par_c, c0_empty, a0_tail, tail_nv, &col_off, &l_ptr, &l_col, &l_val, &ic0_lsplit,

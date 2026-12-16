@@ -4409,44 +4409,85 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_decode_
     uint32_t dmin_s = *dmin_s_io, dmax_s = *dmax_s_io, dmin_l = *dmin_l_io, dmax_l = *dmax_l_io;
     __m128i vmin_s = _mm_set1_epi32((int)dmin_s), vmax_s = _mm_set1_epi32((int)dmax_s);
     __m128i vmin_l = _mm_set1_epi32((int)dmin_l), vmax_l = _mm_set1_epi32((int)dmax_l);
-    __m256d macc = vzero;
     int bad = 0, k = 0;
-    for (; k + 4 <= nb; k += 4) {
-        __m256d v0 = _mm256_load_pd(&bf0[k]);
-        __m256d vs = _mm256_load_pd(&bfs[k]);
-        __m256d vl = _mm256_load_pd(&bfl[k]);
-        macc = _mm256_or_pd(macc, _mm256_cmp_pd(v0, vmv, _CMP_NLT_UQ));
-        macc = _mm256_or_pd(macc, _mm256_cmp_pd(vs, vmv, _CMP_NLT_UQ));
-        macc = _mm256_or_pd(macc, _mm256_cmp_pd(vl, vmv, _CMP_NLT_UQ));
+    /* When `fb + cap < mv`, the ordered range comparisons `0 <= d < cap` already reject both
+     * `NaN` and Stata missing values (`>= mv`), eliminating 6 AVX2 ops/iter and freeing 2 YMMs
+     * so `vmin_s`/`vmax_s` stay register-resident. */
+    const int fast_mv = (fb0 + 2147483647.0 < mv) && (fb_s + (double)span_s < mv) && (fb_l + (double)span_l < mv);
+    if (RF_LIKELY(fast_mv)) {
+        __m256d ok_all = _mm256_castsi256_pd(_mm256_set1_epi64x(-1LL));
+        for (; k + 4 <= nb; k += 4) {
+            __m256d d0 = _mm256_sub_pd(_mm256_load_pd(&bf0[k]), vfb0);
+            __m128i ci0 = _mm256_cvttpd_epi32(d0);
+            __m256d ok0 = _mm256_and_pd(
+                _mm256_and_pd(_mm256_cmp_pd(d0, vzero, _CMP_GE_OQ), _mm256_cmp_pd(d0, vmax_i32, _CMP_LT_OQ)),
+                _mm256_cmp_pd(d0, _mm256_cvtepi32_pd(ci0), _CMP_EQ_OQ));
 
-        __m256d d0 = _mm256_sub_pd(v0, vfb0);
-        __m256d ok0 = _mm256_and_pd(_mm256_cmp_pd(d0, vzero, _CMP_GE_OQ), _mm256_cmp_pd(d0, vmax_i32, _CMP_LT_OQ));
-        __m128i ci0 = _mm256_cvttpd_epi32(d0);
-        ok0 = _mm256_and_pd(ok0, _mm256_cmp_pd(d0, _mm256_cvtepi32_pd(ci0), _CMP_EQ_OQ));
+            __m256d ds = _mm256_sub_pd(_mm256_load_pd(&bfs[k]), vfbs);
+            __m128i cis = _mm256_cvttpd_epi32(ds);
+            __m256d oks = _mm256_and_pd(
+                _mm256_and_pd(_mm256_cmp_pd(ds, vzero, _CMP_GE_OQ), _mm256_cmp_pd(ds, vcaps, _CMP_LT_OQ)),
+                _mm256_cmp_pd(ds, _mm256_cvtepi32_pd(cis), _CMP_EQ_OQ));
 
-        __m256d ds = _mm256_sub_pd(vs, vfbs);
-        __m256d oks = _mm256_and_pd(_mm256_cmp_pd(ds, vzero, _CMP_GE_OQ), _mm256_cmp_pd(ds, vcaps, _CMP_LT_OQ));
-        __m128i cis = _mm256_cvttpd_epi32(ds);
-        oks = _mm256_and_pd(oks, _mm256_cmp_pd(ds, _mm256_cvtepi32_pd(cis), _CMP_EQ_OQ));
+            __m256d dl = _mm256_sub_pd(_mm256_load_pd(&bfl[k]), vfbl);
+            __m128i cil = _mm256_cvttpd_epi32(dl);
+            __m256d okl = _mm256_and_pd(
+                _mm256_and_pd(_mm256_cmp_pd(dl, vzero, _CMP_GE_OQ), _mm256_cmp_pd(dl, vcapl, _CMP_LT_OQ)),
+                _mm256_cmp_pd(dl, _mm256_cvtepi32_pd(cil), _CMP_EQ_OQ));
 
-        __m256d dl = _mm256_sub_pd(vl, vfbl);
-        __m256d okl = _mm256_and_pd(_mm256_cmp_pd(dl, vzero, _CMP_GE_OQ), _mm256_cmp_pd(dl, vcapl, _CMP_LT_OQ));
-        __m128i cil = _mm256_cvttpd_epi32(dl);
-        okl = _mm256_and_pd(okl, _mm256_cmp_pd(dl, _mm256_cvtepi32_pd(cil), _CMP_EQ_OQ));
-
-        if (RF_UNLIKELY(_mm256_movemask_pd(_mm256_and_pd(_mm256_and_pd(ok0, oks), okl)) != 0xF)) {
-            return 1;
+            ok_all = _mm256_and_pd(ok_all, _mm256_and_pd(_mm256_and_pd(ok0, oks), okl));
+            _mm_store_si128((__m128i *)(b_c0 + k), ci0);
+            _mm_store_si128((__m128i *)(b_cs + k), cis);
+            _mm_store_si128((__m128i *)(b_cl + k), cil);
+            _mm_storeu_si128((__m128i *)(fu0 + c + k), ci0);
+            _mm_storeu_si128((__m128i *)(fu_s + c + k), cis);
+            _mm_storeu_si128((__m128i *)(fu_l + c + k), cil);
+            vmin_s = _mm_min_epu32(vmin_s, cis);
+            vmax_s = _mm_max_epu32(vmax_s, cis);
+            vmin_l = _mm_min_epu32(vmin_l, cil);
+            vmax_l = _mm_max_epu32(vmax_l, cil);
         }
-        _mm_store_si128((__m128i *)(b_c0 + k), ci0);
-        _mm_store_si128((__m128i *)(b_cs + k), cis);
-        _mm_store_si128((__m128i *)(b_cl + k), cil);
-        _mm_storeu_si128((__m128i *)(fu0 + c + k), ci0);
-        _mm_storeu_si128((__m128i *)(fu_s + c + k), cis);
-        _mm_storeu_si128((__m128i *)(fu_l + c + k), cil);
-        vmin_s = _mm_min_epu32(vmin_s, cis);
-        vmax_s = _mm_max_epu32(vmax_s, cis);
-        vmin_l = _mm_min_epu32(vmin_l, cil);
-        vmax_l = _mm_max_epu32(vmax_l, cil);
+        if (RF_UNLIKELY(_mm256_movemask_pd(ok_all) != 0xF)) return 1;
+    } else {
+        __m256d macc_fe = vzero;
+        for (; k + 4 <= nb; k += 4) {
+            __m256d v0 = _mm256_load_pd(&bf0[k]);
+            __m256d vs = _mm256_load_pd(&bfs[k]);
+            __m256d vl = _mm256_load_pd(&bfl[k]);
+            macc_fe = _mm256_or_pd(macc_fe, _mm256_cmp_pd(v0, vmv, _CMP_NLT_UQ));
+            macc_fe = _mm256_or_pd(macc_fe, _mm256_cmp_pd(vs, vmv, _CMP_NLT_UQ));
+            macc_fe = _mm256_or_pd(macc_fe, _mm256_cmp_pd(vl, vmv, _CMP_NLT_UQ));
+
+            __m256d d0 = _mm256_sub_pd(v0, vfb0);
+            __m256d ok0 = _mm256_and_pd(_mm256_cmp_pd(d0, vzero, _CMP_GE_OQ), _mm256_cmp_pd(d0, vmax_i32, _CMP_LT_OQ));
+            __m128i ci0 = _mm256_cvttpd_epi32(d0);
+            ok0 = _mm256_and_pd(ok0, _mm256_cmp_pd(d0, _mm256_cvtepi32_pd(ci0), _CMP_EQ_OQ));
+
+            __m256d ds = _mm256_sub_pd(vs, vfbs);
+            __m256d oks = _mm256_and_pd(_mm256_cmp_pd(ds, vzero, _CMP_GE_OQ), _mm256_cmp_pd(ds, vcaps, _CMP_LT_OQ));
+            __m128i cis = _mm256_cvttpd_epi32(ds);
+            oks = _mm256_and_pd(oks, _mm256_cmp_pd(ds, _mm256_cvtepi32_pd(cis), _CMP_EQ_OQ));
+
+            __m256d dl = _mm256_sub_pd(vl, vfbl);
+            __m256d okl = _mm256_and_pd(_mm256_cmp_pd(dl, vzero, _CMP_GE_OQ), _mm256_cmp_pd(dl, vcapl, _CMP_LT_OQ));
+            __m128i cil = _mm256_cvttpd_epi32(dl);
+            okl = _mm256_and_pd(okl, _mm256_cmp_pd(dl, _mm256_cvtepi32_pd(cil), _CMP_EQ_OQ));
+
+            if (RF_UNLIKELY(_mm256_movemask_pd(_mm256_and_pd(_mm256_and_pd(ok0, oks), okl)) != 0xF)) {
+                return 1;
+            }
+            _mm_store_si128((__m128i *)(b_c0 + k), ci0);
+            _mm_store_si128((__m128i *)(b_cs + k), cis);
+            _mm_store_si128((__m128i *)(b_cl + k), cil);
+            _mm_storeu_si128((__m128i *)(fu0 + c + k), ci0);
+            _mm_storeu_si128((__m128i *)(fu_s + c + k), cis);
+            _mm_storeu_si128((__m128i *)(fu_l + c + k), cil);
+            vmin_s = _mm_min_epu32(vmin_s, cis);
+            vmax_s = _mm_max_epu32(vmax_s, cis);
+            vmin_l = _mm_min_epu32(vmin_l, cil);
+            vmax_l = _mm_max_epu32(vmax_l, cil);
+        }
+        if (RF_UNLIKELY(_mm256_movemask_pd(macc_fe) != 0)) return 1;
     }
     for (; k < nb; k++) {
         double v0 = bf0[k], vs = bfs[k], vl = bfl[k];
@@ -4466,7 +4507,7 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_decode_
     }
     if (r < 4) {
         int tot_dbl = nb * r, i = 0;
-        __m256d macc1 = vzero, macc2 = vzero, macc3 = vzero;
+        __m256d macc = vzero, macc1 = vzero, macc2 = vzero, macc3 = vzero;
         for (; i + 16 <= tot_dbl; i += 16) {
             macc  = _mm256_or_pd(macc,  _mm256_cmp_pd(_mm256_loadu_pd(bmod + i), vmv, _CMP_NLT_UQ));
             macc1 = _mm256_or_pd(macc1, _mm256_cmp_pd(_mm256_loadu_pd(bmod + i + 4), vmv, _CMP_NLT_UQ));
@@ -4478,8 +4519,8 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_decode_
             macc = _mm256_or_pd(macc, _mm256_cmp_pd(_mm256_loadu_pd(bmod + i), vmv, _CMP_NLT_UQ));
         }
         for (; i < tot_dbl; i++) bad |= (bmod[i] >= mv || isnan(bmod[i]));
+        if (RF_UNLIKELY(bad || (_mm256_movemask_pd(macc) != 0))) return 1;
     }
-    if (RF_UNLIKELY(bad || (_mm256_movemask_pd(macc) != 0))) return 1;
 
     /* Reduce block min/max once per 64-row block. */
     {
@@ -4554,18 +4595,25 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r11
     double * restrict seg_d, uint32_t * restrict seg_cs32, uint32_t * restrict seg_cl,
     double * restrict b1g_pad, double * restrict b1g_id10_pad, double * restrict b1sq_p,
     double * restrict rhs_s, double * restrict rhs_l,
+    double * restrict seg_s, int * restrict n_id10_io,
     rf_seg_3fe_state_t * restrict st
 ) {
     _mm_storeu_si128((__m128i *)(b_cl + nb), _mm_setzero_si128());
     _mm_storeu_si128((__m128i *)(b_cl + nb + 4), _mm_setzero_si128());
+    _mm_storeu_si128((__m128i *)(b_cl + nb + 8), _mm_setzero_si128());
     const __m256d vzero = _mm256_setzero_pd();
     const __m256d vinv10 = _mm256_set1_pd(0.1);
     const __m256d vk10 = _mm256_set1_pd(10.0);
+    const __m256d vc0k_0 = _mm256_mul_pd(vk10, _mm256_load_pd(c0p));
+    const __m256d vc0k_1 = _mm256_mul_pd(vk10, _mm256_load_pd(c0p + 4));
+    const __m256d vc0k_2 = _mm256_mul_pd(vk10, _mm256_load_pd(c0p + 8));
+    __m256d b1q0 = _mm256_load_pd(b1sq_p);
+    __m256d b1q1 = _mm256_load_pd(b1sq_p + 4);
+    __m256d b1q2 = _mm256_load_pd(b1sq_p + 8);
     __m256d ss0 = _mm256_load_pd(st->ss);
     __m256d ss1 = _mm256_load_pd(st->ss + 4);
     __m256d ss2 = _mm256_load_pd(st->ss + 8);
-    RF_ALIGN32 double seg_s[10 * 12];
-    int n_id10 = 0;
+    int n_id10 = *n_id10_io;
     int have_seg = st->have_seg, non_dense0 = st->non_dense0, seg_blk_start = st->seg_blk_start;
     uint64_t seg_fe0 = st->seg_fe0, seg_k = st->seg_k, seg_start_c = st->seg_start_c;
     uint64_t g0 = st->g0, c = st->c, first_fe0 = st->first_fe0, last_fe0 = st->last_fe0;
@@ -4604,13 +4652,13 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r11
                 __m256d m0 = _mm256_mul_pd(s0, vinv10);
                 __m256d m1 = _mm256_mul_pd(s1, vinv10);
                 __m256d m2 = _mm256_mul_pd(s2, vinv10);
-                __m256d r0v = _mm256_fmadd_pd(vk10, _mm256_load_pd(c0p), s0);
-                __m256d r1v = _mm256_fmadd_pd(vk10, _mm256_load_pd(c0p + 4), s1);
-                __m256d r2v = _mm256_fmadd_pd(vk10, _mm256_load_pd(c0p + 8), s2);
-                _mm256_store_pd(b1sq_p, _mm256_fmadd_pd(_mm256_mul_pd(vinv10, r0v), r0v, _mm256_load_pd(b1sq_p)));
-                _mm256_store_pd(b1sq_p + 4, _mm256_fmadd_pd(_mm256_mul_pd(vinv10, r1v), r1v, _mm256_load_pd(b1sq_p + 4)));
-                _mm256_store_pd(b1sq_p + 8, _mm256_fmadd_pd(_mm256_mul_pd(vinv10, r2v), r2v, _mm256_load_pd(b1sq_p + 8)));
-                /* Batch segment sums for block-level register-blocked SYRK (eliminates STLF stalls). */
+                __m256d r0v = _mm256_add_pd(vc0k_0, s0);
+                __m256d r1v = _mm256_add_pd(vc0k_1, s1);
+                __m256d r2v = _mm256_add_pd(vc0k_2, s2);
+                b1q0 = _mm256_fmadd_pd(_mm256_mul_pd(vinv10, r0v), r0v, b1q0);
+                b1q1 = _mm256_fmadd_pd(_mm256_mul_pd(vinv10, r1v), r1v, b1q1);
+                b1q2 = _mm256_fmadd_pd(_mm256_mul_pd(vinv10, r2v), r2v, b1q2);
+                /* Batch segment sums across blocks for register-blocked SYRK (amortizes 11x11 load/store). */
                 double * restrict ss_dst = seg_s + (size_t)n_id10 * 12u;
                 _mm256_store_pd(ss_dst, s0);
                 _mm256_store_pd(ss_dst + 4, s1);
@@ -4619,7 +4667,7 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r11
                 const uint32_t * restrict cs_p = b_cs + k;
                 const uint32_t * restrict cl_p = b_cl + k;
                 for (int p = 0; p < 10; p++) {
-                    const double * restrict rl_pf = rhs_l + (size_t)cl_p[p + 8] * 12u;
+                    const double * restrict rl_pf = rhs_l + (size_t)cl_p[p + 12] * 12u;
                     _mm_prefetch((const char *)rl_pf, _MM_HINT_T0);
                     _mm_prefetch((const char *)(rl_pf + 8), _MM_HINT_T0);
                     double * restrict rs = rhs_s + (size_t)cs_p[p] * 12u;
@@ -4672,6 +4720,9 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r11
                 }
                 d_src = seg_d; cs_src = seg_cs32; cl_src = seg_cl;
             }
+            _mm256_store_pd(b1sq_p, b1q0);
+            _mm256_store_pd(b1sq_p + 4, b1q1);
+            _mm256_store_pd(b1sq_p + 8, b1q2);
             _mm256_store_pd(st->ss, ss0);
             _mm256_store_pd(st->ss + 4, ss1);
             _mm256_store_pd(st->ss + 8, ss2);
@@ -4681,6 +4732,9 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r11
                 fu_s, fu_l, b1g_pad, b1sq_p, rhs_s, rhs_l) != 0)) {
                 return 1;
             }
+            b1q0 = _mm256_load_pd(b1sq_p);
+            b1q1 = _mm256_load_pd(b1sq_p + 4);
+            b1q2 = _mm256_load_pd(b1sq_p + 8);
             g0++; seg_fe0 = code0; seg_start_c = c; seg_k = 0ULL; seg_blk_start = k;
             ss0 = vzero; ss1 = vzero; ss2 = vzero;
             continue;
@@ -4728,9 +4782,14 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r11
         }
         seg_k++; c++; k++;
     }
-    if (n_id10 > 0) {
+    if (n_id10 >= 116) {
         rf_syrk_gd_buf(seg_s, n_id10, 11, b1g_id10_pad);
+        n_id10 = 0;
     }
+    *n_id10_io = n_id10;
+    _mm256_store_pd(b1sq_p, b1q0);
+    _mm256_store_pd(b1sq_p + 4, b1q1);
+    _mm256_store_pd(b1sq_p + 8, b1q2);
     if (have_seg && seg_blk_start >= 0) {
         int nk = (int)seg_k;
         for (int p = 0; p < nk; p++) {
@@ -4772,6 +4831,10 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r6_
     const __m256d vzero = _mm256_setzero_pd();
     const __m256d vinv10 = _mm256_set1_pd(0.1);
     const __m256d vk10 = _mm256_set1_pd(10.0);
+    const __m256d vc0k_0 = _mm256_mul_pd(vk10, _mm256_load_pd(c0p));
+    const __m256d vc0k_1 = _mm256_mul_pd(vk10, _mm256_load_pd(c0p + 4));
+    __m256d b1q0 = _mm256_load_pd(b1sq_p);
+    __m256d b1q1 = _mm256_load_pd(b1sq_p + 4);
     __m256d ss0 = _mm256_load_pd(st->ss);
     __m256d ss1 = _mm256_load_pd(st->ss + 4);
     int have_seg = st->have_seg, non_dense0 = st->non_dense0, seg_blk_start = st->seg_blk_start;
@@ -4803,10 +4866,10 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r6_
 
                 __m256d m0 = _mm256_mul_pd(s0, vinv10);
                 __m256d m1 = _mm256_mul_pd(s1, vinv10);
-                __m256d r0v = _mm256_fmadd_pd(vk10, _mm256_load_pd(c0p), s0);
-                __m256d r1v = _mm256_fmadd_pd(vk10, _mm256_load_pd(c0p + 4), s1);
-                _mm256_store_pd(b1sq_p, _mm256_fmadd_pd(_mm256_mul_pd(vinv10, r0v), r0v, _mm256_load_pd(b1sq_p)));
-                _mm256_store_pd(b1sq_p + 4, _mm256_fmadd_pd(_mm256_mul_pd(vinv10, r1v), r1v, _mm256_load_pd(b1sq_p + 4)));
+                __m256d r0v = _mm256_add_pd(vc0k_0, s0);
+                __m256d r1v = _mm256_add_pd(vc0k_1, s1);
+                b1q0 = _mm256_fmadd_pd(_mm256_mul_pd(vinv10, r0v), r0v, b1q0);
+                b1q1 = _mm256_fmadd_pd(_mm256_mul_pd(vinv10, r1v), r1v, b1q1);
 
                 const uint32_t * restrict cs_p = b_cs + k;
                 const uint32_t * restrict cl_p = b_cl + k;
@@ -4859,6 +4922,8 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r6_
                 }
                 d_src = seg_d; cs_src = seg_cs32; cl_src = seg_cl;
             }
+            _mm256_store_pd(b1sq_p, b1q0);
+            _mm256_store_pd(b1sq_p + 4, b1q1);
             _mm256_store_pd(st->ss, ss0);
             _mm256_store_pd(st->ss + 4, ss1);
             if (RF_UNLIKELY(rf_stream_3fe_finish_seg_avx2_cold(
@@ -4867,6 +4932,8 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r6_
                 fu_s, fu_l, b1g_pad, b1sq_p, rhs_s, rhs_l) != 0)) {
                 return 1;
             }
+            b1q0 = _mm256_load_pd(b1sq_p);
+            b1q1 = _mm256_load_pd(b1sq_p + 4);
             g0++; seg_fe0 = code0; seg_start_c = c; seg_k = 0ULL; seg_blk_start = k;
             ss0 = vzero; ss1 = vzero;
             continue;
@@ -4919,6 +4986,8 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_3fe_seg_r6_
         }
         seg_blk_start = -1;
     }
+    _mm256_store_pd(b1sq_p, b1q0);
+    _mm256_store_pd(b1sq_p + 4, b1q1);
     _mm256_store_pd(st->ss, ss0);
     _mm256_store_pd(st->ss + 4, ss1);
     st->have_seg = have_seg; st->non_dense0 = non_dense0; st->seg_blk_start = seg_blk_start;
@@ -5161,6 +5230,8 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_ols_3fe_nob
     RF_ALIGN32 uint32_t b_c0[100], b_cs[100], b_cl[120];
     RF_ALIGN32 double gd_buf[100 * 12];
     RF_ALIGN32 double seg_d[100 * 12];
+    RF_ALIGN32 double seg_s_id10[128 * 12];
+    int n_id10_buf = 0;
     uint8_t seg_cs[100];
     uint32_t seg_cs32[100];
     uint32_t seg_cl[108];
@@ -5268,7 +5339,7 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_ols_3fe_nob
             if (r == 11 && want_gram) {
                 seg_fault = rf_stream_3fe_seg_r11_gram_avx2(
                     nb, drop_singletons, b_c0, b_cs, b_cl, gd_buf, c0p,
-                    fu_s, fu_l, seg_d, seg_cs32, seg_cl, b1g_pad, b1g_id10_pad, b1sq_p, rhs_s, rhs_l, &st);
+                    fu_s, fu_l, seg_d, seg_cs32, seg_cl, b1g_pad, b1g_id10_pad, b1sq_p, rhs_s, rhs_l, seg_s_id10, &n_id10_buf, &st);
             } else if (r == 6 && !want_gram) {
                 seg_fault = rf_stream_3fe_seg_r6_nogram_avx2(
                     nb, drop_singletons, b_c0, b_cs, b_cl, gd_buf, c0p,
@@ -5341,6 +5412,9 @@ static RF_NOINLINE __attribute__((target("avx2,fma"))) int rf_stream_ols_3fe_nob
             }
         }
         o_base += nb;
+    }
+    if (n_id10_buf > 0) {
+        rf_syrk_gd_buf(seg_s_id10, n_id10_buf, 11, b1g_id10_pad);
     }
     if (st.have_seg) {
         if (r >= 4) {
