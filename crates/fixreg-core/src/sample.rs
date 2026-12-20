@@ -38,6 +38,9 @@ pub enum Pass1State {
     Clean,
     /// Precomputed pass-1 per-level verdict (`0` keep, `1` singleton, `2` fe-separated).
     Verdict(Vec<u8>),
+    /// Full-sample per-level counts (`count[0..g]`, and `pos[0..g]` when separation is active).
+    /// Enables exact incremental dead-observation subtraction across cyclic passes.
+    Counts { count: Vec<u32>, pos: Vec<u32> },
     /// Pass 1 has drops, and the term must be scanned to attribute exact counts.
     HasDrop,
 }
@@ -304,7 +307,7 @@ pub(crate) fn drop_singletons_with_sep_input(
 pub(crate) fn drop_singletons_preencoded(
     terms: &[TermCodes],
     sorted_hints: &[bool],
-    pass1: &[Option<Pass1State>],
+    pass1: &mut [Option<Pass1State>],
     n: usize,
     fw: Option<&[f64]>,
     sep: Option<SepInput>,
@@ -339,31 +342,71 @@ pub(crate) fn drop_singletons_preencoded(
         debug_assert!(!sorted_hints[idx] || is_non_decreasing(t.codes, pool));
     }
     let sep_ref = sep_bits.as_ref().map(|(fam, bits)| (*fam, bits.as_slice()));
+    let max_dead = n / 4;
+    let mut dead_valid = n <= u32::MAX as usize;
+    let mut dead_runs: Vec<(u32, u32)> = Vec::new();
+    let mut n_dead = 0usize;
+    let mut term_hist: Vec<Option<(Vec<u32>, Vec<u32>, usize)>> = vec![None; nterms];
     let mut alive_opt: Option<Vec<bool>> = None;
     let mut out = DropCounts::default();
     let mut first_drop_at = None;
     for q in 0..nterms {
-        match &pass1[q] {
+        match pass1[q].take() {
             Some(Pass1State::Clean) => continue,
             Some(Pass1State::Verdict(verdict)) => {
                 if verdict.iter().all(|&v| v == 0) {
                     continue;
                 }
                 let al = alive_opt.get_or_insert_with(|| vec![true; n]);
-                let (s, f) = apply_verdict(terms[q].codes, verdict, al, pool);
+                let collect = dead_valid;
+                let (s, f, runs) = apply_verdict_collect(terms[q].codes, &verdict, al, collect, max_dead, pool);
                 out.singletons += s;
                 out.fe_separated += f;
                 if s + f > 0 {
+                    append_dead_runs(&mut dead_runs, &mut n_dead, &mut dead_valid, (s + f) as usize, runs, max_dead);
                     first_drop_at = Some(q);
                     break;
                 }
             }
-            Some(Pass1State::HasDrop) | None => {
+            Some(Pass1State::Counts { mut count, mut pos }) => {
+                let valid_hist = count.len() == terms[q].g && (sep_ref.is_none() || pos.len() == terms[q].g);
+                if !valid_hist {
+                    let al = alive_opt.get_or_insert_with(|| vec![true; n]);
+                    let (s, f, _, runs) = pass_parallel_collect(terms[q], sorted_hints[q], al, true, sep_ref, singletons, dead_valid, max_dead, pool);
+                    out.singletons += s;
+                    out.fe_separated += f;
+                    if s + f > 0 {
+                        append_dead_runs(&mut dead_runs, &mut n_dead, &mut dead_valid, (s + f) as usize, runs, max_dead);
+                        first_drop_at = Some(q);
+                        break;
+                    }
+                    continue;
+                }
+                let (verdict, _all_present, any_drop) = verdict_from_counts(&count, &pos, sep_ref.map(|(f, _)| f), singletons);
+                if !any_drop {
+                    term_hist[q] = Some((count, pos, 0));
+                    continue;
+                }
                 let al = alive_opt.get_or_insert_with(|| vec![true; n]);
-                let (s, f, _) = pass_parallel(terms[q], sorted_hints[q], al, sep_ref, singletons, pool);
+                let (s, f, runs) = apply_verdict_collect(terms[q].codes, &verdict, al, dead_valid, max_dead, pool);
                 out.singletons += s;
                 out.fe_separated += f;
                 if s + f > 0 {
+                    append_dead_runs(&mut dead_runs, &mut n_dead, &mut dead_valid, (s + f) as usize, runs, max_dead);
+                    zero_dropped_counts(&mut count, &mut pos, &verdict);
+                    term_hist[q] = Some((count, pos, dead_runs.len()));
+                    first_drop_at = Some(q);
+                    break;
+                }
+                term_hist[q] = Some((count, pos, 0));
+            }
+            Some(Pass1State::HasDrop) | None => {
+                let al = alive_opt.get_or_insert_with(|| vec![true; n]);
+                let (s, f, _, runs) = pass_parallel_collect(terms[q], sorted_hints[q], al, true, sep_ref, singletons, dead_valid, max_dead, pool);
+                out.singletons += s;
+                out.fe_separated += f;
+                if s + f > 0 {
+                    append_dead_runs(&mut dead_runs, &mut n_dead, &mut dead_valid, (s + f) as usize, runs, max_dead);
                     first_drop_at = Some(q);
                     break;
                 }
@@ -373,13 +416,50 @@ pub(crate) fn drop_singletons_preencoded(
     let Some(q0) = first_drop_at else {
         return (DropCounts::default(), None, levels_intact);
     };
+    for q in (q0 + 1)..nterms {
+        if let Some(Pass1State::Counts { count, pos }) = pass1[q].take() {
+            if count.len() == terms[q].g && (sep_ref.is_none() || pos.len() == terms[q].g) {
+                term_hist[q] = Some((count, pos, 0));
+            }
+        }
+    }
     let mut alive = alive_opt.expect("allocated on first drop");
     let mut remaining = nterms - 1;
     let mut i = q0 + 1;
     while remaining > 0 {
         let idx = i % nterms;
         i += 1;
-        let (s, f, intact) = pass_parallel(terms[idx], sorted_hints[idx], &mut alive, sep_ref, singletons, pool);
+        let has_other_hist = term_hist.iter().enumerate().any(|(q, h)| q != idx && h.is_some());
+        let (s, f, intact) = if dead_valid && term_hist[idx].is_some() {
+            let (count, pos, cursor) = term_hist[idx].as_mut().expect("checked");
+            if *cursor < dead_runs.len() {
+                subtract_dead_runs(terms[idx].codes, sep_ref.map(|(_, b)| b), &dead_runs[*cursor..], count, pos);
+                *cursor = dead_runs.len();
+            }
+            let (verdict, all_present, any_drop) = verdict_from_counts(count, pos, sep_ref.map(|(fam, _)| fam), singletons);
+            if !any_drop {
+                (0, 0, all_present)
+            } else {
+                let collect = dead_valid && has_other_hist;
+                let (sd, fd, runs) = apply_verdict_collect(terms[idx].codes, &verdict, &mut alive, collect, max_dead, pool);
+                if sd + fd > 0 {
+                    append_dead_runs(&mut dead_runs, &mut n_dead, &mut dead_valid, (sd + fd) as usize, runs, max_dead);
+                    zero_dropped_counts(count, pos, &verdict);
+                    *cursor = dead_runs.len();
+                }
+                (sd, fd, false)
+            }
+        } else {
+            let collect = dead_valid && has_other_hist;
+            let (sd, fd, intact, runs) =
+                pass_parallel_collect(terms[idx], sorted_hints[idx], &mut alive, false, sep_ref, singletons, collect, max_dead, pool);
+            if sd + fd > 0 && collect {
+                append_dead_runs(&mut dead_runs, &mut n_dead, &mut dead_valid, (sd + fd) as usize, runs, max_dead);
+            } else if sd + fd > 0 {
+                dead_valid = false;
+            }
+            (sd, fd, intact)
+        };
         out.singletons += s;
         out.fe_separated += f;
         if s + f > 0 {
@@ -391,6 +471,106 @@ pub(crate) fn drop_singletons_preencoded(
         }
     }
     (out, Some(alive), levels_intact)
+}
+
+#[inline]
+fn append_dead_runs(
+    dead_runs: &mut Vec<(u32, u32)>,
+    n_dead: &mut usize,
+    dead_valid: &mut bool,
+    added: usize,
+    runs: Option<Vec<(u32, u32)>>,
+    max_dead: usize,
+) {
+    *n_dead += added;
+    if !*dead_valid || *n_dead > max_dead {
+        *dead_valid = false;
+        dead_runs.clear();
+        return;
+    }
+    if let Some(rs) = runs {
+        dead_runs.extend(rs);
+    } else {
+        *dead_valid = false;
+        dead_runs.clear();
+    }
+}
+
+fn verdict_from_counts(count: &[u32], pos: &[u32], family: Option<Family>, singletons: bool) -> (Vec<u8>, bool, bool) {
+    let mut all_present = true;
+    let mut any_drop = false;
+    let verdict: Vec<u8> = if let Some(fam) = family {
+        count
+            .iter()
+            .zip(pos)
+            .map(|(&k, &p)| {
+                if k == 0 {
+                    all_present = false;
+                    0
+                } else if singletons && k == 1 {
+                    any_drop = true;
+                    1
+                } else if separated(fam, f64::from(p), f64::from(k)) {
+                    any_drop = true;
+                    2
+                } else {
+                    0
+                }
+            })
+            .collect()
+    } else {
+        count
+            .iter()
+            .map(|&k| {
+                if k == 0 {
+                    all_present = false;
+                    0
+                } else if singletons && k == 1 {
+                    any_drop = true;
+                    1
+                } else {
+                    0
+                }
+            })
+            .collect()
+    };
+    (verdict, all_present, any_drop)
+}
+
+fn zero_dropped_counts(count: &mut [u32], pos: &mut [u32], verdict: &[u8]) {
+    if pos.is_empty() {
+        for (c, &v) in count.iter_mut().zip(verdict) {
+            if v != 0 {
+                *c = 0;
+            }
+        }
+    } else {
+        for ((c, p), &v) in count.iter_mut().zip(pos.iter_mut()).zip(verdict) {
+            if v != 0 {
+                *c = 0;
+                *p = 0;
+            }
+        }
+    }
+}
+
+fn subtract_dead_runs(codes: &[u32], y_nz: Option<&[u64]>, runs: &[(u32, u32)], count: &mut [u32], pos: &mut [u32]) {
+    if let Some(ynz) = y_nz {
+        for &(lo, hi) in runs {
+            for i in lo as usize..hi as usize {
+                let c = codes[i] as usize;
+                count[c] -= 1;
+                pos[c] -= ((ynz[i >> 6] >> (i & 63)) & 1) as u32;
+            }
+        }
+    } else {
+        for &(lo, hi) in runs {
+            for i in lo as usize..hi as usize {
+                let c = codes[i] as usize;
+                count[c] -= 1;
+            }
+        }
+    }
 }
 
 fn separated(family: Family, ysum: f64, count: f64) -> bool {
@@ -415,7 +595,7 @@ unsafe fn count_range_avx2(h: &mut [u32], t: TermCodes, alive: &[bool], sep_bits
     let c_ptr = codes.as_ptr();
     let al_ptr = al.as_ptr();
     let h_ptr = h.as_mut_ptr();
-    let do_pref = g >= 16_384;
+    let do_pref = g >= 65_536;
     let vg = _mm256_set1_epi32(g as u32 as i32);
 
     macro_rules! codes_lt_g_64 {
@@ -655,7 +835,7 @@ fn count_range(h: &mut [u32], t: TermCodes, alive: &[bool], sep_bits: Option<(Fa
     let c_ptr = codes.as_ptr();
     let al_ptr = al.as_ptr();
     let h_ptr = h.as_mut_ptr();
-    let do_pref = g >= 16_384;
+    let do_pref = g >= 65_536;
     match sep_bits {
         None => {
             assert!(h.len() >= g);
@@ -1011,9 +1191,38 @@ fn split_ranges<'a>(mut s: &'a mut [bool], bounds: &[usize]) -> Vec<(Range<usize
 }
 
 fn pass_parallel(t: TermCodes, is_sorted: bool, alive: &mut [bool], sep_bits: Option<(Family, &[u64])>, singletons: bool, pool: &Pool) -> (u64, u64, bool) {
+    let (s, f, intact, _) = pass_parallel_collect(t, is_sorted, alive, false, sep_bits, singletons, false, 0, pool);
+    (s, f, intact)
+}
+
+#[inline]
+fn push_dead_run(runs: &mut Vec<(u32, u32)>, lo: usize, hi: usize) {
+    let lo = lo as u32;
+    let hi = hi as u32;
+    if let Some(last) = runs.last_mut() {
+        if last.1 == lo {
+            last.1 = hi;
+            return;
+        }
+    }
+    runs.push((lo, hi));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pass_parallel_collect(
+    t: TermCodes,
+    is_sorted: bool,
+    alive: &mut [bool],
+    all_alive_init: bool,
+    sep_bits: Option<(Family, &[u64])>,
+    singletons: bool,
+    collect_dead: bool,
+    max_dead: usize,
+    pool: &Pool,
+) -> (u64, u64, bool, Option<Vec<(u32, u32)>>) {
     let n = t.codes.len();
     if n == 0 {
-        return (0, 0, false);
+        return (0, 0, false, collect_dead.then(Vec::new));
     }
     if is_sorted {
         let p = if n <= CHUNK || pool.threads() <= 1 { 1 } else { pool.threads().min(n.div_ceil(CHUNK)).max(1) };
@@ -1032,26 +1241,28 @@ fn pass_parallel(t: TermCodes, is_sorted: bool, alive: &mut [bool], sep_bits: Op
         if *bounds.last().expect("bounds seeded with 0") < n {
             bounds.push(n);
         }
-        let run_chunk = |(r, al): (Range<usize>, &mut [bool])| -> (u64, u64) {
+        let run_chunk = |(r, al): (Range<usize>, &mut [bool])| -> (u64, u64, Option<Vec<(u32, u32)>>) {
             let r_start = r.start;
             let codes = &t.codes[r];
             let len = codes.len();
             let mut s_drop = 0u64;
             let mut f_drop = 0u64;
+            let mut dead_ok = collect_dead;
+            let mut dead: Vec<(u32, u32)> = Vec::new();
             let mut idx = 0usize;
             let codes_p = codes.as_ptr();
             let al_p = al.as_mut_ptr();
             match sep_bits {
                 None => {
                     if !singletons {
-                        return (0, 0);
+                        return (0, 0, dead_ok.then_some(dead));
                     }
                     while idx < len {
                         // SAFETY: `idx < len == codes.len() == al.len()`, `codes` is sorted non-decreasing.
                         let (start, end) = unsafe {
                             let c = *codes_p.add(idx);
                             if idx + 10 <= len && *codes_p.add(idx + 9) == c && (idx + 10 == len || *codes_p.add(idx + 10) != c) {
-                                if *al_p.add(idx) && *al_p.add(idx + 1) {
+                                if all_alive_init || (*al_p.add(idx) && *al_p.add(idx + 1)) {
                                     idx += 10;
                                     continue;
                                 }
@@ -1065,6 +1276,21 @@ fn pass_parallel(t: TermCodes, is_sorted: bool, alive: &mut [bool], sep_bits: Op
                             }
                         };
                         idx = end;
+                        if all_alive_init {
+                            if end - start == 1 {
+                                al[start] = false;
+                                s_drop += 1;
+                                if dead_ok {
+                                    if (s_drop + f_drop) as usize > max_dead {
+                                        dead_ok = false;
+                                        dead.clear();
+                                    } else {
+                                        push_dead_run(&mut dead, r_start + start, r_start + end);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         let mut cnt = 0u32;
                         let mut first_alive = 0usize;
                         for (k, &a) in al[start..end].iter().enumerate() {
@@ -1080,6 +1306,14 @@ fn pass_parallel(t: TermCodes, is_sorted: bool, alive: &mut [bool], sep_bits: Op
                         if cnt == 1 {
                             al[first_alive] = false;
                             s_drop += 1;
+                            if dead_ok {
+                                if (s_drop + f_drop) as usize > max_dead {
+                                    dead_ok = false;
+                                    dead.clear();
+                                } else {
+                                    push_dead_run(&mut dead, r_start + first_alive, r_start + first_alive + 1);
+                                }
+                            }
                         }
                     }
                 }
@@ -1094,9 +1328,10 @@ fn pass_parallel(t: TermCodes, is_sorted: bool, alive: &mut [bool], sep_bits: Op
                         let (start, end) = unsafe {
                             let c = *codes_p.add(idx);
                             if idx + 10 <= len && *codes_p.add(idx + 9) == c && (idx + 10 == len || *codes_p.add(idx + 10) != c) {
-                                let w8 = al_p.add(idx).cast::<u64>().read_unaligned();
-                                let w2 = al_p.add(idx + 8).cast::<u16>().read_unaligned();
-                                if w8 == 0x0101_0101_0101_0101u64 && w2 == 0x0101u16 {
+                                let all10 = all_alive_init
+                                    || (al_p.add(idx).cast::<u64>().read_unaligned() == 0x0101_0101_0101_0101u64
+                                        && al_p.add(idx + 8).cast::<u16>().read_unaligned() == 0x0101u16);
+                                if all10 {
                                     let obs0 = r_start + idx;
                                     let w0 = obs0 >> 6;
                                     let sh = obs0 & 63;
@@ -1113,6 +1348,14 @@ fn pass_parallel(t: TermCodes, is_sorted: bool, alive: &mut [bool], sep_bits: Op
                                     if is_sep {
                                         al[idx..idx + 10].fill(false);
                                         f_drop += 10;
+                                        if dead_ok {
+                                            if (s_drop + f_drop) as usize > max_dead {
+                                                dead_ok = false;
+                                                dead.clear();
+                                            } else {
+                                                push_dead_run(&mut dead, obs0, obs0 + 10);
+                                            }
+                                        }
                                     }
                                     idx += 10;
                                     continue;
@@ -1130,26 +1373,30 @@ fn pass_parallel(t: TermCodes, is_sorted: bool, alive: &mut [bool], sep_bits: Op
                         let run_len = end - start;
                         if run_len >= 2 && run_len <= 64 {
                             // SAFETY: `start < end <= len == al.len()` and `run_len <= 64`.
-                            let all_al = unsafe {
-                                let mut m = start;
-                                let mut ok = true;
-                                while m + 8 <= end {
-                                    if al_p.add(m).cast::<u64>().read_unaligned() != 0x0101_0101_0101_0101u64 {
-                                        ok = false;
-                                        break;
-                                    }
-                                    m += 8;
-                                }
-                                if ok {
-                                    while m < end {
-                                        if !*al_p.add(m) {
+                            let all_al = if all_alive_init {
+                                true
+                            } else {
+                                unsafe {
+                                    let mut m = start;
+                                    let mut ok = true;
+                                    while m + 8 <= end {
+                                        if al_p.add(m).cast::<u64>().read_unaligned() != 0x0101_0101_0101_0101u64 {
                                             ok = false;
                                             break;
                                         }
-                                        m += 1;
+                                        m += 8;
                                     }
+                                    if ok {
+                                        while m < end {
+                                            if !*al_p.add(m) {
+                                                ok = false;
+                                                break;
+                                            }
+                                            m += 1;
+                                        }
+                                    }
+                                    ok
                                 }
-                                ok
                             };
                             if all_al {
                                 let obs0 = r_start + start;
@@ -1172,6 +1419,14 @@ fn pass_parallel(t: TermCodes, is_sorted: bool, alive: &mut [bool], sep_bits: Op
                                 if is_sep {
                                     al[start..end].fill(false);
                                     f_drop += run_len as u64;
+                                    if dead_ok {
+                                        if (s_drop + f_drop) as usize > max_dead {
+                                            dead_ok = false;
+                                            dead.clear();
+                                        } else {
+                                            push_dead_run(&mut dead, obs0, obs0 + run_len);
+                                        }
+                                    }
                                 }
                                 continue;
                             }
@@ -1188,17 +1443,35 @@ fn pass_parallel(t: TermCodes, is_sorted: bool, alive: &mut [bool], sep_bits: Op
                         }
                         if cnt > 0 {
                             if singletons && cnt == 1 {
-                                for a in &mut al[start..end] {
+                                for (off_m, a) in al[start..end].iter_mut().enumerate() {
                                     if *a {
                                         *a = false;
                                         s_drop += 1;
+                                        if dead_ok {
+                                            if (s_drop + f_drop) as usize > max_dead {
+                                                dead_ok = false;
+                                                dead.clear();
+                                            } else {
+                                                let obs = r_start + start + off_m;
+                                                push_dead_run(&mut dead, obs, obs + 1);
+                                            }
+                                        }
                                     }
                                 }
                             } else if separated(family, f64::from(pos), f64::from(cnt)) {
-                                for a in &mut al[start..end] {
+                                for (off_m, a) in al[start..end].iter_mut().enumerate() {
                                     if *a {
                                         *a = false;
                                         f_drop += 1;
+                                        if dead_ok {
+                                            if (s_drop + f_drop) as usize > max_dead {
+                                                dead_ok = false;
+                                                dead.clear();
+                                            } else {
+                                                let obs = r_start + start + off_m;
+                                                push_dead_run(&mut dead, obs, obs + 1);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1206,16 +1479,34 @@ fn pass_parallel(t: TermCodes, is_sorted: bool, alive: &mut [bool], sep_bits: Op
                     }
                 }
             }
-            (s_drop, f_drop)
+            (s_drop, f_drop, dead_ok.then_some(dead))
         };
         let pieces = split_ranges(alive, &bounds);
-        let parts: Vec<(u64, u64)> = if bounds.len() <= 2 || pool.threads() <= 1 {
+        let parts: Vec<(u64, u64, Option<Vec<(u32, u32)>>)> = if bounds.len() <= 2 || pool.threads() <= 1 {
             pieces.into_iter().map(run_chunk).collect()
         } else {
             pool.install(|| pieces.into_par_iter().map(run_chunk).collect())
         };
-        let (sd, fd) = parts.into_iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-        return (sd, fd, false);
+        let mut sd = 0u64;
+        let mut fd = 0u64;
+        let mut all_dead_ok = collect_dead;
+        let mut merged_dead: Vec<(u32, u32)> = Vec::new();
+        for (s, f, d_opt) in parts {
+            sd += s;
+            fd += f;
+            if all_dead_ok {
+                if (sd + fd) as usize > max_dead {
+                    all_dead_ok = false;
+                    merged_dead.clear();
+                } else if let Some(d) = d_opt {
+                    merged_dead.extend(d);
+                } else {
+                    all_dead_ok = false;
+                    merged_dead.clear();
+                }
+            }
+        }
+        return (sd, fd, false, all_dead_ok.then_some(merged_dead));
     }
 
     let hist = level_counts(t, alive, sep_bits, pool);
@@ -1275,58 +1566,122 @@ fn pass_parallel(t: TermCodes, is_sorted: bool, alive: &mut [bool], sep_bits: Op
         crate::par::recycle_u32(h);
     }
     if verdict.iter().all(|v| *v == 0) {
-        return (0, 0, all_present);
+        return (0, 0, all_present, collect_dead.then(Vec::new));
     }
-    let (sd, fd) = apply_verdict(t.codes, &verdict, alive, pool);
-    (sd, fd, false)
+    let (sd, fd, runs) = apply_verdict_collect(t.codes, &verdict, alive, collect_dead, max_dead, pool);
+    (sd, fd, false, runs)
 }
 
-fn apply_verdict(codes: &[u32], verdict: &[u8], alive: &mut [bool], pool: &Pool) -> (u64, u64) {
+fn apply_verdict_collect(
+    codes: &[u32],
+    verdict: &[u8],
+    alive: &mut [bool],
+    collect_dead: bool,
+    max_dead: usize,
+    pool: &Pool,
+) -> (u64, u64, Option<Vec<(u32, u32)>>) {
     if alive.len() <= CHUNK || pool.threads() <= 1 {
         let (mut s, mut f) = (0u64, 0u64);
-        for (a, &c) in alive.iter_mut().zip(codes) {
+        let mut dead_ok = collect_dead;
+        let mut dead: Vec<(u32, u32)> = Vec::new();
+        for (obs, (a, &c)) in alive.iter_mut().zip(codes).enumerate() {
             if *a {
                 match verdict[c as usize] {
                     1 => {
                         *a = false;
                         s += 1;
+                        if dead_ok {
+                            if (s + f) as usize > max_dead {
+                                dead_ok = false;
+                                dead.clear();
+                            } else {
+                                push_dead_run(&mut dead, obs, obs + 1);
+                            }
+                        }
                     }
                     2 => {
                         *a = false;
                         f += 1;
+                        if dead_ok {
+                            if (s + f) as usize > max_dead {
+                                dead_ok = false;
+                                dead.clear();
+                            } else {
+                                push_dead_run(&mut dead, obs, obs + 1);
+                            }
+                        }
                     }
                     _ => {}
                 }
             }
         }
-        return (s, f);
+        return (s, f, dead_ok.then_some(dead));
     }
-    let parts: Vec<(u64, u64)> = pool.install(|| {
+    let parts: Vec<(u64, u64, Option<Vec<(u32, u32)>>)> = pool.install(|| {
         alive
             .par_chunks_mut(CHUNK)
             .zip(codes.par_chunks(CHUNK))
-            .map(|(al, codes)| {
+            .enumerate()
+            .map(|(ci, (al, codes))| {
+                let base = ci * CHUNK;
                 let (mut s, mut f) = (0u64, 0u64);
-                for (a, &c) in al.iter_mut().zip(codes) {
+                let mut dead_ok = collect_dead;
+                let mut dead: Vec<(u32, u32)> = Vec::new();
+                for (off, (a, &c)) in al.iter_mut().zip(codes).enumerate() {
                     if *a {
                         match verdict[c as usize] {
                             1 => {
                                 *a = false;
                                 s += 1;
+                                if dead_ok {
+                                    if (s + f) as usize > max_dead {
+                                        dead_ok = false;
+                                        dead.clear();
+                                    } else {
+                                        push_dead_run(&mut dead, base + off, base + off + 1);
+                                    }
+                                }
                             }
                             2 => {
                                 *a = false;
                                 f += 1;
+                                if dead_ok {
+                                    if (s + f) as usize > max_dead {
+                                        dead_ok = false;
+                                        dead.clear();
+                                    } else {
+                                        push_dead_run(&mut dead, base + off, base + off + 1);
+                                    }
+                                }
                             }
                             _ => {}
                         }
                     }
                 }
-                (s, f)
+                (s, f, dead_ok.then_some(dead))
             })
             .collect()
     });
-    parts.into_iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    let mut sd = 0u64;
+    let mut fd = 0u64;
+    let mut all_dead_ok = collect_dead;
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (s, f, d_opt) in parts {
+        sd += s;
+        fd += f;
+        if all_dead_ok {
+            if (sd + fd) as usize > max_dead {
+                all_dead_ok = false;
+                merged.clear();
+            } else if let Some(d) = d_opt {
+                merged.extend(d);
+            } else {
+                all_dead_ok = false;
+                merged.clear();
+            }
+        }
+    }
+    (sd, fd, all_dead_ok.then_some(merged))
 }
 
 fn pass_serial(t: TermCodes, alive: &mut [bool], fw: Option<&[f64]>, sep: Option<SepRule>, singletons: bool) -> (u64, u64) {
@@ -1561,6 +1916,69 @@ mod tests {
                     .unwrap();
                     assert_eq!(got_cnt, ref_cnt, "fam={fam:?} sing={singletons} th={th}");
                     assert_eq!(al_got, al_ref, "alive mismatch fam={fam:?} sing={singletons} th={th}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn p163_preencoded_counts_incremental_exact_parity() {
+        let mut rng = SplitMix64::new(0x163_DEAD_BEEF);
+        // 3 terms: sorted term 0 (mixed runs + separated), small term 1 (g=10), medium term 2 (g=2500 with cascading drops).
+        let run_lens = [10usize, 10, 10, 2, 10, 1, 10, 10, 5, 10];
+        let mut c0 = Vec::new();
+        let mut g0 = 0u32;
+        while c0.len() < 30_000 {
+            let rl = run_lens[(g0 as usize) % run_lens.len()];
+            c0.extend(std::iter::repeat_n(g0, rl));
+            g0 += 1;
+        }
+        let n = c0.len();
+        let g1 = 10usize;
+        let g2 = 2_500usize;
+        let c1: Vec<u32> = (0..n).map(|i| (i % g1) as u32).collect();
+        let c2: Vec<u32> = (0..n).map(|i| if i < 20 { (g2 - 1) as u32 } else { (rng.next_u64() % (g2 - 1) as u64) as u32 }).collect();
+        let terms = [TermCodes { codes: &c0, g: g0 as usize }, TermCodes { codes: &c1, g: g1 }, TermCodes { codes: &c2, g: g2 }];
+        let y_pois: Vec<f64> = (0..n)
+            .map(|i| if (i / 10) % 19 == 0 { 0.0 } else if rng.next_u64() % 3 == 0 { 0.0 } else { 1.0 + (rng.next_u64() % 5) as f64 })
+            .collect();
+        let y_logit: Vec<f64> = (0..n)
+            .map(|i| match (i / 10) % 23 { 0 => 0.0, 1 => 1.0, _ => (rng.next_u64() & 1) as f64 })
+            .collect();
+        for (fam, y) in [(None, &y_pois), (Some(Family::Poisson), &y_pois), (Some(Family::Logit), &y_logit)] {
+            let rule = fam.map(|family| SepRule { y: y.as_slice(), family });
+            let mut cnt1 = vec![0u32; g1];
+            let mut pos1 = if fam.is_some() { vec![0u32; g1] } else { Vec::new() };
+            let mut cnt2 = vec![0u32; g2];
+            let mut pos2 = if fam.is_some() { vec![0u32; g2] } else { Vec::new() };
+            for i in 0..n {
+                cnt1[c1[i] as usize] += 1;
+                cnt2[c2[i] as usize] += 1;
+                if fam.is_some() && y[i] != 0.0 {
+                    pos1[c1[i] as usize] += 1;
+                    pos2[c2[i] as usize] += 1;
+                }
+            }
+            for singletons in [false, true] {
+                let mut al_ref = vec![true; n];
+                let (ref_cnt, ref_intact) = with_pool(1, |pool| {
+                    drop_singletons_with_sep_input(&terms, Some(&[true, false, false]), &mut al_ref, None, rule.map(SepInput::Values), singletons, pool)
+                })
+                .unwrap();
+                for th in [1usize, 4usize] {
+                    let mut p1 = vec![
+                        Some(Pass1State::HasDrop),
+                        Some(Pass1State::Counts { count: cnt1.clone(), pos: pos1.clone() }),
+                        Some(Pass1State::Counts { count: cnt2.clone(), pos: pos2.clone() }),
+                    ];
+                    let (got_cnt, got_al, got_intact) = with_pool(th, |pool| {
+                        drop_singletons_preencoded(&terms, &[true, false, false], &mut p1, n, None, rule.map(SepInput::Values), singletons, pool)
+                    })
+                    .unwrap();
+                    assert_eq!(got_cnt, ref_cnt, "counts mismatch fam={fam:?} sing={singletons} th={th}");
+                    let got_al_vec = got_al.unwrap_or_else(|| vec![true; n]);
+                    assert_eq!(got_al_vec, al_ref, "alive mismatch fam={fam:?} sing={singletons} th={th}");
+                    assert_eq!(got_intact, ref_intact, "intact mismatch fam={fam:?} sing={singletons} th={th}");
                 }
             }
         }

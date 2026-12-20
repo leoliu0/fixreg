@@ -64,6 +64,10 @@ pub(crate) struct GlmData {
     pub off: Option<Vec<f64>>,
     /// True (user) weights.
     pub tw: Option<Vec<f64>>,
+    /// Optional precomputed `sum(y * ln(y))` over scaled `y` (invalidated if rows are dropped).
+    pub pre_const_lny: Option<f64>,
+    /// Optional precomputed `sum(ln_gamma(y_orig + 1))` over unscaled `y` (invalidated if rows are dropped).
+    pub pre_sum_lg: Option<f64>,
 }
 
 /// Outcome of [`Session::glm_separate`].
@@ -307,6 +311,7 @@ impl Session {
         bad_finite: bool,
         neg_y: bool,
         prescaled: Option<(f64, Vec<f64>, f64)>,
+        pre_ylny_lg: Option<(f64, f64)>,
         lay: &Layout,
         offset: Option<Vec<f64>>,
         s: &Spec,
@@ -324,7 +329,7 @@ impl Session {
         let has_const = !(s.noconstant && self.terms.is_empty());
         self.absorber.set_multi_solve(true);
         let (d, status, sd_y, y_mean, deferred_x_sumsq) =
-            self.glm_data_from_split(y, x, sums, bad_finite, neg_y, prescaled, nx, offset, g, inner_maxiter, has_const, pool, ctx)?;
+            self.glm_data_from_split(y, x, sums, bad_finite, neg_y, prescaled, pre_ylny_lg, nx, offset, g, inner_maxiter, has_const, pool, ctx)?;
         let (res, _, _, _) = self.glm_body_with_data(
             d,
             status,
@@ -701,6 +706,8 @@ impl Session {
         d.off = d.off.as_deref().map(pick);
         d.tw = self.weights.as_deref().map(|w| vcov::to_row_order(w, self.row_order(), pool)).transpose()?;
         d.n = map.len();
+        d.pre_const_lny = None;
+        d.pre_sum_lg = None;
         for v in extra.iter_mut() {
             **v = pick(v);
         }
@@ -815,7 +822,7 @@ impl Session {
                 *a += b;
             }
         }
-        self.glm_data_from_split(y, x, sums, bad_finite, neg_y, None, nx, offset, g, inner_maxiter, has_const, pool, ctx)
+        self.glm_data_from_split(y, x, sums, bad_finite, neg_y, None, None, nx, offset, g, inner_maxiter, has_const, pool, ctx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -827,6 +834,7 @@ impl Session {
         bad_finite: bool,
         neg_y: bool,
         prescaled: Option<(f64, Vec<f64>, f64)>,
+        pre_ylny_lg: Option<(f64, f64)>,
         nx: usize,
         offset: Option<Vec<f64>>,
         g: &GlmOptions,
@@ -1091,7 +1099,25 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             }
         }
         let tw = self.weights.as_deref().map(|w| vcov::to_row_order(w, self.row_order(), pool)).transpose()?;
-        let mut d = GlmData { family: fam, n: n0, y, k: nx, x, cols: (0..nx).collect(), sd_x, off: offset, tw };
+        let (pre_const_lny, pre_sum_lg) = match pre_ylny_lg {
+            Some((sum_ylny_orig, sum_lg)) if fam == Family::Poisson && tw.is_none() && sum_ylny_orig.is_finite() && sum_lg.is_finite() => {
+                let pre_c = if sd_y == 1.0 {
+                    Some(sum_ylny_orig)
+                } else {
+                    let inv_sy = 1.0 / sd_y;
+                    let term_shift = inv_sy.ln() * sums[0];
+                    let combined = sum_ylny_orig + term_shift;
+                    if combined.is_finite() && combined.abs() >= 1e-3 * (sum_ylny_orig.abs() + term_shift.abs()) {
+                        Some(inv_sy * combined)
+                    } else {
+                        None
+                    }
+                };
+                (pre_c, Some(sum_lg))
+            }
+            _ => (None, None),
+        };
+        let mut d = GlmData { family: fam, n: n0, y, k: nx, x, cols: (0..nx).collect(), sd_x, off: offset, tw, pre_const_lny, pre_sum_lg };
         let mut status = vec![STATUS_OK; nx];
         let defer_collinear = fam == Family::Poisson
             && g.separation.relu

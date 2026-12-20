@@ -832,30 +832,25 @@ pub fn read_sample_fused_in_pool(
                 }
                 let pass1 = if weight_kind == fixreg_core::WeightKind::Fweight || (!drop_singletons && sep_mode == 0) {
                     None
+                } else if contiguous && first_nz == 0 && last_nz + 1 == span {
+                    Some(fixreg_core::Pass1State::Counts { count: tot_cnt, pos: tot_pos })
+                } else if contiguous {
+                    let count = tot_cnt[first_nz..=last_nz].to_vec();
+                    let pos = if sep_mode > 0 { tot_pos[first_nz..=last_nz].to_vec() } else { Vec::new() };
+                    Some(fixreg_core::Pass1State::Counts { count, pos })
                 } else {
-                    let mut verdict = Vec::with_capacity(g as usize);
-                    let mut any_drop = false;
+                    let mut count = Vec::with_capacity(g as usize);
+                    let mut pos = if sep_mode > 0 { Vec::with_capacity(g as usize) } else { Vec::new() };
                     for (i, &cnt) in tot_cnt.iter().enumerate() {
                         if cnt == 0 {
                             continue;
                         }
-                        let v = if drop_singletons && cnt == 1 {
-                            1
-                        } else if sep_mode == 1 && tot_pos[i] == 0 {
-                            2
-                        } else if sep_mode == 2 && (tot_pos[i] == 0 || tot_pos[i] == cnt) {
-                            2
-                        } else {
-                            0
-                        };
-                        any_drop |= v != 0;
-                        verdict.push(v);
+                        count.push(cnt);
+                        if sep_mode > 0 {
+                            pos.push(tot_pos[i]);
+                        }
                     }
-                    Some(if any_drop {
-                        fixreg_core::Pass1State::Verdict(verdict)
-                    } else {
-                        fixreg_core::Pass1State::Clean
-                    })
+                    Some(fixreg_core::Pass1State::Counts { count, pos })
                 };
                 factors.push(fixreg_core::PreencodedFactor {
                     codes: fixreg_core::factor::Codes { codes, n: g },
@@ -1192,7 +1187,7 @@ pub fn compact_split_glm_in_pool(
     threads: usize,
     parallel: bool,
     pool: &par::Pool,
-) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, bool, bool, Option<(f64, Vec<f64>, f64)>), RfError> {
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, bool, bool, Option<(f64, Vec<f64>, f64)>, Option<(f64, f64)>), RfError> {
     if cached.is_empty() || cached.iter().any(|&k| k == 0 || k > nm) {
         par::recycle_f64(model);
         return Err(RfError::InvalidInput("fixreg plugin: cached must map every variable to 1..=nmodel".into()));
@@ -1203,7 +1198,7 @@ pub fn compact_split_glm_in_pool(
     let n_sums = 2 * r;
     if n == 0 {
         par::recycle_f64(model);
-        return Ok((Vec::new(), Vec::new(), vec![0.0; n_sums], false, false, None));
+        return Ok((Vec::new(), Vec::new(), vec![0.0; n_sums], false, false, None, None));
     }
     let mut y_uninit = par::take_f64_uninit(n)?;
     let mut x_uninit = par::take_f64_uninit(n * nx)?;
@@ -1518,6 +1513,117 @@ pub fn compact_split_glm_in_pool(
     }
 
     #[cfg(target_arch = "x86_64")]
+    #[cold]
+    #[inline(never)]
+    fn ylny_lg_slow_scalar(v: f64) -> (f64, f64) {
+        if v > 0.0 && v.is_finite() {
+            (v * v.ln(), fixreg_core::glm::family::ln_gamma_plus1(v))
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    #[cold]
+    #[inline(never)]
+    unsafe fn ylny_lg_bad4_avx2(
+        vy: std::arch::x86_64::__m256d,
+        bad: u32,
+        tbl_p: *const f64,
+        v_yl01: &mut std::arch::x86_64::__m256d,
+        v_yl23: &mut std::arch::x86_64::__m256d,
+    ) {
+        use std::arch::x86_64::*;
+        let mut ytmp = [0.0f64; 4];
+        // SAFETY: `ytmp` is 4 f64s and `tbl_p` covers 4096 pairs; `bad` marks lanes outside `0..=4095` integer range.
+        unsafe {
+            _mm256_storeu_pd(ytmp.as_mut_ptr(), vy);
+            let mut p = [_mm_setzero_pd(); 4];
+            for l in 0..4usize {
+                let yi = ytmp[l];
+                p[l] = if (bad & (1u32 << l)) == 0 {
+                    _mm_loadu_pd(tbl_p.add((yi as usize) * 2))
+                } else {
+                    let (yl, lg) = ylny_lg_slow_scalar(yi);
+                    _mm_set_pd(lg, yl)
+                };
+            }
+            *v_yl01 = _mm256_add_pd(*v_yl01, _mm256_set_m128d(p[1], p[0]));
+            *v_yl23 = _mm256_add_pd(*v_yl23, _mm256_set_m128d(p[3], p[2]));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn compact_glm_yx_gap4_avx2<const DO_SCALE: bool>(
+        model_p: *const f64,
+        kp: *const u32,
+        j: usize,
+        inv_sy: f64,
+        inv_sx: f64,
+        tbl_p: *const f64,
+        yc_p: *mut f64,
+        xc_p: *mut f64,
+        bad_finite: &mut bool,
+        neg_y: &mut bool,
+        s_mp: &mut f64,
+        v_sy: &mut std::arch::x86_64::__m256d,
+        v_sy2: &mut std::arch::x86_64::__m256d,
+        v_sx: &mut std::arch::x86_64::__m256d,
+        v_sx2: &mut std::arch::x86_64::__m256d,
+        v_yl01: &mut std::arch::x86_64::__m256d,
+        v_yl23: &mut std::arch::x86_64::__m256d,
+    ) {
+        use std::arch::x86_64::*;
+        // SAFETY: caller guarantees `kp[j..j+4]` are valid model row indices and `yc_p`/`xc_p` cover `j..j+4`.
+        unsafe {
+            let mut p = [_mm_setzero_pd(); 4];
+            for l in 0..4usize {
+                let ii = *kp.add(j + l) as usize;
+                let mp = model_p.add(ii * 2);
+                let yi = *mp;
+                let xi = *mp.add(1);
+                if !yi.is_finite() || !xi.is_finite() {
+                    *bad_finite = true;
+                }
+                if yi < 0.0 {
+                    *neg_y = true;
+                }
+                let kf = yi.round();
+                p[l] = if yi >= 0.0 && yi <= 4095.0 && yi == kf {
+                    _mm_loadu_pd(tbl_p.add((kf as usize) * 2))
+                } else {
+                    let (yl, lg) = ylny_lg_slow_scalar(yi);
+                    _mm_set_pd(lg, yl)
+                };
+                if DO_SCALE {
+                    let ys = yi * inv_sy;
+                    *yc_p.add(j + l) = ys;
+                    *xc_p.add(j + l) = xi * inv_sx;
+                    if ys > 0.0 {
+                        *s_mp = (*s_mp).min(ys);
+                    }
+                } else {
+                    *yc_p.add(j + l) = yi;
+                    *xc_p.add(j + l) = xi;
+                    let y_s = _mm256_set_pd(0.0, 0.0, 0.0, yi);
+                    let x_s = _mm256_set_pd(0.0, 0.0, 0.0, xi);
+                    *v_sy = _mm256_add_pd(*v_sy, y_s);
+                    *v_sy2 = _mm256_fmadd_pd(y_s, y_s, *v_sy2);
+                    *v_sx = _mm256_add_pd(*v_sx, x_s);
+                    *v_sx2 = _mm256_fmadd_pd(x_s, x_s, *v_sx2);
+                }
+            }
+            *v_yl01 = _mm256_add_pd(*v_yl01, _mm256_set_m128d(p[1], p[0]));
+            *v_yl23 = _mm256_add_pd(*v_yl23, _mm256_set_m128d(p[3], p[2]));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
     #[inline(never)]
     unsafe fn compact_split_glm_r6_avx2(
@@ -1527,7 +1633,7 @@ pub fn compact_split_glm_in_pool(
         yc: &mut [MaybeUninit<f64>],
         xc: &mut [MaybeUninit<f64>],
         sums_out: &mut [f64; 12],
-    ) -> (bool, bool) {
+    ) -> (bool, bool, f64, f64) {
         use std::arch::x86_64::*;
 
         let len = yc.len();
@@ -1538,6 +1644,7 @@ pub fn compact_split_glm_in_pool(
         } else {
             assert!(row0 + len <= n_model);
         }
+        let tbl_p = fixreg_core::glm::family::poisson_ylny_lg_pair_table().as_ptr().cast::<f64>();
         // SAFETY: slice bounds verified above; 6-column `[y, x0..x4]` tuples stored contiguously at `i * 6`.
         unsafe {
             let model_p = model.as_ptr();
@@ -1556,6 +1663,7 @@ pub fn compact_split_glm_in_pool(
             let mut sum2_03 = zero4;
             let mut sum45 = zero2;
             let mut sum2_45 = zero2;
+            let mut acc_yl = zero2;
             macro_rules! proc_row_r6 {
                 ($mp:expr, $j:expr) => {{
                     let mp = $mp;
@@ -1566,6 +1674,14 @@ pub fn compact_split_glm_in_pool(
                     if yi < 0.0 {
                         neg_y = true;
                     }
+                    let kf = yi.round();
+                    let p_yl = if yi >= 0.0 && yi <= 4095.0 && yi == kf {
+                        _mm_loadu_pd(tbl_p.add((kf as usize) * 2))
+                    } else {
+                        let (yl, lg) = ylny_lg_slow_scalar(yi);
+                        _mm_set_pd(lg, yl)
+                    };
+                    acc_yl = _mm_add_pd(acc_yl, p_yl);
                     let vx03 = _mm256_loadu_pd(mp.add(1));
                     let xp = xc_p.add($j * 5);
                     _mm256_storeu_pd(xp, vx03);
@@ -1606,7 +1722,9 @@ pub fn compact_split_glm_in_pool(
             sums_out[10] = s45[1];
             sums_out[11] = s2_45[1];
             let bad_finite = _mm256_movemask_pd(fin4) != 0xF || _mm_movemask_pd(fin2) != 0x3;
-            (bad_finite, neg_y)
+            let ylny_orig = _mm_cvtsd_f64(acc_yl);
+            let sum_lg = _mm_cvtsd_f64(_mm_unpackhi_pd(acc_yl, acc_yl));
+            (bad_finite, neg_y, ylny_orig, sum_lg)
         }
     }
 
@@ -1621,7 +1739,7 @@ pub fn compact_split_glm_in_pool(
         inv_sx: f64,
         yc: &mut [MaybeUninit<f64>],
         xc: &mut [MaybeUninit<f64>],
-    ) -> (bool, bool, [f64; 4], f64) {
+    ) -> (bool, bool, [f64; 4], f64, f64, f64) {
         use std::arch::x86_64::*;
 
         let len = yc.len();
@@ -1632,6 +1750,7 @@ pub fn compact_split_glm_in_pool(
         } else {
             assert!(row0 + len <= n_model);
         }
+        let tbl_p = fixreg_core::glm::family::poisson_ylny_lg_pair_table().as_ptr().cast::<f64>();
         let model_p = model.as_ptr();
         let yc_p = yc.as_mut_ptr().cast::<f64>();
         let xc_p = xc.as_mut_ptr().cast::<f64>();
@@ -1642,6 +1761,7 @@ pub fn compact_split_glm_in_pool(
         let mut neg_y = false;
         let zero = _mm256_setzero_pd();
         let vinf = _mm256_set1_pd(f64::INFINITY);
+        let v_4095 = _mm256_set1_pd(4095.0);
         let mut v_mp = vinf;
         let mut s_mp = f64::INFINITY;
         let sign_bit = _mm256_set1_pd(-0.0);
@@ -1651,6 +1771,10 @@ pub fn compact_split_glm_in_pool(
         let mut v_sy2 = zero;
         let mut v_sx = zero;
         let mut v_sx2 = zero;
+        // 4 position-indexed `(y*ln(y), ln_gamma(y+1))` lanes (`lane = j & 3`) packed into 2 YMMs
+        // (`v_yl01`, `v_yl23`) with a single pre/post rotation by `r0 = j & 3` after alignment peel:
+        // zero register spills and bitwise identical between `use_nt = false` (T=1) and `use_nt = true` (T>1).
+        let mut acc_yl = [_mm_setzero_pd(); 4];
 
         // SAFETY: slice bounds verified above; `[y, x]` pairs stored contiguously at `i * 2`.
         unsafe {
@@ -1665,6 +1789,15 @@ pub fn compact_split_glm_in_pool(
                     if yi < 0.0 {
                         neg_y = true;
                     }
+                    let kf = yi.round();
+                    let p_yl = if yi >= 0.0 && yi <= 4095.0 && yi == kf {
+                        _mm_loadu_pd(tbl_p.add((kf as usize) * 2))
+                    } else {
+                        let (yl, lg) = ylny_lg_slow_scalar(yi);
+                        _mm_set_pd(lg, yl)
+                    };
+                    let slot = &mut acc_yl[$jj & 3];
+                    *slot = _mm_add_pd(*slot, p_yl);
                     if DO_SCALE {
                         let ys = yi * inv_sy;
                         *yc_p.add($jj) = ys;
@@ -1685,7 +1818,7 @@ pub fn compact_split_glm_in_pool(
                 }};
             }
             macro_rules! vec4_body {
-                ($mp:expr, $nt:expr) => {{
+                ($mp:expr, $nt:expr, $yl01:ident, $yl23:ident) => {{
                     let mp = $mp;
                     let v01 = _mm256_loadu_pd(mp);
                     let v23 = _mm256_loadu_pd(mp.add(4));
@@ -1695,6 +1828,7 @@ pub fn compact_split_glm_in_pool(
                     let fx = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_andnot_pd(sign_bit, vx), vinf);
                     fin_acc = _mm256_and_pd(fin_acc, _mm256_and_pd(fy, fx));
                     neg_acc = _mm256_or_pd(neg_acc, _mm256_cmp_pd::<_CMP_LT_OQ>(vy, zero));
+
                     if DO_SCALE {
                         let vys = _mm256_mul_pd(vy, v_inv_sy);
                         let vxs = _mm256_mul_pd(vx, v_inv_sx);
@@ -1720,6 +1854,26 @@ pub fn compact_split_glm_in_pool(
                         v_sx = _mm256_add_pd(v_sx, vx);
                         v_sx2 = _mm256_fmadd_pd(vx, vx, v_sx2);
                     }
+
+                    let vk = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(vy);
+                    let ok = _mm256_and_pd(
+                        _mm256_cmp_pd::<_CMP_EQ_OQ>(vy, vk),
+                        _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(vy, zero), _mm256_cmp_pd::<_CMP_LE_OQ>(vy, v_4095)),
+                    );
+                    let bad = (_mm256_movemask_pd(ok) as u32) ^ 0xF;
+                    if bad == 0 {
+                        let ki = _mm256_cvttpd_epi32(vk);
+                        let a0 = _mm_cvtsi128_si64(ki) as u64;
+                        let a1 = _mm_extract_epi64::<1>(ki) as u64;
+                        let p0 = _mm_loadu_pd(tbl_p.add(((a0 as u32) as usize) * 2));
+                        let p1 = _mm_loadu_pd(tbl_p.add(((a0 >> 32) as usize) * 2));
+                        let p2 = _mm_loadu_pd(tbl_p.add(((a1 as u32) as usize) * 2));
+                        let p3 = _mm_loadu_pd(tbl_p.add(((a1 >> 32) as usize) * 2));
+                        $yl01 = _mm256_add_pd($yl01, _mm256_set_m128d(p1, p0));
+                        $yl23 = _mm256_add_pd($yl23, _mm256_set_m128d(p3, p2));
+                    } else {
+                        ylny_lg_bad4_avx2(vy, bad, tbl_p, &mut $yl01, &mut $yl23);
+                    }
                 }};
             }
             if let Some(k_sl) = kept {
@@ -1730,34 +1884,54 @@ pub fn compact_split_glm_in_pool(
                         scalar_pair2!(model_p.add(i0 * 2), j);
                         j += 1;
                     }
+                    let r0 = j & 3;
+                    let mut v_yl01 = _mm256_set_m128d(acc_yl[(r0 + 1) & 3], acc_yl[r0]);
+                    let mut v_yl23 = _mm256_set_m128d(acc_yl[(r0 + 3) & 3], acc_yl[(r0 + 2) & 3]);
                     while j + 8 <= len {
                         let i0 = *kp.add(j) as usize;
                         let i7 = *kp.add(j + 7) as usize;
                         if i7 == i0 + 7 {
-                            vec4_body!(model_p.add(i0 * 2), true);
+                            vec4_body!(model_p.add(i0 * 2), true, v_yl01, v_yl23);
                             j += 4;
-                            vec4_body!(model_p.add((i0 + 4) * 2), true);
+                            vec4_body!(model_p.add((i0 + 4) * 2), true, v_yl01, v_yl23);
                             j += 4;
                         } else {
-                            for _ in 0..8 {
-                                let ii = *kp.add(j) as usize;
-                                scalar_pair2!(model_p.add(ii * 2), j);
-                                j += 1;
-                            }
+                            compact_glm_yx_gap4_avx2::<DO_SCALE>(
+                                model_p, kp, j, inv_sy, inv_sx, tbl_p, yc_p, xc_p,
+                                &mut bad_finite, &mut neg_y, &mut s_mp, &mut v_sy, &mut v_sy2, &mut v_sx, &mut v_sx2, &mut v_yl01, &mut v_yl23,
+                            );
+                            j += 4;
+                            compact_glm_yx_gap4_avx2::<DO_SCALE>(
+                                model_p, kp, j, inv_sy, inv_sx, tbl_p, yc_p, xc_p,
+                                &mut bad_finite, &mut neg_y, &mut s_mp, &mut v_sy, &mut v_sy2, &mut v_sx, &mut v_sx2, &mut v_yl01, &mut v_yl23,
+                            );
+                            j += 4;
                         }
                     }
+                    acc_yl[r0] = _mm256_castpd256_pd128(v_yl01);
+                    acc_yl[(r0 + 1) & 3] = _mm256_extractf128_pd::<1>(v_yl01);
+                    acc_yl[(r0 + 2) & 3] = _mm256_castpd256_pd128(v_yl23);
+                    acc_yl[(r0 + 3) & 3] = _mm256_extractf128_pd::<1>(v_yl23);
                 } else {
+                    let mut v_yl01 = zero;
+                    let mut v_yl23 = zero;
                     while j + 4 <= len {
                         let i0 = *kp.add(j) as usize;
                         let i3 = *kp.add(j + 3) as usize;
                         if i3 == i0 + 3 {
-                            vec4_body!(model_p.add(i0 * 2), false);
-                            j += 4;
+                            vec4_body!(model_p.add(i0 * 2), false, v_yl01, v_yl23);
                         } else {
-                            scalar_pair2!(model_p.add(i0 * 2), j);
-                            j += 1;
+                            compact_glm_yx_gap4_avx2::<DO_SCALE>(
+                                model_p, kp, j, inv_sy, inv_sx, tbl_p, yc_p, xc_p,
+                                &mut bad_finite, &mut neg_y, &mut s_mp, &mut v_sy, &mut v_sy2, &mut v_sx, &mut v_sx2, &mut v_yl01, &mut v_yl23,
+                            );
                         }
+                        j += 4;
                     }
+                    acc_yl[0] = _mm256_castpd256_pd128(v_yl01);
+                    acc_yl[1] = _mm256_extractf128_pd::<1>(v_yl01);
+                    acc_yl[2] = _mm256_castpd256_pd128(v_yl23);
+                    acc_yl[3] = _mm256_extractf128_pd::<1>(v_yl23);
                 }
                 while j < len {
                     let i0 = *kp.add(j) as usize;
@@ -1771,17 +1945,30 @@ pub fn compact_split_glm_in_pool(
                         scalar_pair2!(base.add(j * 2), j);
                         j += 1;
                     }
+                    let r0 = j & 3;
+                    let mut v_yl01 = _mm256_set_m128d(acc_yl[(r0 + 1) & 3], acc_yl[r0]);
+                    let mut v_yl23 = _mm256_set_m128d(acc_yl[(r0 + 3) & 3], acc_yl[(r0 + 2) & 3]);
                     while j + 8 <= len {
-                        vec4_body!(base.add(j * 2), true);
+                        vec4_body!(base.add(j * 2), true, v_yl01, v_yl23);
                         j += 4;
-                        vec4_body!(base.add(j * 2), true);
+                        vec4_body!(base.add(j * 2), true, v_yl01, v_yl23);
                         j += 4;
                     }
+                    acc_yl[r0] = _mm256_castpd256_pd128(v_yl01);
+                    acc_yl[(r0 + 1) & 3] = _mm256_extractf128_pd::<1>(v_yl01);
+                    acc_yl[(r0 + 2) & 3] = _mm256_castpd256_pd128(v_yl23);
+                    acc_yl[(r0 + 3) & 3] = _mm256_extractf128_pd::<1>(v_yl23);
                 } else {
+                    let mut v_yl01 = zero;
+                    let mut v_yl23 = zero;
                     while j + 4 <= len {
-                        vec4_body!(base.add(j * 2), false);
+                        vec4_body!(base.add(j * 2), false, v_yl01, v_yl23);
                         j += 4;
                     }
+                    acc_yl[0] = _mm256_castpd256_pd128(v_yl01);
+                    acc_yl[1] = _mm256_extractf128_pd::<1>(v_yl01);
+                    acc_yl[2] = _mm256_castpd256_pd128(v_yl23);
+                    acc_yl[3] = _mm256_extractf128_pd::<1>(v_yl23);
                 }
                 while j < len {
                     scalar_pair2!(base.add(j * 2), j);
@@ -1804,11 +1991,16 @@ pub fn compact_split_glm_in_pool(
                 _mm256_storeu_pd(a.as_mut_ptr(), v);
                 ((a[0] + a[1]) + a[2]) + a[3]
             };
+            let acc_sum = _mm_add_pd(_mm_add_pd(acc_yl[0], acc_yl[1]), _mm_add_pd(acc_yl[2], acc_yl[3]));
+            let ylny_orig = _mm_cvtsd_f64(acc_sum);
+            let sum_lg = _mm_cvtsd_f64(_mm_unpackhi_pd(acc_sum, acc_sum));
             (
                 bad_finite,
                 neg_y,
                 if DO_SCALE { [0.0; 4] } else { [fold4(v_sy), fold4(v_sy2), fold4(v_sx), fold4(v_sx2)] },
                 min_pos,
+                ylny_orig,
+                sum_lg,
             )
         }
     }
@@ -1818,6 +2010,7 @@ pub fn compact_split_glm_in_pool(
         neg_y: bool,
         sums: Vec<f64>,
         min_pos: f64,
+        ylny_lg: Option<(f64, f64)>,
     }
 
     let has_avx512 = {
@@ -1985,17 +2178,17 @@ pub fn compact_split_glm_in_pool(
                         compact_split_glm_yx_avx512::<false>(&model, kept_opt, row0, use_nt, 1.0, 1.0, yc, xc)
                     },
                 };
-                return SplitPart { bad_finite, neg_y, sums: sums4.to_vec(), min_pos };
+                return SplitPart { bad_finite, neg_y, sums: sums4.to_vec(), min_pos, ylny_lg: None };
             }
             if avx512_fast_r6 {
                 // SAFETY: `avx512_fast_r6` verified AVX-512F+DQ+VL+AVX2+FMA and `id_order && whole && is_poisson && nx == 5`.
                 let mut sums12 = [0.0f64; 12];
                 let (bad_finite, neg_y) = unsafe { compact_split_glm_r6_avx512(&model, kept_opt, row0, yc, xc, &mut sums12) };
-                return SplitPart { bad_finite, neg_y, sums: sums12.to_vec(), min_pos: f64::INFINITY };
+                return SplitPart { bad_finite, neg_y, sums: sums12.to_vec(), min_pos: f64::INFINITY, ylny_lg: None };
             }
             if avx2_fast_yx {
                 // SAFETY: `avx2_fast_yx` verified AVX2+FMA, `id_order && whole && is_poisson && nx == 1`.
-                let (bad_finite, neg_y, sums4, min_pos) = match scale_opt {
+                let (bad_finite, neg_y, sums4, min_pos, ylny_orig, sum_lg) = match scale_opt {
                     Some((inv_sy, inv_sx)) => unsafe {
                         compact_split_glm_yx_avx2::<true>(&model, kept_opt, row0, use_nt, inv_sy, inv_sx, yc, xc)
                     },
@@ -2003,13 +2196,13 @@ pub fn compact_split_glm_in_pool(
                         compact_split_glm_yx_avx2::<false>(&model, kept_opt, row0, use_nt, 1.0, 1.0, yc, xc)
                     },
                 };
-                return SplitPart { bad_finite, neg_y, sums: sums4.to_vec(), min_pos };
+                return SplitPart { bad_finite, neg_y, sums: sums4.to_vec(), min_pos, ylny_lg: Some((ylny_orig, sum_lg)) };
             }
             if avx2_fast_r6 {
                 // SAFETY: `avx2_fast_r6` verified AVX2+FMA, `id_order && whole && is_poisson && nx == 5`.
                 let mut sums12 = [0.0f64; 12];
-                let (bad_finite, neg_y) = unsafe { compact_split_glm_r6_avx2(&model, kept_opt, row0, yc, xc, &mut sums12) };
-                return SplitPart { bad_finite, neg_y, sums: sums12.to_vec(), min_pos: f64::INFINITY };
+                let (bad_finite, neg_y, ylny_orig, sum_lg) = unsafe { compact_split_glm_r6_avx2(&model, kept_opt, row0, yc, xc, &mut sums12) };
+                return SplitPart { bad_finite, neg_y, sums: sums12.to_vec(), min_pos: f64::INFINITY, ylny_lg: Some((ylny_orig, sum_lg)) };
             }
         }
         let _ = (avx512_fast_yx, avx512_fast_r6, avx2_fast_yx, avx2_fast_r6, use_nt, scale_opt);
@@ -2060,7 +2253,7 @@ pub fn compact_split_glm_in_pool(
                 }
             }
         }
-        SplitPart { bad_finite, neg_y, sums, min_pos: f64::INFINITY }
+        SplitPart { bad_finite, neg_y, sums, min_pos: f64::INFINITY, ylny_lg: None }
     };
 
     let t = reader_threads(n, threads, parallel).min(pool.threads().max(1));
@@ -2096,9 +2289,21 @@ pub fn compact_split_glm_in_pool(
     let x = unsafe { par::assume_init(x_uninit) };
     let bad_finite = parts.iter().any(|p| p.bad_finite);
     let neg_y = parts.iter().any(|p| p.neg_y);
+    let pre_ylny_lg = if is_poisson && !bad_finite && !neg_y && !parts.is_empty() && parts.iter().all(|p| p.ylny_lg.is_some()) {
+        let mut tot_yl = 0.0f64;
+        let mut tot_lg = 0.0f64;
+        for p in &parts {
+            let (yl, lg) = p.ylny_lg.expect("checked");
+            tot_yl += yl;
+            tot_lg += lg;
+        }
+        Some((tot_yl, tot_lg))
+    } else {
+        None
+    };
     if let Some((sd_y, sd_x0, kept4)) = prescale_info {
         let min_pos = parts.iter().fold(f64::INFINITY, |a, p| a.min(p.min_pos));
-        return Ok((y, x, kept4.to_vec(), bad_finite, neg_y, Some((sd_y, vec![sd_x0], min_pos))));
+        return Ok((y, x, kept4.to_vec(), bad_finite, neg_y, Some((sd_y, vec![sd_x0], min_pos)), pre_ylny_lg));
     }
     let mut sums = vec![0.0f64; n_sums];
     for p in &parts {
@@ -2106,7 +2311,7 @@ pub fn compact_split_glm_in_pool(
             *a += b;
         }
     }
-    Ok((y, x, sums, bad_finite, neg_y, None))
+    Ok((y, x, sums, bad_finite, neg_y, None, pre_ylny_lg))
 }
 
 fn read_block_impl(

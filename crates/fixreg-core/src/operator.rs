@@ -5264,6 +5264,7 @@ unsafe fn apply_nb2_r12_id10_u16_avx2<const PREFETCH: bool>(
         let mut id10_cnt = 0u32;
         let mut vbuf = Align32([0.0f64; 10 * R]);
         let vbuf_ptr = vbuf.0.as_mut_ptr();
+        let mut offs = [0usize; 10];
 
         macro_rules! step_r12_u16 {
             ($do_pf:expr, $cs:expr, $nxt:expr) => {{
@@ -5278,7 +5279,9 @@ unsafe fn apply_nb2_r12_id10_u16_avx2<const PREFETCH: bool>(
                         _mm_prefetch::<_MM_HINT_T0>(pp.cast::<i8>());
                         _mm_prefetch::<_MM_HINT_T0>(pp.add(8).cast::<i8>());
                     }
-                    let p = p1_ptr.add((*cs.add(j) as usize) * R);
+                    let off = (*cs.add(j) as usize) * R;
+                    offs[j] = off;
+                    let p = p1_ptr.add(off);
                     let v0 = _mm256_loadu_pd(p);
                     let v1 = _mm256_loadu_pd(p.add(4));
                     let v2 = _mm256_loadu_pd(p.add(8));
@@ -5308,7 +5311,7 @@ unsafe fn apply_nb2_r12_id10_u16_avx2<const PREFETCH: bool>(
                     }
                     let vb = vbuf_ptr.add(j * R);
                     let p0 = p0c_ptr.add(j * R);
-                    let a1 = acc1_ptr.add((*cs.add(j) as usize) * R);
+                    let a1 = acc1_ptr.add(offs[j]);
                     let d0 = _mm256_add_pd(_mm256_sub_pd(_mm256_load_pd(vb), tv0), _mm256_load_pd(p0));
                     let d1 = _mm256_add_pd(_mm256_sub_pd(_mm256_load_pd(vb.add(4)), tv1), _mm256_load_pd(p0.add(4)));
                     let d2 = _mm256_add_pd(_mm256_sub_pd(_mm256_load_pd(vb.add(8)), tv2), _mm256_load_pd(p0.add(8)));
@@ -5369,9 +5372,144 @@ unsafe fn apply_nb2_r12_id10_u16_avx2<const PREFETCH: bool>(
     }
 }
 
+/// Interleaved 192B (3 aligned cache lines/firm) `vbuf` + cached-pointer AVX2 kernel for `R == 12`,
+/// `all_id10`, 16-bit `c1`, and 64B-aligned `pq192` (`[p1(0..12), acc1(12..24)]`): cuts random L2<->L3
+/// traffic from 4 unaligned lines to 3 aligned lines/firm and caches firm pointers across Pass 1 -> Pass 2.
+/// Bit-identical to [`apply_nb2_r12_id10_u16_avx2`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn apply_nb2_r12_id10_pq192_u16_avx2<const PREFETCH: bool>(
+    mut s: usize,
+    seg_e: usize,
+    c1_ptr: *const u16,
+    c1_len: usize,
+    p0c_ptr: *const f64,
+    pq_ptr: *mut f64,
+    acc0_loc_ptr: *mut f64,
+) -> (usize, usize) {
+    use std::arch::x86_64::*;
+
+    const R: usize = 12;
+    const S: usize = 24;
+    // SAFETY: caller guarantees `all_id10_nb2`, `s <= seg_e <= st.g1`, `c1_len == st.ncells`,
+    // 32B-aligned `p0c_ptr`/`acc0_loc_ptr` (`10 * 12`), and 64B-aligned `pq_ptr` (`g1_b * 24`).
+    unsafe {
+        let inv10 = _mm256_set1_pd(0.1);
+        let mut mean_sub0 = _mm256_setzero_pd();
+        let mut mean_sub1 = _mm256_setzero_pd();
+        let mut mean_sub2 = _mm256_setzero_pd();
+        let mut id10_cnt = 0u32;
+        let mut vbuf = Align32([0.0f64; 10 * R]);
+        let vbuf_ptr = vbuf.0.as_mut_ptr();
+        let mut ptrs = [std::ptr::null_mut::<f64>(); 10];
+
+        macro_rules! step_r12_pq192 {
+            ($do_pf:expr, $cs:expr, $nxt:expr) => {{
+                let cs = $cs;
+                let nxt = $nxt;
+                let mut sum0 = _mm256_setzero_pd();
+                let mut sum1 = _mm256_setzero_pd();
+                let mut sum2 = _mm256_setzero_pd();
+                for j in 0..10 {
+                    if $do_pf {
+                        let base = pq_ptr.add((*nxt.add(j) as usize) * S);
+                        _mm_prefetch::<_MM_HINT_T0>(base.cast::<i8>());
+                        _mm_prefetch::<_MM_HINT_T0>(base.add(8).cast::<i8>());
+                        _mm_prefetch::<_MM_HINT_T0>(base.add(16).cast::<i8>());
+                    }
+                    let p = pq_ptr.add((*cs.add(j) as usize) * S);
+                    ptrs[j] = p;
+                    let v0 = _mm256_load_pd(p);
+                    let v1 = _mm256_load_pd(p.add(4));
+                    let v2 = _mm256_load_pd(p.add(8));
+                    let vb = vbuf_ptr.add(j * R);
+                    _mm256_store_pd(vb, v0);
+                    _mm256_store_pd(vb.add(4), v1);
+                    _mm256_store_pd(vb.add(8), v2);
+                    sum0 = _mm256_add_pd(sum0, v0);
+                    sum1 = _mm256_add_pd(sum1, v1);
+                    sum2 = _mm256_add_pd(sum2, v2);
+                    let a0 = acc0_loc_ptr.add(j * R);
+                    _mm256_store_pd(a0, _mm256_add_pd(_mm256_load_pd(a0), v0));
+                    _mm256_store_pd(a0.add(4), _mm256_add_pd(_mm256_load_pd(a0.add(4)), v1));
+                    _mm256_store_pd(a0.add(8), _mm256_add_pd(_mm256_load_pd(a0.add(8)), v2));
+                }
+                let tv0 = _mm256_mul_pd(sum0, inv10);
+                let tv1 = _mm256_mul_pd(sum1, inv10);
+                let tv2 = _mm256_mul_pd(sum2, inv10);
+                mean_sub0 = _mm256_add_pd(mean_sub0, tv0);
+                mean_sub1 = _mm256_add_pd(mean_sub1, tv1);
+                mean_sub2 = _mm256_add_pd(mean_sub2, tv2);
+                for j in 0..10 {
+                    let vb = vbuf_ptr.add(j * R);
+                    let p0 = p0c_ptr.add(j * R);
+                    let a1 = ptrs[j].add(12);
+                    let d0 = _mm256_add_pd(_mm256_sub_pd(_mm256_load_pd(vb), tv0), _mm256_load_pd(p0));
+                    let d1 = _mm256_add_pd(_mm256_sub_pd(_mm256_load_pd(vb.add(4)), tv1), _mm256_load_pd(p0.add(4)));
+                    let d2 = _mm256_add_pd(_mm256_sub_pd(_mm256_load_pd(vb.add(8)), tv2), _mm256_load_pd(p0.add(8)));
+                    _mm256_store_pd(a1, _mm256_add_pd(_mm256_load_pd(a1), d0));
+                    _mm256_store_pd(a1.add(4), _mm256_add_pd(_mm256_load_pd(a1.add(4)), d1));
+                    _mm256_store_pd(a1.add(8), _mm256_add_pd(_mm256_load_pd(a1.add(8)), d2));
+                }
+
+                id10_cnt += 1;
+                if (id10_cnt & 255) == 0 {
+                    let vcnt = _mm256_set1_pd(256.0);
+                    for c0 in 0..10 {
+                        let a0 = acc0_loc_ptr.add(c0 * R);
+                        let p0c = p0c_ptr.add(c0 * R);
+                        _mm256_store_pd(a0, _mm256_add_pd(_mm256_load_pd(a0), _mm256_fmsub_pd(vcnt, _mm256_load_pd(p0c), mean_sub0)));
+                        let a0_1 = a0.add(4);
+                        _mm256_store_pd(a0_1, _mm256_add_pd(_mm256_load_pd(a0_1), _mm256_fmsub_pd(vcnt, _mm256_load_pd(p0c.add(4)), mean_sub1)));
+                        let a0_2 = a0.add(8);
+                        _mm256_store_pd(a0_2, _mm256_add_pd(_mm256_load_pd(a0_2), _mm256_fmsub_pd(vcnt, _mm256_load_pd(p0c.add(8)), mean_sub2)));
+                    }
+                    mean_sub0 = _mm256_setzero_pd();
+                    mean_sub1 = _mm256_setzero_pd();
+                    mean_sub2 = _mm256_setzero_pd();
+                }
+            }};
+        }
+
+        let s_pf_end = if PREFETCH && c1_len >= 20 {
+            seg_e.min((c1_len - 20) / 10 + 1)
+        } else {
+            s
+        };
+        while s < s_pf_end {
+            let cs = c1_ptr.add(s * 10);
+            step_r12_pq192!(true, cs, cs.add(10));
+            s += 1;
+        }
+        while s < seg_e {
+            let cs = c1_ptr.add(s * 10);
+            step_r12_pq192!(false, cs, cs);
+            s += 1;
+        }
+
+        let rem = id10_cnt & 255;
+        if rem != 0 {
+            let vcnt = _mm256_set1_pd(rem as f64);
+            for c0 in 0..10 {
+                let a0 = acc0_loc_ptr.add(c0 * R);
+                let p0c = p0c_ptr.add(c0 * R);
+                _mm256_store_pd(a0, _mm256_add_pd(_mm256_load_pd(a0), _mm256_fmsub_pd(vcnt, _mm256_load_pd(p0c), mean_sub0)));
+                let a0_1 = a0.add(4);
+                _mm256_store_pd(a0_1, _mm256_add_pd(_mm256_load_pd(a0_1), _mm256_fmsub_pd(vcnt, _mm256_load_pd(p0c.add(4)), mean_sub1)));
+                let a0_2 = a0.add(8);
+                _mm256_store_pd(a0_2, _mm256_add_pd(_mm256_load_pd(a0_2), _mm256_fmsub_pd(vcnt, _mm256_load_pd(p0c.add(8)), mean_sub2)));
+            }
+        }
+        (s, s * 10)
+    }
+}
+
 /// 2-strip register-resident AVX2 kernel for `R == 8`, `all_id10`, 16-bit `c1`, and 64B-aligned
 /// interleaved `pq128` (`[p1(0..8), acc1(8..16)]`, 128B/firm: Line 0 clean read-only `p1`,
-/// Line 1 dirty `acc1`, zero vector spills). Bit-identical to [`apply_nb2_r8_id10_u16_avx2`].
+/// Line 1 dirty `acc1`, zero vector spills) with rotating firm-pointer cache (1 address calc/cell
+/// instead of 5). Bit-identical to [`apply_nb2_r8_id10_u16_avx2`].
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline(never)]
@@ -5396,18 +5534,21 @@ unsafe fn apply_nb2_r8_id10_pq128_u16_avx2<const PREFETCH: bool>(
         let mut mean_sub0 = _mm256_setzero_pd();
         let mut mean_sub1 = _mm256_setzero_pd();
         let mut id10_cnt = 0u32;
-        macro_rules! step_r8_pq128 {
-            ($do_pf:expr, $cs:expr, $nxt:expr) => {{
-                let cs = $cs;
+        let mut cur_ptrs = [std::ptr::null_mut::<f64>(); 10];
+        let mut nxt_ptrs = [std::ptr::null_mut::<f64>(); 10];
+
+        macro_rules! step_r8_pq128_ptrs {
+            ($do_pf:expr, $nxt:expr) => {{
                 let nxt = $nxt;
                 macro_rules! ld0 {
                     ($j:expr) => {{
                         if $do_pf {
-                            let base = pq_ptr.add((*nxt.add($j) as usize) * S);
-                            _mm_prefetch::<_MM_HINT_T0>(base.cast::<i8>());
-                            _mm_prefetch::<_MM_HINT_T0>(base.add(8).cast::<i8>());
+                            let np = pq_ptr.add((*nxt.add($j) as usize) * S);
+                            nxt_ptrs[$j] = np;
+                            _mm_prefetch::<_MM_HINT_T0>(np.cast::<i8>());
+                            _mm_prefetch::<_MM_HINT_T0>(np.add(8).cast::<i8>());
                         }
-                        let v = _mm256_load_pd(pq_ptr.add((*cs.add($j) as usize) * S));
+                        let v = _mm256_load_pd(cur_ptrs[$j]);
                         let a0 = acc0_loc_ptr.add($j * R);
                         _mm256_store_pd(a0, _mm256_add_pd(_mm256_load_pd(a0), v));
                         v
@@ -5428,7 +5569,7 @@ unsafe fn apply_nb2_r8_id10_pq128_u16_avx2<const PREFETCH: bool>(
                 mean_sub0 = _mm256_add_pd(mean_sub0, tv0);
                 macro_rules! sc0 {
                     ($j:expr, $v:expr) => {{
-                        let a1 = pq_ptr.add((*cs.add($j) as usize) * S + 8);
+                        let a1 = cur_ptrs[$j].add(8);
                         let d = _mm256_add_pd(_mm256_sub_pd($v, tv0), _mm256_load_pd(p0c_ptr.add($j * R)));
                         _mm256_store_pd(a1, _mm256_add_pd(_mm256_load_pd(a1), d));
                     }};
@@ -5438,7 +5579,7 @@ unsafe fn apply_nb2_r8_id10_pq128_u16_avx2<const PREFETCH: bool>(
 
                 macro_rules! ld1 {
                     ($j:expr) => {{
-                        let v = _mm256_load_pd(pq_ptr.add((*cs.add($j) as usize) * S + 4));
+                        let v = _mm256_load_pd(cur_ptrs[$j].add(4));
                         let a0 = acc0_loc_ptr.add($j * R + 4);
                         _mm256_store_pd(a0, _mm256_add_pd(_mm256_load_pd(a0), v));
                         v
@@ -5459,7 +5600,7 @@ unsafe fn apply_nb2_r8_id10_pq128_u16_avx2<const PREFETCH: bool>(
                 mean_sub1 = _mm256_add_pd(mean_sub1, tv1);
                 macro_rules! sc1 {
                     ($j:expr, $v:expr) => {{
-                        let a1 = pq_ptr.add((*cs.add($j) as usize) * S + 12);
+                        let a1 = cur_ptrs[$j].add(12);
                         let d = _mm256_add_pd(_mm256_sub_pd($v, tv1), _mm256_load_pd(p0c_ptr.add($j * R + 4)));
                         _mm256_store_pd(a1, _mm256_add_pd(_mm256_load_pd(a1), d));
                     }};
@@ -5488,14 +5629,26 @@ unsafe fn apply_nb2_r8_id10_pq128_u16_avx2<const PREFETCH: bool>(
         } else {
             s
         };
-        while s < s_pf_end {
-            let cs = c1_ptr.add(s * 10);
-            step_r8_pq128!(true, cs, cs.add(10));
-            s += 1;
+        if s < s_pf_end {
+            let cs0 = c1_ptr.add(s * 10);
+            for j in 0..10 {
+                let p = pq_ptr.add((*cs0.add(j) as usize) * S);
+                cur_ptrs[j] = p;
+                _mm_prefetch::<_MM_HINT_T0>(p.cast::<i8>());
+                _mm_prefetch::<_MM_HINT_T0>(p.add(8).cast::<i8>());
+            }
+            while s < s_pf_end {
+                step_r8_pq128_ptrs!(true, c1_ptr.add((s + 1) * 10));
+                cur_ptrs = nxt_ptrs;
+                s += 1;
+            }
         }
         while s < seg_e {
             let cs = c1_ptr.add(s * 10);
-            step_r8_pq128!(false, cs, cs);
+            for j in 0..10 {
+                cur_ptrs[j] = pq_ptr.add((*cs.add(j) as usize) * S);
+            }
+            step_r8_pq128_ptrs!(false, cs);
             s += 1;
         }
 
@@ -12462,6 +12615,148 @@ unsafe fn apply_all_parts_nb2_r8_pq128_avx2<const PREFETCH: bool>(
     }
 }
 
+/// Single-pack multi-partition serial `R=12` unit-weight matvec (`m0 == 10, all_id10, u16 c1, pq192`):
+/// packs `p1` into 64B-aligned `NB2_PA_SCRATCH` (`[p1(0..12), acc1(12..24)]`, 192B = 3 cache lines/firm)
+/// ONCE across all `tb` partitions (eliminating `combine_zero` passes) while remaining bit-identical to `T > 1`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(never)]
+unsafe fn apply_all_parts_nb2_r12_pq192_avx2<const PREFETCH: bool>(
+    ops: &Ops,
+    c1_sl: &[u16],
+    tb: &[u32],
+    p: &[f64],
+    y: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+
+    const R: usize = 12;
+    const S: usize = 24;
+    let st = ops.st;
+    let g1_b = st.blocks[1].g;
+    let nt = tb.len() - 1;
+    let p_ptr = p.as_ptr();
+    let y_ptr = y.as_mut_ptr();
+    let mut pa_guard = Nb2PaGuard(NB2_PA_SCRATCH.with(|c| c.take()));
+    let need = g1_b * S + 8;
+    if pa_guard.0.len() < need {
+        pa_guard.0.resize(need, 0.0);
+    }
+    // SAFETY: caller verified `st.nb == 2`, `blocks[0].off == 0`, `blocks[1].off == 10`, `all_id10`,
+    // `c1_sl.len() == st.ncells`, `(10 + g1_b) * 12 <= p.len() & y.len()`, `tb` valid, and AVX2+FMA.
+    unsafe {
+        let p1_ptr = p_ptr.add(10 * R);
+        let y1_ptr = y_ptr.add(10 * R);
+        let align_off = (8 - (((pa_guard.0.as_ptr() as usize) >> 3) & 7)) & 7;
+        let pq_raw = pa_guard.0.as_mut_ptr().add(align_off);
+        let zero256 = _mm256_setzero_pd();
+
+        let mut p0_c = std::mem::MaybeUninit::<Align32<{ 10 * R }>>::uninit();
+        let p0c_ptr = p0_c.as_mut_ptr().cast::<f64>();
+        let mut sum0 = zero256;
+        let mut sum1 = zero256;
+        let mut sum2 = zero256;
+        for c0 in 0..10 {
+            let src = p_ptr.add(c0 * R);
+            let dst = p0c_ptr.add(c0 * R);
+            let pv0 = _mm256_loadu_pd(src);
+            let pv1 = _mm256_loadu_pd(src.add(4));
+            let pv2 = _mm256_loadu_pd(src.add(8));
+            sum0 = _mm256_add_pd(sum0, pv0);
+            sum1 = _mm256_add_pd(sum1, pv1);
+            sum2 = _mm256_add_pd(sum2, pv2);
+            _mm256_store_pd(dst, pv0);
+            _mm256_store_pd(dst.add(4), pv1);
+            _mm256_store_pd(dst.add(8), pv2);
+        }
+        let inv10 = _mm256_set1_pd(0.1);
+        sum0 = _mm256_mul_pd(sum0, inv10);
+        sum1 = _mm256_mul_pd(sum1, inv10);
+        sum2 = _mm256_mul_pd(sum2, inv10);
+        for c0 in 0..10 {
+            let dst = p0c_ptr.add(c0 * R);
+            _mm256_store_pd(dst, _mm256_sub_pd(_mm256_load_pd(dst), sum0));
+            _mm256_store_pd(dst.add(4), _mm256_sub_pd(_mm256_load_pd(dst.add(4)), sum1));
+            _mm256_store_pd(dst.add(8), _mm256_sub_pd(_mm256_load_pd(dst.add(8)), sum2));
+        }
+
+        for u in 0..g1_b {
+            let src = p1_ptr.add(u * R);
+            let dst = pq_raw.add(u * S);
+            _mm256_store_pd(dst, _mm256_loadu_pd(src));
+            _mm256_store_pd(dst.add(4), _mm256_loadu_pd(src.add(4)));
+            _mm256_store_pd(dst.add(8), _mm256_loadu_pd(src.add(8)));
+            _mm256_store_pd(dst.add(12), zero256);
+            _mm256_store_pd(dst.add(16), zero256);
+            _mm256_store_pd(dst.add(20), zero256);
+        }
+
+        let mut acc0_loc = std::mem::MaybeUninit::<Align32<{ 10 * R }>>::uninit();
+        let acc0_loc_ptr = acc0_loc.as_mut_ptr().cast::<f64>();
+        for t in 0..nt {
+            let s0 = tb[t] as usize;
+            let s1 = tb[t + 1] as usize;
+            for c0 in 0..10 {
+                let dst = acc0_loc_ptr.add(c0 * R);
+                _mm256_store_pd(dst, zero256);
+                _mm256_store_pd(dst.add(4), zero256);
+                _mm256_store_pd(dst.add(8), zero256);
+            }
+            if s0 < s1 {
+                let (ns, _) = apply_nb2_r12_id10_pq192_u16_avx2::<PREFETCH>(
+                    s0, s1, c1_sl.as_ptr(), c1_sl.len(), p0c_ptr, pq_raw, acc0_loc_ptr,
+                );
+                debug_assert_eq!(ns, s1);
+            }
+            if t == 0 {
+                for c0 in 0..10 {
+                    let src = acc0_loc_ptr.add(c0 * R);
+                    let dst = y_ptr.add(c0 * R);
+                    _mm256_storeu_pd(dst, _mm256_add_pd(zero256, _mm256_load_pd(src)));
+                    _mm256_storeu_pd(dst.add(4), _mm256_add_pd(zero256, _mm256_load_pd(src.add(4))));
+                    _mm256_storeu_pd(dst.add(8), _mm256_add_pd(zero256, _mm256_load_pd(src.add(8))));
+                }
+            } else {
+                for c0 in 0..10 {
+                    let src = acc0_loc_ptr.add(c0 * R);
+                    let dst = y_ptr.add(c0 * R);
+                    _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), _mm256_load_pd(src)));
+                    _mm256_storeu_pd(dst.add(4), _mm256_add_pd(_mm256_loadu_pd(dst.add(4)), _mm256_load_pd(src.add(4))));
+                    _mm256_storeu_pd(dst.add(8), _mm256_add_pd(_mm256_loadu_pd(dst.add(8)), _mm256_load_pd(src.add(8))));
+                }
+            }
+            let reset = t + 1 < nt;
+            if t == 0 {
+                for u in 0..g1_b {
+                    let src = pq_raw.add(u * S + 12);
+                    let dst = y1_ptr.add(u * R);
+                    _mm256_storeu_pd(dst, _mm256_add_pd(zero256, _mm256_load_pd(src)));
+                    _mm256_storeu_pd(dst.add(4), _mm256_add_pd(zero256, _mm256_load_pd(src.add(4))));
+                    _mm256_storeu_pd(dst.add(8), _mm256_add_pd(zero256, _mm256_load_pd(src.add(8))));
+                    if reset {
+                        _mm256_store_pd(src, zero256);
+                        _mm256_store_pd(src.add(4), zero256);
+                        _mm256_store_pd(src.add(8), zero256);
+                    }
+                }
+            } else {
+                for u in 0..g1_b {
+                    let src = pq_raw.add(u * S + 12);
+                    let dst = y1_ptr.add(u * R);
+                    _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), _mm256_load_pd(src)));
+                    _mm256_storeu_pd(dst.add(4), _mm256_add_pd(_mm256_loadu_pd(dst.add(4)), _mm256_load_pd(src.add(4))));
+                    _mm256_storeu_pd(dst.add(8), _mm256_add_pd(_mm256_loadu_pd(dst.add(8)), _mm256_load_pd(src.add(8))));
+                    if reset {
+                        _mm256_store_pd(src, zero256);
+                        _mm256_store_pd(src.add(4), zero256);
+                        _mm256_store_pd(src.add(8), zero256);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Single-pack multi-partition serial `R=8` weighted matvec (`m0 == 10, all_id10, u16 c1, pq128`):
 /// packs `p1` into 64B-aligned `NB2_PA_SCRATCH` (`[p1(0..8), acc1(8..16)]`) ONCE across all `tb`
 /// partitions while remaining bit-identical to parallel `T > 1`.
@@ -16060,8 +16355,8 @@ unsafe fn residualize_gram_fe1_t_r6_id10_avx2<
                 break;
             }
             let rv_ptr = rp_base.add((seg_c - row0) * 6);
-            if NTA_RP && seg_c + 50 <= seg_end_c {
-                let rvp_pf = rv_ptr.add(240);
+            if NTA_RP && seg_c + 90 <= seg_end_c {
+                let rvp_pf = rv_ptr.add(480);
                 _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.cast::<i8>());
                 _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.add(8).cast::<i8>());
                 _mm_prefetch::<_MM_HINT_NTA>(rvp_pf.add(16).cast::<i8>());
@@ -16073,15 +16368,15 @@ unsafe fn residualize_gram_fe1_t_r6_id10_avx2<
             } else {
                 let _ = seg_end_c;
             }
-            if PREFETCH_X && seg_c + 20 <= pk_len {
+            if PREFETCH_X && seg_c + 30 <= pk_len {
                 if USE_C16 {
-                    let c1_nxt = c1_ptr.add(seg_c + 10);
+                    let c1_nxt = c1_ptr.add(seg_c + 20);
                     for j in 0..10usize {
                         let c1_n = *c1_nxt.add(j) as usize;
                         _mm_prefetch::<_MM_HINT_T0>(x1_ptr.add(c1_n * stride1).cast::<i8>());
                     }
                 } else {
-                    let nxt_ptr = pk_all_ptr.add(seg_c + 10);
+                    let nxt_ptr = pk_all_ptr.add(seg_c + 20);
                     for j in 0..10usize {
                         let c1_n = (*nxt_ptr.add(j) as usize) >> 8;
                         _mm_prefetch::<_MM_HINT_T0>(x1_ptr.add(c1_n * stride1).cast::<i8>());
@@ -17331,6 +17626,7 @@ unsafe fn coupled_poisson_robust_k1_avx512(
     sd_y: f64,
     ln_sd: f64,
     lg_table: &[f64],
+    skip_lg: bool,
     sumw: &mut f64,
     y_sum: &mut f64,
     lin_sum: &mut f64,
@@ -17411,14 +17707,22 @@ unsafe fn coupled_poisson_robust_k1_avx512(
             v_ll = _mm512_fnmadd_pd(vmc, v_sdy, v_ll);
 
             let mut nz = _mm512_cmp_pd_mask::<_CMP_NEQ_OQ>(vy, v_zero);
-            while nz != 0 {
-                let lane = nz.trailing_zeros() as usize;
-                nz &= nz - 1;
-                let ys = *y_tile.add(j + lane) * sd_y;
-                let ec = *eta_s.add(j + lane);
-                let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
-                *ll += ys * (ec + ln_sd) - lg;
-                *sum_lg += lg;
+            if skip_lg {
+                if nz != 0 {
+                    let vys = _mm512_mul_pd(vy, v_sdy);
+                    let v_ec_lnsd = _mm512_add_pd(vec, _mm512_set1_pd(ln_sd));
+                    v_ll = _mm512_mask_fmadd_pd(vys, nz, v_ec_lnsd, v_ll);
+                }
+            } else {
+                while nz != 0 {
+                    let lane = nz.trailing_zeros() as usize;
+                    nz &= nz - 1;
+                    let ys = *y_tile.add(j + lane) * sd_y;
+                    let ec = *eta_s.add(j + lane);
+                    let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
+                    *ll += ys * (ec + ln_sd) - lg;
+                    *sum_lg += lg;
+                }
             }
             j += 8;
         }
@@ -17476,14 +17780,22 @@ unsafe fn coupled_poisson_robust_k1_avx512(
             y_ll = _mm256_fnmadd_pd(vmc, y_sdy, y_ll);
 
             let mut nz = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_NEQ_OQ>(vy, y_zero));
-            while nz != 0 {
-                let lane = nz.trailing_zeros() as usize;
-                nz &= nz - 1;
-                let ys = *y_tile.add(j + lane) * sd_y;
-                let ec = *eta_s.add(j + lane);
-                let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
-                *ll += ys * (ec + ln_sd) - lg;
-                *sum_lg += lg;
+            if skip_lg {
+                if nz != 0 {
+                    let nz_m = _mm256_cmp_pd::<_CMP_NEQ_OQ>(vy, y_zero);
+                    let vys = _mm256_mul_pd(vy, y_sdy);
+                    y_ll = _mm256_fmadd_pd(vys, _mm256_and_pd(nz_m, _mm256_add_pd(vec, _mm256_set1_pd(ln_sd))), y_ll);
+                }
+            } else {
+                while nz != 0 {
+                    let lane = nz.trailing_zeros() as usize;
+                    nz &= nz - 1;
+                    let ys = *y_tile.add(j + lane) * sd_y;
+                    let ec = *eta_s.add(j + lane);
+                    let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
+                    *ll += ys * (ec + ln_sd) - lg;
+                    *sum_lg += lg;
+                }
             }
             j += 4;
         }
@@ -17533,6 +17845,8 @@ unsafe fn coupled_poisson_robust_k1_avx512(
             let m_sd = mc * sd_y;
             if yi == 0.0 {
                 *ll -= m_sd;
+            } else if skip_lg {
+                *ll += (yi * sd_y) * (ec + ln_sd) - m_sd;
             } else {
                 let ys = yi * sd_y;
                 let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
@@ -17567,7 +17881,7 @@ unsafe fn coupled_poisson_robust_lg_slow_bad(mut bad: u32, y_p: *const f64, sd_y
 #[target_feature(enable = "avx2,fma")]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn coupled_poisson_robust_k1_p1_avx2<const USE_MU: bool, const USE_CONST: bool>(
+unsafe fn coupled_poisson_robust_k1_p1_avx2<const USE_MU: bool, const USE_CONST: bool, const SKIP_LG: bool>(
     n4: usize,
     y_tile: *const f64,
     x_tile: *const f64,
@@ -17601,15 +17915,87 @@ unsafe fn coupled_poisson_robust_k1_p1_avx2<const USE_MU: bool, const USE_CONST:
     // SAFETY: caller guarantees valid tile pointers of length `>= n4` and AVX2+FMA verified.
     unsafe {
         let v_zero = _mm256_setzero_pd();
-        let v_one = _mm256_set1_pd(1.0);
         let v_mumin = _mm256_set1_pd(mu_min);
         let v_mumin_ln = _mm256_set1_pd(mu_min_ln);
-        let v_sdy = _mm256_set1_pd(sd_y);
-        let v_lnsd = _mm256_set1_pd(ln_sd);
         let mut v_sumw = v_zero;
         let mut v_ysum = v_zero;
         let mut v_linsum = v_zero;
         let mut v_mxsum0 = v_zero;
+
+        if SKIP_LG {
+            // Algebraic hoisted Pass A (0 spills, 2x4 unrolled): `sd_y` & `ln_sd` hoisted out of loop,
+            // `ln_gamma` pass skipped because `sum_lg` was precomputed during Stata compaction.
+            let mut v_sum_ye = v_zero;
+            let mut v_sum_mu = v_zero;
+            let mut j = 0usize;
+            while j + 8 <= n4 {
+                let vy0 = _mm256_loadu_pd(y_tile.add(j));
+                let vwi0 = if USE_MU { _mm256_loadu_pd(mu_old_tile.add(j)) } else { _mm256_set1_pd(1.0) };
+                let vec0 = _mm256_loadu_pd(eta_s.add(j));
+                let vmc0 = _mm256_loadu_pd(mu_s.add(j));
+                v_sumw = _mm256_add_pd(v_sumw, vwi0);
+                v_ysum = _mm256_add_pd(v_ysum, vy0);
+                v_sum_mu = _mm256_add_pd(v_sum_mu, vmc0);
+                let nz0 = _mm256_cmp_pd::<_CMP_NEQ_OQ>(vy0, v_zero);
+                v_sum_ye = _mm256_fmadd_pd(vy0, _mm256_and_pd(nz0, vec0), v_sum_ye);
+                if USE_CONST {
+                    let vx0 = _mm256_loadu_pd(x_tile.add(j));
+                    let mask0 = _mm256_cmp_pd::<_CMP_GT_OQ>(vmc0, v_mumin);
+                    let vlm0 = _mm256_blendv_pd(v_mumin_ln, vec0, mask0);
+                    v_linsum = _mm256_fmadd_pd(vwi0, vlm0, v_linsum);
+                    v_mxsum0 = _mm256_fmadd_pd(vwi0, vx0, v_mxsum0);
+                }
+
+                let vy1 = _mm256_loadu_pd(y_tile.add(j + 4));
+                let vwi1 = if USE_MU { _mm256_loadu_pd(mu_old_tile.add(j + 4)) } else { _mm256_set1_pd(1.0) };
+                let vec1 = _mm256_loadu_pd(eta_s.add(j + 4));
+                let vmc1 = _mm256_loadu_pd(mu_s.add(j + 4));
+                v_sumw = _mm256_add_pd(v_sumw, vwi1);
+                v_ysum = _mm256_add_pd(v_ysum, vy1);
+                v_sum_mu = _mm256_add_pd(v_sum_mu, vmc1);
+                let nz1 = _mm256_cmp_pd::<_CMP_NEQ_OQ>(vy1, v_zero);
+                v_sum_ye = _mm256_fmadd_pd(vy1, _mm256_and_pd(nz1, vec1), v_sum_ye);
+                if USE_CONST {
+                    let vx1 = _mm256_loadu_pd(x_tile.add(j + 4));
+                    let mask1 = _mm256_cmp_pd::<_CMP_GT_OQ>(vmc1, v_mumin);
+                    let vlm1 = _mm256_blendv_pd(v_mumin_ln, vec1, mask1);
+                    v_linsum = _mm256_fmadd_pd(vwi1, vlm1, v_linsum);
+                    v_mxsum0 = _mm256_fmadd_pd(vwi1, vx1, v_mxsum0);
+                }
+                j += 8;
+            }
+            if j < n4 {
+                let vy = _mm256_loadu_pd(y_tile.add(j));
+                let vwi = if USE_MU { _mm256_loadu_pd(mu_old_tile.add(j)) } else { _mm256_set1_pd(1.0) };
+                let vec = _mm256_loadu_pd(eta_s.add(j));
+                let vmc = _mm256_loadu_pd(mu_s.add(j));
+                v_sumw = _mm256_add_pd(v_sumw, vwi);
+                v_ysum = _mm256_add_pd(v_ysum, vy);
+                v_sum_mu = _mm256_add_pd(v_sum_mu, vmc);
+                let nz_m = _mm256_cmp_pd::<_CMP_NEQ_OQ>(vy, v_zero);
+                v_sum_ye = _mm256_fmadd_pd(vy, _mm256_and_pd(nz_m, vec), v_sum_ye);
+                if USE_CONST {
+                    let vx = _mm256_loadu_pd(x_tile.add(j));
+                    let mask = _mm256_cmp_pd::<_CMP_GT_OQ>(vmc, v_mumin);
+                    let vlm = _mm256_blendv_pd(v_mumin_ln, vec, mask);
+                    v_linsum = _mm256_fmadd_pd(vwi, vlm, v_linsum);
+                    v_mxsum0 = _mm256_fmadd_pd(vwi, vx, v_mxsum0);
+                }
+            }
+            let ys_blk = hsum4(v_ysum);
+            *sumw += hsum4(v_sumw);
+            *y_sum += ys_blk;
+            if USE_CONST {
+                *lin_sum += hsum4(v_linsum);
+                *mx_sum0 += hsum4(v_mxsum0);
+            }
+            *ll += sd_y * (hsum4(v_sum_ye) + ln_sd * ys_blk - hsum4(v_sum_mu));
+            return;
+        }
+
+        let v_one = _mm256_set1_pd(1.0);
+        let v_sdy = _mm256_set1_pd(sd_y);
+        let v_lnsd = _mm256_set1_pd(ln_sd);
         let mut v_ll = v_zero;
 
         // Pass A (zero spills, <= 11 live YMMs): stats + linear/ll terms over L1-resident tile (`n4 <= 256`).
@@ -17815,6 +18201,7 @@ unsafe fn coupled_poisson_robust_k1_avx2(
     sd_y: f64,
     ln_sd: f64,
     lg_table: &[f64],
+    skip_lg: bool,
     sumw: &mut f64,
     y_sum: &mut f64,
     lin_sum: &mut f64,
@@ -17832,20 +18219,36 @@ unsafe fn coupled_poisson_robust_k1_avx2(
         let has_mu_old = !mu_old_tile.is_null();
         let n4 = len & !3;
         if n4 > 0 {
-            match (has_mu_old, has_const) {
-                (true, true) => coupled_poisson_robust_k1_p1_avx2::<true, true>(
+            match (has_mu_old, has_const, skip_lg) {
+                (true, true, true) => coupled_poisson_robust_k1_p1_avx2::<true, true, true>(
                     n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
                     sum_lg,
                 ),
-                (true, false) => coupled_poisson_robust_k1_p1_avx2::<true, false>(
+                (true, false, true) => coupled_poisson_robust_k1_p1_avx2::<true, false, true>(
                     n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
                     sum_lg,
                 ),
-                (false, true) => coupled_poisson_robust_k1_p1_avx2::<false, true>(
+                (false, true, true) => coupled_poisson_robust_k1_p1_avx2::<false, true, true>(
                     n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
                     sum_lg,
                 ),
-                (false, false) => coupled_poisson_robust_k1_p1_avx2::<false, false>(
+                (false, false, true) => coupled_poisson_robust_k1_p1_avx2::<false, false, true>(
+                    n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
+                    sum_lg,
+                ),
+                (true, true, false) => coupled_poisson_robust_k1_p1_avx2::<true, true, false>(
+                    n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
+                    sum_lg,
+                ),
+                (true, false, false) => coupled_poisson_robust_k1_p1_avx2::<true, false, false>(
+                    n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
+                    sum_lg,
+                ),
+                (false, true, false) => coupled_poisson_robust_k1_p1_avx2::<false, true, false>(
+                    n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
+                    sum_lg,
+                ),
+                (false, false, false) => coupled_poisson_robust_k1_p1_avx2::<false, false, false>(
                     n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
                     sum_lg,
                 ),
@@ -17895,6 +18298,8 @@ unsafe fn coupled_poisson_robust_k1_avx2(
             let m_sd = mc * sd_y;
             if yi == 0.0 {
                 *ll -= m_sd;
+            } else if skip_lg {
+                *ll += (yi * sd_y) * (ec + ln_sd) - m_sd;
             } else {
                 let ys = yi * sd_y;
                 let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
@@ -17927,6 +18332,7 @@ fn coupled_step_and_poisson_robust_task<const K: usize, const UNIT: bool>(
     has_const: bool,
     sd_y: f64,
     mu_min: f64,
+    skip_lg: bool,
     acc: &mut [f64],
 ) -> (f64, f64, f64, f64, bool) {
     #[cfg(target_arch = "x86_64")]
@@ -17936,7 +18342,7 @@ fn coupled_step_and_poisson_robust_task<const K: usize, const UNIT: bool>(
             return unsafe {
                 coupled_step_and_poisson_robust_task_avx512::<K, UNIT>(
                     ops, segs, row0, b1_all, d_beta, d_gamma_r, d_gamma_1, x_rows, k, x_fe, gxf1, packed_nb2, y, lny, eta_old, mu_old, has_const, sd_y,
-                    mu_min, acc,
+                    mu_min, skip_lg, acc,
                 )
             };
         }
@@ -17945,13 +18351,13 @@ fn coupled_step_and_poisson_robust_task<const K: usize, const UNIT: bool>(
             return unsafe {
                 coupled_step_and_poisson_robust_task_avx2::<K, UNIT>(
                     ops, segs, row0, b1_all, d_beta, d_gamma_r, d_gamma_1, x_rows, k, x_fe, gxf1, packed_nb2, y, lny, eta_old, mu_old, has_const, sd_y,
-                    mu_min, acc,
+                    mu_min, skip_lg, acc,
                 )
             };
         }
     }
     coupled_step_and_poisson_robust_task_inner::<K, UNIT, false, false>(
-        ops, segs, row0, b1_all, d_beta, d_gamma_r, d_gamma_1, x_rows, k, x_fe, gxf1, packed_nb2, y, lny, eta_old, mu_old, has_const, sd_y, mu_min, acc,
+        ops, segs, row0, b1_all, d_beta, d_gamma_r, d_gamma_1, x_rows, k, x_fe, gxf1, packed_nb2, y, lny, eta_old, mu_old, has_const, sd_y, mu_min, skip_lg, acc,
     )
 }
 
@@ -17978,10 +18384,11 @@ unsafe fn coupled_step_and_poisson_robust_task_avx512<const K: usize, const UNIT
     has_const: bool,
     sd_y: f64,
     mu_min: f64,
+    skip_lg: bool,
     acc: &mut [f64],
 ) -> (f64, f64, f64, f64, bool) {
     coupled_step_and_poisson_robust_task_inner::<K, UNIT, true, true>(
-        ops, segs, row0, b1_all, d_beta, d_gamma_r, d_gamma_1, x_rows, k, x_fe, gxf1, packed_nb2, y, lny, eta_old, mu_old, has_const, sd_y, mu_min, acc,
+        ops, segs, row0, b1_all, d_beta, d_gamma_r, d_gamma_1, x_rows, k, x_fe, gxf1, packed_nb2, y, lny, eta_old, mu_old, has_const, sd_y, mu_min, skip_lg, acc,
     )
 }
 
@@ -18008,10 +18415,11 @@ unsafe fn coupled_step_and_poisson_robust_task_avx2<const K: usize, const UNIT: 
     has_const: bool,
     sd_y: f64,
     mu_min: f64,
+    skip_lg: bool,
     acc: &mut [f64],
 ) -> (f64, f64, f64, f64, bool) {
     coupled_step_and_poisson_robust_task_inner::<K, UNIT, true, false>(
-        ops, segs, row0, b1_all, d_beta, d_gamma_r, d_gamma_1, x_rows, k, x_fe, gxf1, packed_nb2, y, lny, eta_old, mu_old, has_const, sd_y, mu_min, acc,
+        ops, segs, row0, b1_all, d_beta, d_gamma_r, d_gamma_1, x_rows, k, x_fe, gxf1, packed_nb2, y, lny, eta_old, mu_old, has_const, sd_y, mu_min, skip_lg, acc,
     )
 }
 
@@ -18714,6 +19122,7 @@ unsafe fn coupled_poisson_robust_k5_avx2(
     sd_y: f64,
     ln_sd: f64,
     lg_table: &[f64],
+    skip_lg: bool,
     sumw: &mut f64,
     y_sum: &mut f64,
     lin_sum: &mut f64,
@@ -18838,34 +19247,39 @@ unsafe fn coupled_poisson_robust_k5_avx2(
                     }
                     v_ll = _mm256_fnmadd_pd(vmc, v_sdy, v_ll);
                     let nz_m = _mm256_cmp_pd::<_CMP_NEQ_OQ>(vy, v_zero);
-                    let nz_bits = _mm256_movemask_pd(nz_m);
-                    if nz_bits != 0 {
+                    if skip_lg {
                         let vys = _mm256_mul_pd(vy, v_sdy);
-                        let vkf = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(vys);
-                        let diff = _mm256_andnot_pd(v_sign, _mm256_sub_pd(vys, vkf));
-                        let tol = _mm256_mul_pd(v_tol, _mm256_max_pd(vys, v_one));
-                        let ok = _mm256_and_pd(
-                            _mm256_and_pd(
-                                _mm256_cmp_pd::<_CMP_GE_OQ>(vkf, v_zero),
-                                _mm256_cmp_pd::<_CMP_LE_OQ>(vkf, v_4095),
-                            ),
-                            _mm256_cmp_pd::<_CMP_LE_OQ>(diff, tol),
-                        );
-                        if fast_tbl && _mm256_movemask_pd(ok) == 0xF {
-                            let ki = _mm256_cvttpd_epi32(vkf);
-                            let k0 = _mm_cvtsi128_si32(ki) as u32 as usize;
-                            let k1 = _mm_extract_epi32::<1>(ki) as u32 as usize;
-                            let k2 = _mm_extract_epi32::<2>(ki) as u32 as usize;
-                            let k3 = _mm_extract_epi32::<3>(ki) as u32 as usize;
-                            let vlg = _mm256_and_pd(
-                                nz_m,
-                                _mm256_set_pd(*lg_ptr.add(k3), *lg_ptr.add(k2), *lg_ptr.add(k1), *lg_ptr.add(k0)),
+                        v_ll = _mm256_fmadd_pd(vys, _mm256_and_pd(nz_m, _mm256_add_pd(vec, v_lnsd)), v_ll);
+                    } else {
+                        let nz_bits = _mm256_movemask_pd(nz_m);
+                        if nz_bits != 0 {
+                            let vys = _mm256_mul_pd(vy, v_sdy);
+                            let vkf = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(vys);
+                            let diff = _mm256_andnot_pd(v_sign, _mm256_sub_pd(vys, vkf));
+                            let tol = _mm256_mul_pd(v_tol, _mm256_max_pd(vys, v_one));
+                            let ok = _mm256_and_pd(
+                                _mm256_and_pd(
+                                    _mm256_cmp_pd::<_CMP_GE_OQ>(vkf, v_zero),
+                                    _mm256_cmp_pd::<_CMP_LE_OQ>(vkf, v_4095),
+                                ),
+                                _mm256_cmp_pd::<_CMP_LE_OQ>(diff, tol),
                             );
-                            let vterm = _mm256_and_pd(nz_m, _mm256_sub_pd(_mm256_mul_pd(vys, _mm256_add_pd(vec, v_lnsd)), vlg));
-                            v_ll = _mm256_add_pd(v_ll, vterm);
-                            v_sum_lg = _mm256_add_pd(v_sum_lg, vlg);
-                        } else {
-                            lg_slow4(nz_bits, yp.add(j), esp.add(j), sd_y, ln_sd, lg_table, &mut ll_slow, &mut sum_lg_slow);
+                            if fast_tbl && _mm256_movemask_pd(ok) == 0xF {
+                                let ki = _mm256_cvttpd_epi32(vkf);
+                                let k0 = _mm_cvtsi128_si32(ki) as u32 as usize;
+                                let k1 = _mm_extract_epi32::<1>(ki) as u32 as usize;
+                                let k2 = _mm_extract_epi32::<2>(ki) as u32 as usize;
+                                let k3 = _mm_extract_epi32::<3>(ki) as u32 as usize;
+                                let vlg = _mm256_and_pd(
+                                    nz_m,
+                                    _mm256_set_pd(*lg_ptr.add(k3), *lg_ptr.add(k2), *lg_ptr.add(k1), *lg_ptr.add(k0)),
+                                );
+                                let vterm = _mm256_and_pd(nz_m, _mm256_sub_pd(_mm256_mul_pd(vys, _mm256_add_pd(vec, v_lnsd)), vlg));
+                                v_ll = _mm256_add_pd(v_ll, vterm);
+                                v_sum_lg = _mm256_add_pd(v_sum_lg, vlg);
+                            } else {
+                                lg_slow4(nz_bits, yp.add(j), esp.add(j), sd_y, ln_sd, lg_table, &mut ll_slow, &mut sum_lg_slow);
+                            }
                         }
                     }
                     j += 4;
@@ -18890,6 +19304,8 @@ unsafe fn coupled_poisson_robust_k5_avx2(
                     let m_sd = mc * sd_y;
                     if yi == 0.0 {
                         *ll -= m_sd;
+                    } else if skip_lg {
+                        *ll += (yi * sd_y) * (ec + ln_sd) - m_sd;
                     } else {
                         let ys = yi * sd_y;
                         let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
@@ -19079,6 +19495,7 @@ fn coupled_step_and_poisson_robust_task_inner<const K: usize, const UNIT: bool, 
     has_const: bool,
     sd_y: f64,
     mu_min: f64,
+    skip_lg: bool,
     acc: &mut [f64],
 ) -> (f64, f64, f64, f64, bool) {
     let _ = gxf1;
@@ -19705,6 +20122,7 @@ fn coupled_step_and_poisson_robust_task_inner<const K: usize, const UNIT: bool, 
                             sd_y,
                             ln_sd,
                             lg_table,
+                            skip_lg,
                             &mut sumw,
                             &mut y_sum,
                             &mut lin_sum,
@@ -19736,6 +20154,7 @@ fn coupled_step_and_poisson_robust_task_inner<const K: usize, const UNIT: bool, 
                             sd_y,
                             ln_sd,
                             lg_table,
+                            skip_lg,
                             &mut sumw,
                             &mut y_sum,
                             &mut lin_sum,
@@ -19786,6 +20205,8 @@ fn coupled_step_and_poisson_robust_task_inner<const K: usize, const UNIT: bool, 
                         let m_sd = mc * sd_y;
                         if yi == 0.0 {
                             ll -= m_sd;
+                        } else if skip_lg {
+                            ll += (yi * sd_y) * (ec + ln_sd) - m_sd;
                         } else {
                             let ys = yi * sd_y;
                             let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
@@ -19831,6 +20252,8 @@ fn coupled_step_and_poisson_robust_task_inner<const K: usize, const UNIT: bool, 
                     let m_sd = mc * sd_y;
                     if yi == 0.0 {
                         ll -= m_sd;
+                    } else if skip_lg {
+                        ll += (yi * sd_y) * (ec + ln_sd) - m_sd;
                     } else {
                         let ys = yi * sd_y;
                         let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
@@ -19860,6 +20283,7 @@ fn coupled_step_and_poisson_robust_task_inner<const K: usize, const UNIT: bool, 
                             sd_y,
                             ln_sd,
                             lg_table,
+                            skip_lg,
                             &mut sumw,
                             &mut y_sum,
                             &mut lin_sum,
@@ -19917,6 +20341,8 @@ fn coupled_step_and_poisson_robust_task_inner<const K: usize, const UNIT: bool, 
                     let m_sd = mc * sd_y;
                     if yi == 0.0 {
                         ll -= m_sd;
+                    } else if skip_lg {
+                        ll += (yi * sd_y) * (ec + ln_sd) - m_sd;
                     } else {
                         let ys = yi * sd_y;
                         let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
@@ -19998,6 +20424,8 @@ fn coupled_step_and_poisson_robust_task_inner<const K: usize, const UNIT: bool, 
                         let m_sd = mc * sd_y;
                         if yi == 0.0 {
                             ll -= m_sd;
+                        } else if skip_lg {
+                            ll += (yi * sd_y) * (ec + ln_sd) - m_sd;
                         } else {
                             let ys = yi * sd_y;
                             let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
@@ -28501,6 +28929,12 @@ unsafe fn coupled_pass3_segs_avx2<
                 let off_k = base + k;
                 let sr_k = sr + off_k;
                 let seg_c = c2_start + off_k * 10;
+                if !C10 && DO_PREFETCH && seg_c + 328 < ncells {
+                    _mm_prefetch::<_MM_HINT_NTA>(y_all_ptr.add(seg_c + 320).cast::<i8>());
+                    _mm_prefetch::<_MM_HINT_NTA>(y_all_ptr.add(seg_c + 328).cast::<i8>());
+                    _mm_prefetch::<_MM_HINT_NTA>(x_all_ptr.add(seg_c + 320).cast::<i8>());
+                    _mm_prefetch::<_MM_HINT_NTA>(x_all_ptr.add(seg_c + 328).cast::<i8>());
+                }
                 let w_k = w_p.add(off_k * 10);
                 let y_k = y_all_ptr.add(seg_c);
                 let x_k = x_all_ptr.add(seg_c);
@@ -28541,7 +28975,7 @@ unsafe fn coupled_pass3_segs_avx2<
                 let b11 = _mm_cvtsd_f64(_mm_unpackhi_pd(b1_pair, b1_pair));
                 let b10_s = _mm_cvtsd_f64(b1s_pair);
                 let b11_s = _mm_cvtsd_f64(_mm_unpackhi_pd(b1s_pair, b1s_pair));
-                b1_stats = _mm256_add_pd(b1_stats, _mm256_set_pd(-(b11_s * b11), -(b10_s * b11), b10 * b10 * inv, b10));
+                b1_stats = _mm256_add_pd(b1_stats, _mm256_set_pd(-(b11_s * b11), -(b10_s * b11), b10_s * b10, b10));
             }
             _mm256_store_pd(vgx_p, g0);
             _mm256_store_pd(vgx_p.add(4), g1);
@@ -34967,6 +35401,7 @@ struct SinkhornPlan {
     beta0: Vec<f64>,
     use_beta0: bool,
     pure_feasible: bool,
+    skip_ylny: bool,
     offs: Vec<usize>,
 }
 
@@ -35848,7 +36283,7 @@ fn poisson_sinkhorn_passes_1_2(
         (Vec::new(), Vec::new())
     };
 
-    Ok(SinkhornPlan { sy1, a_r, log_a_r, a1_log_pairs, beta0, use_beta0, pure_feasible, offs })
+    Ok(SinkhornPlan { sy1, a_r, log_a_r, a1_log_pairs, beta0, use_beta0, pure_feasible, skip_ylny: false, offs })
 }
 
 #[inline(always)]
@@ -36262,7 +36697,7 @@ fn sinkhorn_eval_block_mu_eta_pure(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn poisson_lny_dev0_avx2(mu: &[f64], eta: &[f64], y: &[f64]) -> (f64, f64) {
+unsafe fn poisson_lny_dev0_avx2(mu: &[f64], eta: &[f64], y: &[f64], skip_ylny: bool) -> (f64, f64) {
     use std::arch::x86_64::*;
     let len = mu.len().min(eta.len()).min(y.len());
     let mu_p = mu.as_ptr();
@@ -36301,14 +36736,14 @@ unsafe fn poisson_lny_dev0_avx2(mu: &[f64], eta: &[f64], y: &[f64]) -> (f64, f64
             dev0 += (m - yi) - yi * e;
             i += 1;
         }
-        let csum = sinkhorn_sum_ylny_avx2(y_p, len);
+        let csum = if skip_ylny { 0.0 } else { sinkhorn_sum_ylny_avx2(y_p, len) };
         (csum, dev0)
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
-unsafe fn poisson_lny_dev0_avx512(mu: &[f64], eta: &[f64], y: &[f64]) -> (f64, f64) {
+unsafe fn poisson_lny_dev0_avx512(mu: &[f64], eta: &[f64], y: &[f64], skip_ylny: bool) -> (f64, f64) {
     use std::arch::x86_64::*;
     let len = mu.len().min(eta.len()).min(y.len());
     let mu_p = mu.as_ptr();
@@ -36325,11 +36760,13 @@ unsafe fn poisson_lny_dev0_avx512(mu: &[f64], eta: &[f64], y: &[f64]) -> (f64, f
             let mv = _mm512_loadu_pd(mu_p.add(i));
             let ev = _mm512_loadu_pd(eta_p.add(i));
             let yv = _mm512_loadu_pd(y_p.add(i));
-            let y_pos = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(yv, vzero);
-            if y_pos != 0 {
-                let y_safe = _mm512_mask_mov_pd(vone, y_pos, yv);
-                let lny = crate::glm::family::ln_pd_avx512(y_safe);
-                csum_v = _mm512_add_pd(csum_v, _mm512_maskz_mul_pd(y_pos, yv, lny));
+            if !skip_ylny {
+                let y_pos = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(yv, vzero);
+                if y_pos != 0 {
+                    let y_safe = _mm512_mask_mov_pd(vone, y_pos, yv);
+                    let lny = crate::glm::family::ln_pd_avx512(y_safe);
+                    csum_v = _mm512_add_pd(csum_v, _mm512_maskz_mul_pd(y_pos, yv, lny));
+                }
             }
             dev0_v = _mm512_add_pd(dev0_v, _mm512_fnmadd_pd(yv, ev, _mm512_sub_pd(mv, yv)));
             i += 8;
@@ -36339,13 +36776,13 @@ unsafe fn poisson_lny_dev0_avx512(mu: &[f64], eta: &[f64], y: &[f64]) -> (f64, f
             let s2 = _mm_add_pd(_mm256_castpd256_pd128(v256), _mm256_extractf128_pd::<1>(v256));
             _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2))
         };
-        let mut csum = fold8(csum_v);
+        let mut csum = if skip_ylny { 0.0 } else { fold8(csum_v) };
         let mut dev0 = fold8(dev0_v);
         while i < len {
             let m = *mu_p.add(i);
             let e = *eta_p.add(i);
             let yi = *y_p.add(i);
-            if yi > 0.0 {
+            if !skip_ylny && yi > 0.0 {
                 csum += yi * yi.ln();
             }
             dev0 += (m - yi) - yi * e;
@@ -36356,21 +36793,21 @@ unsafe fn poisson_lny_dev0_avx512(mu: &[f64], eta: &[f64], y: &[f64]) -> (f64, f
 }
 
 #[inline]
-fn poisson_lny_dev0_slice(mu: &[f64], eta: &[f64], y: &[f64], avx2: bool) -> (f64, f64) {
+fn poisson_lny_dev0_slice(mu: &[f64], eta: &[f64], y: &[f64], avx2: bool, skip_ylny: bool) -> (f64, f64) {
     #[cfg(target_arch = "x86_64")]
     if avx2 {
         if has_avx512() {
             // SAFETY: `has_avx512()` verified AVX-512F+DQ+VL+AVX2+FMA CPU support.
-            return unsafe { poisson_lny_dev0_avx512(mu, eta, y) };
+            return unsafe { poisson_lny_dev0_avx512(mu, eta, y, skip_ylny) };
         }
         // SAFETY: `avx2` verified AVX2+FMA CPU support.
-        return unsafe { poisson_lny_dev0_avx2(mu, eta, y) };
+        return unsafe { poisson_lny_dev0_avx2(mu, eta, y, skip_ylny) };
     }
     let _ = avx2;
     let mut csum = 0.0f64;
     let mut dev0 = 0.0f64;
     for ((&m, &e), &yi) in mu.iter().zip(eta.iter()).zip(y.iter()) {
-        if yi > 0.0 {
+        if !skip_ylny && yi > 0.0 {
             csum += yi * yi.ln();
         }
         dev0 += (m - yi) - yi * e;
@@ -36826,6 +37263,7 @@ unsafe fn sinkhorn_pass2_pure_tile_avx512(
     eta_p: *const f64,
     y_p: *const f64,
     len: usize,
+    skip_ylny: bool,
 ) -> (f64, f64, f64, bool) {
     use std::arch::x86_64::*;
 
@@ -36843,11 +37281,13 @@ unsafe fn sinkhorn_pass2_pure_tile_avx512(
             let mv = _mm512_loadu_pd(mu_p.add(i));
             let ev = _mm512_loadu_pd(eta_p.add(i));
             let yv = _mm512_loadu_pd(y_p.add(i));
-            let y_pos = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(yv, vzero);
-            if y_pos != 0 {
-                let y_safe = _mm512_mask_mov_pd(vone, y_pos, yv);
-                let lny = crate::glm::family::ln_pd_avx512(y_safe);
-                csum_v = _mm512_add_pd(csum_v, _mm512_maskz_mul_pd(y_pos, yv, lny));
+            if !skip_ylny {
+                let y_pos = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(yv, vzero);
+                if y_pos != 0 {
+                    let y_safe = _mm512_mask_mov_pd(vone, y_pos, yv);
+                    let lny = crate::glm::family::ln_pd_avx512(y_safe);
+                    csum_v = _mm512_add_pd(csum_v, _mm512_maskz_mul_pd(y_pos, yv, lny));
+                }
             }
             dev0_v = _mm512_add_pd(dev0_v, _mm512_fnmadd_pd(yv, ev, _mm512_sub_pd(mv, yv)));
             let ok_m = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(mv, vzero) & _mm512_cmp_pd_mask::<_CMP_LT_OQ>(mv, vinf);
@@ -36863,14 +37303,14 @@ unsafe fn sinkhorn_pass2_pure_tile_avx512(
             let s2 = _mm_add_pd(_mm256_castpd256_pd128(v256), _mm256_extractf128_pd::<1>(v256));
             _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2))
         };
-        let mut csum = fold(csum_v);
+        let mut csum = if skip_ylny { 0.0 } else { fold(csum_v) };
         let mut dev0 = fold(dev0_v);
         let mut wsq = fold(wsq_v);
         while i < len {
             let m = *mu_p.add(i);
             let e = *eta_p.add(i);
             let yi = *y_p.add(i);
-            if yi > 0.0 {
+            if !skip_ylny && yi > 0.0 {
                 csum += yi * yi.ln();
             }
             dev0 += (m - yi) - yi * e;
@@ -37672,6 +38112,7 @@ unsafe fn sinkhorn_fused_nb2_r2_avx512<const WANT_DRIFT: bool>(
                         eta_t.as_ptr().add(blk_start),
                         y_all_ptr.add(base_c + blk_start),
                         rel_end - blk_start,
+                        plan.skip_ylny,
                     );
                     csum += c_tile;
                     dev0_sum += d0_tile;
@@ -38283,6 +38724,7 @@ unsafe fn sinkhorn_pass2_pure_tile_avx2(
     eta_p: *const f64,
     y_p: *const f64,
     len: usize,
+    skip_ylny: bool,
 ) -> (f64, f64, f64, bool) {
     use std::arch::x86_64::*;
 
@@ -38348,7 +38790,7 @@ unsafe fn sinkhorn_pass2_pure_tile_avx2(
             }
             i += 1;
         }
-        let csum = sinkhorn_sum_ylny_avx2(y_p, len);
+        let csum = if skip_ylny { 0.0 } else { sinkhorn_sum_ylny_avx2(y_p, len) };
         (csum, dev0, wsq, all_ok)
     }
 }
@@ -39036,6 +39478,7 @@ unsafe fn sinkhorn_fused_nb2_r2_avx2<const WANT_DRIFT: bool>(
                         eta_t.as_ptr().add(blk_start),
                         y_all_ptr.add(base_c + blk_start),
                         rel_end - blk_start,
+                        plan.skip_ylny,
                     );
                     csum += c_tile;
                     dev0_sum += d0_tile;
@@ -39327,7 +39770,7 @@ fn sinkhorn_fused_task_inner<const R: usize, const WANT_DRIFT: bool, const AVX2:
                 &mut eval_u, &mut lin_buf, &mut exb, mu_t, eta_t,
             );
             if blk_start < rel_end {
-                let (c_t, d0_t) = poisson_lny_dev0_slice(&mu_t[blk_start..rel_end], &eta_t[blk_start..rel_end], &y_t[blk_start..rel_end], AVX2);
+                let (c_t, d0_t) = poisson_lny_dev0_slice(&mu_t[blk_start..rel_end], &eta_t[blk_start..rel_end], &y_t[blk_start..rel_end], AVX2, plan.skip_ylny);
                 csum += c_t;
                 dev0_sum += d0_t;
             }
@@ -39540,6 +39983,7 @@ unsafe fn sinkhorn_fused_nb2_r6_avx2(
                     eta_t.as_ptr().add(blk_start),
                     y_t.as_ptr().add(blk_start),
                     rel_end - blk_start,
+                    plan.skip_ylny,
                 )
             };
             csum += c_t;
@@ -39862,6 +40306,7 @@ pub fn poisson_sinkhorn_init_with_rhs(
     x_rows: &[f64],
     k: usize,
     allow_pure: bool,
+    pre_const_lny: Option<f64>,
     mu_out: &mut [f64],
     eta_out: &mut [f64],
     prev_w: Option<&[f64]>,
@@ -39869,7 +40314,8 @@ pub fn poisson_sinkhorn_init_with_rhs(
     want_l1: bool,
     pool: &Pool,
 ) -> Result<(SinkhornInitInfo, PreparedWeights, CoupledRhs), RfError> {
-    let plan = poisson_sinkhorn_passes_1_2(st, y, x_rows, k, allow_pure, pool)?;
+    let mut plan = poisson_sinkhorn_passes_1_2(st, y, x_rows, k, allow_pure, pool)?;
+    plan.skip_ylny = pre_const_lny.is_some();
     assert_eq!(mu_out.len(), st.n);
     assert_eq!(eta_out.len(), st.n);
 
@@ -39913,7 +40359,7 @@ pub fn poisson_sinkhorn_init_with_rhs(
             s_xx: vec![0.0; k * k],
             ss0_score: 0.0,
         };
-        let info = SinkhornInitInfo { const_lny: 0.0, dev0_sum: f64::NAN, fit_valid: false, beta0: Vec::new() };
+        let info = SinkhornInitInfo { const_lny: pre_const_lny.unwrap_or(0.0), dev0_sum: f64::NAN, fit_valid: false, beta0: Vec::new() };
         return Ok((info, pw, crhs));
     }
 
@@ -40073,7 +40519,7 @@ pub fn poisson_sinkhorn_init_with_rhs(
         inv_n1,
     )?;
     let info = SinkhornInitInfo {
-        const_lny,
+        const_lny: pre_const_lny.unwrap_or(const_lny),
         dev0_sum: if plan.pure_feasible { dev0_sum } else { f64::NAN },
         fit_valid: plan.pure_feasible,
         beta0: if plan.pure_feasible { plan.beta0 } else { Vec::new() },
@@ -41578,7 +42024,7 @@ impl Ops<'_> {
     ) -> bool {
         let st = self.st;
         let nt = tb.len().saturating_sub(1);
-        let r_ok = r == 1 || r == 2 || r == 8;
+        let r_ok = r == 1 || r == 2 || r == 8 || (r == 12 && unit);
         if nt <= 1
             || !r_ok
             || st.nb != 2
@@ -41642,6 +42088,8 @@ impl Ops<'_> {
                 (8, true, false) => apply_all_parts_nb2_r8_pq128_avx2::<false>(self, c1_sl, tb, p, &mut y[..acc_len]),
                 (8, false, true) => apply_all_parts_nb2_w_r8_pq128_avx2::<true>(self, c1_sl, tb, p, &mut y[..acc_len]),
                 (8, false, false) => apply_all_parts_nb2_w_r8_pq128_avx2::<false>(self, c1_sl, tb, p, &mut y[..acc_len]),
+                (12, true, true) => apply_all_parts_nb2_r12_pq192_avx2::<true>(self, c1_sl, tb, p, &mut y[..acc_len]),
+                (12, true, false) => apply_all_parts_nb2_r12_pq192_avx2::<false>(self, c1_sl, tb, p, &mut y[..acc_len]),
                 _ => unreachable!(),
             }
         }
@@ -41657,7 +42105,7 @@ impl Ops<'_> {
             let _ = self.st.c1_id10_u16(pool);
         }
         #[cfg(target_arch = "x86_64")]
-        if !multi_thread && (r == 1 || r == 2 || r == 8) && !self.needs_zbuf(r) && self.accumulates_all(r) {
+        if !multi_thread && (r == 1 || r == 2 || r == 8 || (r == 12 && unit)) && !self.needs_zbuf(r) && self.accumulates_all(r) {
             let st = self.st;
             let acc_len = st.m * r;
             let key = (r, acc_len, true);
@@ -42709,19 +43157,21 @@ impl Ops<'_> {
         x_rows: &[f64],
         k: usize,
         allow_pure: bool,
+        pre_const_lny: Option<f64>,
         mu_out: &mut [f64],
         eta_out: &mut [f64],
         pool: &Pool,
     ) -> Result<SinkhornInitInfo, RfError> {
         let st = self.st;
-        let plan = poisson_sinkhorn_passes_1_2(st, y, x_rows, k, allow_pure, pool)?;
+        let mut plan = poisson_sinkhorn_passes_1_2(st, y, x_rows, k, allow_pure, pool)?;
+        plan.skip_ylny = pre_const_lny.is_some();
         assert_eq!(mu_out.len(), st.n);
         assert_eq!(eta_out.len(), st.n);
 
         let tb = &st.parts;
         let nt = tb.len().saturating_sub(1);
         if nt == 0 {
-            return Ok(SinkhornInitInfo { const_lny: 0.0, dev0_sum: f64::NAN, fit_valid: false, beta0: Vec::new() });
+            return Ok(SinkhornInitInfo { const_lny: pre_const_lny.unwrap_or(0.0), dev0_sum: f64::NAN, fit_valid: false, beta0: Vec::new() });
         }
         let packed_nb2 = if st.nb == 2 { st.packed_nb2(pool) } else { None };
         if packed_nb2.is_some() {
@@ -42759,7 +43209,7 @@ impl Ops<'_> {
                         &plan.beta0, plan.use_beta0, avx2, &mut u, &mut lin_buf, &mut exb, mu_t, eta_t,
                     );
                     if blk_start < rel_end {
-                        let (c_t, d0_t) = poisson_lny_dev0_slice(&mu_t[blk_start..rel_end], &eta_t[blk_start..rel_end], &y_t[blk_start..rel_end], avx2);
+                        let (c_t, d0_t) = poisson_lny_dev0_slice(&mu_t[blk_start..rel_end], &eta_t[blk_start..rel_end], &y_t[blk_start..rel_end], avx2, plan.skip_ylny);
                         csum += c_t;
                         dev0_sum += d0_t;
                     }
@@ -42795,7 +43245,7 @@ impl Ops<'_> {
         };
         let (const_lny, dev0_sum) = part_sums.into_iter().fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
         Ok(SinkhornInitInfo {
-            const_lny,
+            const_lny: pre_const_lny.unwrap_or(const_lny),
             dev0_sum: if plan.pure_feasible { dev0_sum } else { f64::NAN },
             fit_valid: plan.pure_feasible,
             beta0: if plan.pure_feasible { plan.beta0 } else { Vec::new() },
@@ -53446,6 +53896,7 @@ impl Ops<'_> {
         has_const: bool,
         sd_y: f64,
         mu_min: f64,
+        pre_sum_lg: Option<f64>,
         pool: &Pool,
     ) -> (CoupledStepOut, PoissonRobustRaw) {
         let acc_len = 8 + 2 * k + 2 * k * k;
@@ -53527,6 +53978,7 @@ impl Ops<'_> {
             (0..nt).map(|_| &mut [][..]).collect()
         };
 
+        let skip_lg = pre_sum_lg.is_some();
         let mut total = vec![0.0f64; acc_len];
         let step_parts: Vec<(f64, f64, f64, f64, bool)> = if nt <= 1 || pool.threads() <= 1 {
             let mut local_acc = vec![0.0f64; acc_len];
@@ -53539,7 +53991,7 @@ impl Ops<'_> {
                     unit,
                     coupled_step_and_poisson_robust_task(
                         self, segs, rb[t], b1, d_beta, d_gamma_r, dg1p, x_rows, k, x_fe, gxf1_sl, packed_nb2, y, lny, eta_old, mu_old, has_const, sd_y,
-                        mu_min, &mut local_acc
+                        mu_min, skip_lg, &mut local_acc
                     )
                 );
                 parts.push(st_part);
@@ -53562,7 +54014,7 @@ impl Ops<'_> {
                             unit,
                             coupled_step_and_poisson_robust_task(
                                 self, segs, rb[t], b1, d_beta, d_gamma_r, dg1p, x_rows, k, x_fe, gxf1_sl, packed_nb2, y, lny, eta_old, mu_old, has_const,
-                                sd_y, mu_min, acc
+                                sd_y, mu_min, skip_lg, acc
                             )
                         )
                     })
@@ -53585,6 +54037,10 @@ impl Ops<'_> {
                 (a.0 + p.0, a.1.min(p.1), a.2.min(p.2), a.3.min(p.3), a.4 && p.4)
             });
         let upd = CoupledStepOut { dev_sum, min_pos, min_zero_unsep, min_unsep, all_finite };
+        let (ll, sum_lg) = match pre_sum_lg {
+            Some(slg) => (total[6] - slg, slg),
+            None => (total[6], total[7]),
+        };
         let raw = PoissonRobustRaw {
             sumw: total[0],
             lin_sum: total[1],
@@ -53592,8 +54048,8 @@ impl Ops<'_> {
             y_sum: total[3],
             meat0_1: total[4],
             rss0: total[5],
-            ll: total[6],
-            sum_lg: total[7],
+            ll,
+            sum_lg,
             mx_sum: total[8..8 + k].to_vec(),
             meat0_z: total[8 + k..8 + 2 * k].to_vec(),
             gxx_upper: total[8 + 2 * k..8 + 2 * k + k * k].to_vec(),
@@ -54565,7 +55021,7 @@ mod tests {
                         let mut dg1_f = vec![0.0; st.g1];
                         let (upd_f, raw_f) = ops.coupled_step_and_poisson_robust(
                             &crhs.b1, &d_beta_base, &d_gamma_r, &mut dg1_f, &x_rows, k, &x_fe, &y, &lny, &eta_old, mu_old, has_const, 1.25, 1e-10,
-                            pool,
+                            None, pool,
                         );
 
                         assert_eq!(upd_f.dev_sum.to_bits(), upd_ref.dev_sum.to_bits());
@@ -56348,7 +56804,7 @@ mod tests {
                                     let mut mu_ref = vec![0.0f64; n];
                                     let mut eta_ref = vec![0.0f64; n];
                                     let info_ref = Ops { st: &st, ws: &ws0 }
-                                        .poisson_sinkhorn_init(&y, &x, k, allow_pure, &mut mu_ref, &mut eta_ref, pool)
+                                        .poisson_sinkhorn_init(&y, &x, k, allow_pure, None, &mut mu_ref, &mut eta_ref, pool)
                                         .unwrap();
                                     assert_eq!(info_ref.fit_valid, allow_pure, "{tag} k={k} T={th} fit_valid");
                                     let mut ws_ref = unit_weight_state_and_pack(&st, pool).unwrap();
@@ -56378,7 +56834,7 @@ mod tests {
                                     let mut eta_f = vec![0.0f64; n];
                                     let mut sc_f = Scratch::default();
                                     let (info_f, pw_f, crhs_f) = poisson_sinkhorn_init_with_rhs(
-                                        &st, &mut sc_f, &y, &x, k, allow_pure, &mut mu_f, &mut eta_f, prev_w, want_ratio, want_l1, pool,
+                                        &st, &mut sc_f, &y, &x, k, allow_pure, None, &mut mu_f, &mut eta_f, prev_w, want_ratio, want_l1, pool,
                                     )
                                     .unwrap();
 
@@ -56502,7 +56958,7 @@ mod tests {
                                 let mut mu_ref = vec![0.0f64; n];
                                 let mut eta_ref = vec![0.0f64; n];
                                 let info_ref = Ops { st: &st, ws: &ws0 }
-                                    .poisson_sinkhorn_init(&y, &x, 1, allow_pure, &mut mu_ref, &mut eta_ref, pool)
+                                    .poisson_sinkhorn_init(&y, &x, 1, allow_pure, None, &mut mu_ref, &mut eta_ref, pool)
                                     .unwrap();
                                 assert_eq!(info_ref.fit_valid, allow_pure, "{tag} pure={allow_pure} T={th} fit_valid");
                                 let mut ws_ref = unit_weight_state_and_pack(&st, pool).unwrap();
@@ -56531,7 +56987,7 @@ mod tests {
                                 let mut eta_f = vec![0.0f64; n];
                                 let mut sc_f = Scratch::default();
                                 let (info_f, pw_f, crhs_f) = poisson_sinkhorn_init_with_rhs(
-                                    &st, &mut sc_f, &y, &x, 1, allow_pure, &mut mu_f, &mut eta_f, prev_w, want_ratio, want_l1, pool,
+                                    &st, &mut sc_f, &y, &x, 1, allow_pure, None, &mut mu_f, &mut eta_f, prev_w, want_ratio, want_l1, pool,
                                 )
                                 .unwrap();
 
@@ -57239,6 +57695,7 @@ mod tests {
                             beta0: beta0.clone(),
                             use_beta0,
                             pure_feasible,
+                            skip_ylny: false,
                             offs: offs1.clone(),
                         };
                         for fuse in [false, true] {
@@ -57920,12 +58377,12 @@ mod tests {
                     let out_a = unsafe {
                         coupled_step_and_poisson_robust_task_avx2::<5, false>(
                             &ops, 0..g1, 0, &b1_6, &d_beta5, &d_gamma_r, &mut dg1_a, &x5_v, 5, &x_fe5, &[], Some((pk, 8)),
-                            &y_v, &[], &ep_v, &w_v, has_const, 1.0, 1e-12, &mut acc_avx2,
+                            &y_v, &[], &ep_v, &w_v, has_const, 1.0, 1e-12, false, &mut acc_avx2,
                         )
                     };
                     let out_s = coupled_step_and_poisson_robust_task_inner::<5, false, false, false>(
                         &ops, 0..g1, 0, &b1_6, &d_beta5, &d_gamma_r, &mut dg1_s, &x5_v, 5, &x_fe5, &[], Some((pk, 8)),
-                        &y_v, &[], &ep_v, &w_v, has_const, 1.0, 1e-12, &mut acc_scal,
+                        &y_v, &[], &ep_v, &w_v, has_const, 1.0, 1e-12, false, &mut acc_scal,
                     );
                     assert!((out_a.0 - out_s.0).abs() <= 1e-10 * out_s.0.abs().max(1.0), "rob k5 dev mismatch");
                     for i in 0..acc_len {
@@ -58338,6 +58795,7 @@ mod tests {
                     beta0: vec![0.25f64],
                     use_beta0: true,
                     pure_feasible: true,
+                    skip_ylny: false,
                     offs: offs1.clone(),
                 };
                 let (mut mu_r, mut et_r, mut b1_r, mut n1_r, mut in1_r) =
@@ -58610,7 +59068,7 @@ mod tests {
 
             let mut mu1 = vec![0.0f64; n];
             let mut eta1 = vec![0.0f64; n];
-            let info1 = with_pool(1, |pool| ops.poisson_sinkhorn_init(&y, &x_rows, k, true, &mut mu1, &mut eta1, pool).unwrap()).unwrap();
+            let info1 = with_pool(1, |pool| ops.poisson_sinkhorn_init(&y, &x_rows, k, true, None, &mut mu1, &mut eta1, pool).unwrap()).unwrap();
             assert!(info1.fit_valid, "k={k}: expected pure_feasible fit_valid=true");
             assert_eq!(info1.beta0.len(), k);
             let tol = if k == 1 { 0.10 } else { 0.05 };
@@ -58627,7 +59085,7 @@ mod tests {
             for nt in [4usize, 8usize] {
                 let mut mu_t = vec![0.0f64; n];
                 let mut eta_t = vec![0.0f64; n];
-                let info_t = with_pool(nt, |pool| ops.poisson_sinkhorn_init(&y, &x_rows, k, true, &mut mu_t, &mut eta_t, pool).unwrap()).unwrap();
+                let info_t = with_pool(nt, |pool| ops.poisson_sinkhorn_init(&y, &x_rows, k, true, None, &mut mu_t, &mut eta_t, pool).unwrap()).unwrap();
                 assert_eq!(info_t.fit_valid, info1.fit_valid);
                 assert_eq!(info_t.dev0_sum.to_bits(), info1.dev0_sum.to_bits(), "k={k} T={nt} dev0 mismatch");
                 assert_eq!(
@@ -58664,7 +59122,7 @@ mod tests {
         }
         let mut mu_h = vec![0.0f64; n];
         let mut eta_h = vec![0.0f64; n];
-        let info_h = with_pool(1, |pool| ops.poisson_sinkhorn_init(&y_hi, &x_hi, 2, true, &mut mu_h, &mut eta_h, pool).unwrap()).unwrap();
+        let info_h = with_pool(1, |pool| ops.poisson_sinkhorn_init(&y_hi, &x_hi, 2, true, None, &mut mu_h, &mut eta_h, pool).unwrap()).unwrap();
         assert!(info_h.fit_valid);
         let dev_hi = 2.0 * (info_h.dev0_sum + info_h.const_lny);
         assert!(dev_hi < 250.0, "correlated rho=0.90 k=2 Sinkhorn deviance too high: {dev_hi}");
@@ -58680,7 +59138,7 @@ mod tests {
         }
         let mut mu_c = vec![0.0f64; n];
         let mut eta_c = vec![0.0f64; n];
-        let info_c = with_pool(1, |pool| ops.poisson_sinkhorn_init(&y_col, &x_col, 2, true, &mut mu_c, &mut eta_c, pool).unwrap()).unwrap();
+        let info_c = with_pool(1, |pool| ops.poisson_sinkhorn_init(&y_col, &x_col, 2, true, None, &mut mu_c, &mut eta_c, pool).unwrap()).unwrap();
         assert!(mu_c.iter().all(|v| v.is_finite() && *v > 0.0));
         assert!(eta_c.iter().all(|v| v.is_finite()));
         assert!(info_c.beta0.iter().all(|v| v.is_finite()));
@@ -58756,7 +59214,7 @@ mod tests {
                         n_rob, y_r.as_ptr(), x_r.as_ptr(),
                         if use_mu { mo_r.as_ptr() } else { std::ptr::null() },
                         eo_r.as_ptr(), es_r.as_ptr(), ms_r.as_ptr(), fx_r.as_ptr(),
-                        has_const, mu_min, mu_min_ln, sd_y, ln_sd, lg_table,
+                        has_const, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, false,
                         &mut a0, &mut a1, &mut a2, &mut a3, &mut a4,
                         &mut a5, &mut a6, &mut a7, &mut a8, &mut a9, &mut a10,
                     );
@@ -59428,6 +59886,182 @@ mod tests {
                 }
             })
             .unwrap();
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn p163b_pq192_r8_rot_and_pre_lg_exact_parity() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let mut rng = SplitMix64::new(0x163b_cafe_u64);
+
+        // 1. `apply_all_parts_nb2_r12_pq192_avx2` and `apply_all_parts_nb2_r8_pq128_avx2` (rotating ptrs)
+        // exact bitwise parity vs `apply_nb2_r{8,12}_id10_u16_avx2` and `T=1` vs `T=4`.
+        let (g1, g2) = (640usize, 128usize);
+        let n = g1 * 10;
+        let mut f0 = Vec::with_capacity(n);
+        let mut f1 = Vec::with_capacity(n);
+        let mut f2 = Vec::with_capacity(n);
+        for s in 0..g1 {
+            for j in 0..10 {
+                f0.push(s as u32);
+                f1.push(j as u32);
+                f2.push(((s * 17 + j * 31 + (rng.next_u64() as usize)) % g2) as u32);
+            }
+        }
+        let mut next_f = || -> f64 { (((rng.next_u64() % 2001) as f64) - 1000.0) * 1e-3 };
+        let terms = vec![
+            Term { factors: vec![0], codes: f0.into(), g: g1, intercept: true, slopes: vec![], slope_vars: vec![], save: false },
+            Term { factors: vec![1], codes: f1.into(), g: 10, intercept: true, slopes: vec![], slope_vars: vec![], save: false },
+            Term { factors: vec![2], codes: f2.into(), g: g2, intercept: true, slopes: vec![], slope_vars: vec![], save: false },
+        ];
+        with_pool(4, |pool4| {
+            let st = crate::structure::build(&terms, n, 16, pool4).unwrap();
+            let _ = st.force_packed_nb2(pool4).expect("force_packed_nb2");
+            assert!(st.all_id10_nb2());
+            let c1_sl = st.force_c1_id10_u16(pool4).expect("c1_u16");
+            let ws = unit_weight_state_and_pack(&st, pool4).unwrap();
+            let ops = Ops { st: &st, ws: &ws };
+            let m = st.m;
+            let tb: Vec<u32> = vec![0, 113, 307, 521, g1 as u32];
+            for &r in &[8usize, 12usize] {
+                let p_vec: Vec<f64> = (0..m * r).map(|_| next_f()).collect();
+                let mut y_ref = vec![0.0f64; m * r];
+                let mut y_pq = vec![0.0f64; m * r];
+                for t in 0..tb.len() - 1 {
+                    let mut p0_c = Align32([0.0f64; 10 * 12]);
+                    let mut acc0_loc = Align32([0.0f64; 10 * 12]);
+                    let mut acc1_t = vec![0.0f64; g2 * r];
+                    for c0 in 0..10 {
+                        for col in 0..r {
+                            p0_c.0[c0 * r + col] = p_vec[c0 * r + col];
+                        }
+                    }
+                    for col in 0..r {
+                        let mean: f64 = (0..10).map(|c0| p0_c.0[c0 * r + col]).sum::<f64>() * 0.1;
+                        for c0 in 0..10 {
+                            p0_c.0[c0 * r + col] -= mean;
+                        }
+                    }
+                    unsafe {
+                        if r == 8 {
+                            apply_nb2_r8_id10_u16_avx2::<true>(
+                                tb[t] as usize, tb[t + 1] as usize, c1_sl.as_ptr(), c1_sl.len(),
+                                p0_c.0.as_ptr(), p_vec.as_ptr().add(10 * r), acc1_t.as_mut_ptr(), acc0_loc.0.as_mut_ptr(),
+                            );
+                        } else {
+                            apply_nb2_r12_id10_u16_avx2::<true>(
+                                tb[t] as usize, tb[t + 1] as usize, c1_sl.as_ptr(), c1_sl.len(),
+                                p0_c.0.as_ptr(), p_vec.as_ptr().add(10 * r), acc1_t.as_mut_ptr(), acc0_loc.0.as_mut_ptr(),
+                            );
+                        }
+                    }
+                    for i in 0..10 * r {
+                        y_ref[i] += acc0_loc.0[i];
+                    }
+                    for i in 0..g2 * r {
+                        y_ref[10 * r + i] += acc1_t[i];
+                    }
+                }
+                for pf in [false, true] {
+                    y_pq.fill(0.0);
+                    unsafe {
+                        match (r, pf) {
+                            (8, true) => apply_all_parts_nb2_r8_pq128_avx2::<true>(&ops, c1_sl, &tb, &p_vec, &mut y_pq),
+                            (8, false) => apply_all_parts_nb2_r8_pq128_avx2::<false>(&ops, c1_sl, &tb, &p_vec, &mut y_pq),
+                            (12, true) => apply_all_parts_nb2_r12_pq192_avx2::<true>(&ops, c1_sl, &tb, &p_vec, &mut y_pq),
+                            (12, false) => apply_all_parts_nb2_r12_pq192_avx2::<false>(&ops, c1_sl, &tb, &p_vec, &mut y_pq),
+                            _ => unreachable!(),
+                        }
+                    }
+                    assert!(
+                        y_pq.iter().zip(&y_ref).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "r={r} pf={pf}: pq kernel not bit-identical to u16 reference"
+                    );
+                }
+            }
+        }).unwrap();
+
+        // 2. coupled_poisson_robust_k1_avx2 with skip_lg=true + precomputed sum_lg vs skip_lg=false.
+        let n_rob = 263usize;
+        let sd_y = 11.75f64;
+        let ln_sd = sd_y.ln();
+        let mu_min = 1e-12f64;
+        let mu_min_ln = mu_min.ln();
+        let lg_table = crate::glm::family::ln_gamma_plus1_table();
+        let pair_tbl = crate::glm::family::poisson_ylny_lg_pair_table();
+        let mut y_r = vec![0.0f64; n_rob];
+        let mut x_r = vec![0.0f64; n_rob];
+        let mut mo_r = vec![0.0f64; n_rob];
+        let mut eo_r = vec![0.0f64; n_rob];
+        let mut es_r = vec![0.0f64; n_rob];
+        let mut ms_r = vec![0.0f64; n_rob];
+        let mut fx_r = vec![0.0f64; n_rob];
+        let mut pre_slg = 0.0f64;
+        for i in 0..n_rob {
+            let yc = if i % 3 == 0 {
+                0.0
+            } else if i % 41 == 1 {
+                5123.0
+            } else if i % 29 == 2 {
+                17.25
+            } else {
+                ((i * 19) % 4096) as f64
+            };
+            pre_slg += if yc == 0.0 {
+                0.0
+            } else if yc <= 4095.0 && yc.fract() == 0.0 {
+                pair_tbl[yc as usize].1
+            } else {
+                crate::glm::family::ln_gamma_plus1(yc)
+            };
+            y_r[i] = yc / sd_y;
+            x_r[i] = next_f();
+            mo_r[i] = 0.1 + ((i % 17) as f64) * 0.15;
+            eo_r[i] = mo_r[i].ln();
+            es_r[i] = eo_r[i] + next_f() * 1e-3;
+            ms_r[i] = es_r[i].exp();
+            fx_r[i] = x_r[i] * 0.35;
+        }
+        for use_mu in [true, false] {
+            for has_const in [true, false] {
+                let (mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, mut r8, mut r9, mut r10) =
+                    (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7, mut s8, mut s9, mut s10) =
+                    (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                unsafe {
+                    coupled_poisson_robust_k1_avx2(
+                        n_rob, y_r.as_ptr(), x_r.as_ptr(),
+                        if use_mu { mo_r.as_ptr() } else { std::ptr::null() },
+                        eo_r.as_ptr(), es_r.as_ptr(), ms_r.as_ptr(), fx_r.as_ptr(),
+                        has_const, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, false,
+                        &mut r0, &mut r1, &mut r2, &mut r3, &mut r4,
+                        &mut r5, &mut r6, &mut r7, &mut r8, &mut r9, &mut r10,
+                    );
+                    coupled_poisson_robust_k1_avx2(
+                        n_rob, y_r.as_ptr(), x_r.as_ptr(),
+                        if use_mu { mo_r.as_ptr() } else { std::ptr::null() },
+                        eo_r.as_ptr(), es_r.as_ptr(), ms_r.as_ptr(), fx_r.as_ptr(),
+                        has_const, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, true,
+                        &mut s0, &mut s1, &mut s2, &mut s3, &mut s4,
+                        &mut s5, &mut s6, &mut s7, &mut s8, &mut s9, &mut s10,
+                    );
+                }
+                let ref_a = [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10];
+                let skip_a = [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10];
+                assert_eq!(skip_a[10], 0.0, "skip_lg must leave sum_lg untouched");
+                for c in 0..9 {
+                    let rel = (skip_a[c] - ref_a[c]).abs() / ref_a[c].abs().max(1.0);
+                    assert!(rel <= 1e-13, "use_mu={use_mu} has_const={has_const} c={c} skip={} ref={} rel={rel:e}", skip_a[c], ref_a[c]);
+                }
+                let ll_skip = skip_a[9] - pre_slg;
+                let rel_ll = (ll_skip - ref_a[9]).abs() / ref_a[9].abs().max(1.0);
+                assert!(rel_ll <= 1e-13, "use_mu={use_mu} has_const={has_const} ll_skip={ll_skip} ref={} rel={rel_ll:e}", ref_a[9]);
+                let rel_slg = (pre_slg - ref_a[10]).abs() / ref_a[10].abs().max(1.0);
+                assert!(rel_slg <= 1e-13, "pre_slg={pre_slg} ref={} rel={rel_slg:e}", ref_a[10]);
+            }
         }
     }
 }

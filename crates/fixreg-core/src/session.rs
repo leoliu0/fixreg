@@ -319,7 +319,7 @@ impl Session {
         let cluster_dims = cluster_dims.as_slice();
         let term_factors: Vec<&[usize]> = absorb.iter().map(|t| t.factors.as_slice()).collect();
         let term_sorted: Vec<bool> = absorb.iter().map(|t| t.factors.len() == 1 && factor_sorted[t.factors[0]]).collect();
-        let term_pass1: Vec<Option<sample::Pass1State>> = absorb
+        let mut term_pass1: Vec<Option<sample::Pass1State>> = absorb
             .iter()
             .map(|t| if t.factors.len() == 1 { factor_pass1[t.factors[0]].take() } else { None })
             .collect();
@@ -345,7 +345,8 @@ impl Session {
         } else {
             None
         };
-        let (counts, alive_opt, term_levels_intact) = sample::drop_singletons_preencoded(&tc, &term_sorted, &term_pass1, n, fw, sep, drop_singletons, pool);
+        let (counts, alive_opt, term_levels_intact) =
+            sample::drop_singletons_preencoded(&tc, &term_sorted, &mut term_pass1, n, fw, sep, drop_singletons, pool);
         crate::solve::log_phase(ctx, &mut t, "singletons");
         let (dropped, alive) = match alive_opt {
             Some(a) => (true, a),

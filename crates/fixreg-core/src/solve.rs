@@ -4721,6 +4721,7 @@ impl FeSolver {
         has_const: bool,
         sd_y: f64,
         mu_min: f64,
+        pre_sum_lg: Option<f64>,
         pool: &Pool,
         ctx: &Ctx,
     ) -> (crate::operator::CoupledStepOut, crate::operator::PoissonRobustRaw) {
@@ -4742,6 +4743,7 @@ impl FeSolver {
             has_const,
             sd_y,
             mu_min,
+            pre_sum_lg,
             pool,
         );
         log_phase(ctx, &mut t, "step_update+robust");
@@ -5288,11 +5290,12 @@ impl FeSolver {
         x_rows: &[f64],
         k: usize,
         allow_pure: bool,
+        pre_const_lny: Option<f64>,
         mu_out: &mut [f64],
         eta_out: &mut [f64],
         pool: &Pool,
     ) -> Result<crate::operator::SinkhornInitInfo, RfError> {
-        Ops { st: &self.st, ws: &self.ws }.poisson_sinkhorn_init(y, x_rows, k, allow_pure, mu_out, eta_out, pool)
+        Ops { st: &self.st, ws: &self.ws }.poisson_sinkhorn_init(y, x_rows, k, allow_pure, pre_const_lny, mu_out, eta_out, pool)
     }
 
     pub(crate) fn poisson_sinkhorn_init_with_rhs(
@@ -5301,6 +5304,7 @@ impl FeSolver {
         x_rows: &[f64],
         k: usize,
         allow_pure: bool,
+        pre_const_lny: Option<f64>,
         mu_out: &mut [f64],
         eta_out: &mut [f64],
         pool: &Pool,
@@ -5314,6 +5318,7 @@ impl FeSolver {
             x_rows,
             k,
             allow_pure,
+            pre_const_lny,
             mu_out,
             eta_out,
             self.ws.w_rows.as_deref(),

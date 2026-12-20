@@ -880,6 +880,28 @@ pub(crate) fn ln_gamma_plus1_table() -> &'static [f64] {
     TABLE.get_or_init(|| (0..LIMIT).map(|i| ln_gamma(i as f64 + 1.0)).collect())
 }
 
+/// Precomputed interleaved `(i * ln(i), ln_gamma(i + 1.0))` table for integers `0 <= i < 4096`
+/// (with `(0.0, 0.0)` at `i = 0, 1`), used by fused GLM split+scale kernels to precompute both
+/// Poisson deviance `const_lny` and log-likelihood `sum_lg` in one pass over unscaled `y`.
+#[inline]
+pub fn poisson_ylny_lg_pair_table() -> &'static [(f64, f64); 4096] {
+    static TABLE: OnceLock<Box<[(f64, f64); 4096]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let lg = ln_gamma_plus1_table();
+        let mut v = Vec::with_capacity(4096);
+        for (i, &lgi) in lg.iter().enumerate() {
+            let ylny = if i >= 2 {
+                let fi = i as f64;
+                fi * fi.ln()
+            } else {
+                0.0
+            };
+            v.push((ylny, lgi));
+        }
+        v.into_boxed_slice().try_into().expect("4096 entries")
+    })
+}
+
 /// Cold fallback for [`ln_gamma_plus1_with_table`] (large integers via Stirling or general `ln_gamma`).
 #[cold]
 #[inline(never)]
@@ -909,7 +931,7 @@ pub(crate) fn ln_gamma_plus1_with_table(y: f64, table: &[f64]) -> f64 {
 /// (with rounding tolerance for `sd_y`-rescaled integers) and Stirling asymptotic expansion
 /// above 4095 (`<= 1e-15` relative error).
 #[inline]
-pub(crate) fn ln_gamma_plus1(y: f64) -> f64 {
+pub fn ln_gamma_plus1(y: f64) -> f64 {
     ln_gamma_plus1_with_table(y, ln_gamma_plus1_table())
 }
 

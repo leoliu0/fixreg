@@ -3600,6 +3600,8 @@ mod tests {
             sd_x: vec![1.0; k],
             off: None,
             tw: None,
+            pre_const_lny: None,
+            pre_sum_lg: None,
         };
         (terms, d)
     }
@@ -3624,6 +3626,8 @@ mod tests {
             sd_x: d.sd_x.clone(),
             off: None,
             tw: None,
+            pre_const_lny: None,
+            pre_sum_lg: None,
         }
     }
 
@@ -3846,7 +3850,7 @@ mod tests {
                 }
             }
             let terms = vec![mk_term(f1, g1), mk_term(f2, ks), mk_term(f3, nl)];
-            let d = GlmData { y, x, tw: None, off: None, n, k, cols: (0..k).collect(), sd_x: vec![1.0; k], family: Family::Poisson };
+            let d = GlmData { y, x, tw: None, off: None, n, k, cols: (0..k).collect(), sd_x: vec![1.0; k], family: Family::Poisson, pre_const_lny: None, pre_sum_lg: None };
             for threads in [1usize, 4usize] {
                 crate::par::with_pool(threads, |pool| {
                     let ctx = Ctx::quiet(threads);
@@ -3898,6 +3902,8 @@ mod tests {
                 cols: (0..k).collect(),
                 sd_x: vec![1.0; k],
                 family: Family::Poisson,
+                pre_const_lny: None,
+                pre_sum_lg: None,
             };
             crate::par::with_pool(1, |pool| {
                 let ctx = Ctx::quiet(1);
@@ -3994,6 +4000,8 @@ mod tests {
                 cols: vec![0],
                 sd_x: vec![1.0],
                 family: Family::Poisson,
+                pre_const_lny: None,
+                pre_sum_lg: None,
             };
             for threads in [1usize, 4usize] {
                 crate::par::with_pool(threads, |pool| {

@@ -276,7 +276,7 @@ pub fn glm_direct(a: &Args) -> Result<(), RfError> {
                 }
                 let has_const = !(spec.noconstant && absorb_empty);
                 let scale_y = family == Family::Poisson && session.has_intercept() && has_const;
-                let (y, x, sums, bad_finite, neg_y, prescaled) = io::compact_split_glm_in_pool(
+                let (y, x, sums, bad_finite, neg_y, prescaled, pre_ylny_lg) = io::compact_split_glm_in_pool(
                     &session,
                     model,
                     nmodel,
@@ -289,7 +289,7 @@ pub fn glm_direct(a: &Args) -> Result<(), RfError> {
                     pool,
                 )?;
                 ph.mark(&format!("glm: read {} x {}", session.n(), lay.ncols()));
-                let res = session.glm_in_pool_presplit(y, x, sums, bad_finite, neg_y, prescaled, &lay, None, &spec, &g, ctx, pool)?;
+                let res = session.glm_in_pool_presplit(y, x, sums, bad_finite, neg_y, prescaled, pre_ylny_lg, &lay, None, &spec, &g, ctx, pool)?;
                 ph.mark("glm: estimate");
                 Ok((obs, n, dropped, Some(res), session, neg_y_kept, prep_s, prep_f))
             })??;

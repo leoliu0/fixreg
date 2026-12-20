@@ -246,7 +246,7 @@ pub(crate) fn solve_poisson(
     let mut mu_cand = PooledF64::uninit(n)?;
     let (mut lny, mut const_lny, mut pending_next, init_fv, init_beta0, init_dev0) = if no_tw {
         if init_simple.is_some() && d.off.is_none() && fe.can_sinkhorn_init_with_rhs(k) {
-            let (info, mut pw, crhs) = fe.poisson_sinkhorn_init_with_rhs(&d.y, &d.x, k, !c.want_coefs, mu, eta, pool)?;
+            let (info, mut pw, crhs) = fe.poisson_sinkhorn_init_with_rhs(&d.y, &d.x, k, !c.want_coefs, d.pre_const_lny, mu, eta, pool)?;
             pw.w_rows = std::mem::take(mu);
             let d0 = if info.fit_valid && info.dev0_sum.is_finite() {
                 let d0_raw = info.dev0_sum + info.const_lny;
@@ -260,7 +260,7 @@ pub(crate) fn solve_poisson(
             };
             (Vec::new(), info.const_lny, Some((pw, crhs)), info.fit_valid, info.beta0, d0)
         } else if init_simple.is_some() && d.off.is_none() && fe.can_sinkhorn_init() {
-            let info = fe.poisson_sinkhorn_init(&d.y, &d.x, k, !c.want_coefs, mu, eta, pool)?;
+            let info = fe.poisson_sinkhorn_init(&d.y, &d.x, k, !c.want_coefs, d.pre_const_lny, mu, eta, pool)?;
             let d0 = if info.fit_valid && info.dev0_sum.is_finite() {
                 let d0_raw = info.dev0_sum + info.const_lny;
                 if d0_raw.is_finite() && info.const_lny.abs() <= 1e6 * d0_raw.abs().max(1.0) {
@@ -572,6 +572,7 @@ pub(crate) fn solve_poisson(
                 c.has_const,
                 c.sd_y,
                 family::MU_MIN,
+                d.pre_sum_lg,
                 pool,
                 ctx,
             );
@@ -1480,6 +1481,8 @@ mod tests {
             sd_x: vec![1.0; k],
             off: None,
             tw: None,
+            pre_const_lny: None,
+            pre_sum_lg: None,
         };
         (terms, d)
     }

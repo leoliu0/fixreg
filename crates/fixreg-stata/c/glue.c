@@ -1089,7 +1089,7 @@ static RF_NOINLINE __attribute__((target("avx512f,avx512dq,avx512vl,avx2,popcnt"
 }
 
 #define RF_DEFINE_FUSED_LEAF_AVX2(NAME, NF, NB, SEP) \
-static RF_NOINLINE __attribute__((target("avx2,popcnt"))) int NAME##_avx2( \
+static RF_NOINLINE __attribute__((target("avx2,fma,popcnt"))) int NAME##_avx2( \
     ST_IIIDp vdata, ST_double mv, int o1, int o2, int drop_singletons, \
     int fv0, double fb0, uint32_t *fu0, rf_m1_state *st0, \
     rf_m2_state *m2s, const int *bv_in, double *block, uint8_t *y_flags_out, \
@@ -1099,12 +1099,15 @@ static RF_NOINLINE __attribute__((target("avx2,popcnt"))) int NAME##_avx2( \
     for (int j = 0; j < (NB); j++) bv[j] = bv_in[j]; \
     RF_ALIGN32 double bf[4][64]; \
     RF_ALIGN32 double bmod[64 * 16]; \
+    RF_ALIGN32 uint32_t b0[64]; \
+    RF_ALIGN32 uint32_t bm[64]; \
     const int use_nt = (((NB) >= 4) && (((long long)o2 - (long long)o1 + 1LL) * (long long)(NB) >= 400000LL)) \
         || (((NB) == 2) && (((long long)o2 - (long long)o1 + 1LL) * (long long)(NB) >= 1000000LL)); \
     const __m256d vmv = _mm256_set1_pd(mv); \
     const __m256d vzero = _mm256_setzero_pd(); \
     const __m256d vfb0 = _mm256_set1_pd(fb0); \
     const __m256d vmax_i32 = _mm256_set1_pd(2147483647.0); \
+    const __m256d vall1 = _mm256_castsi256_pd(_mm256_set1_epi32(-1)); \
     int sums_ok = (SEP) && ((NB) == 2) && (sums4_out != NULL); \
     size_t sums_blk = 0; (void)sums_blk; \
     __m256d vsy = vzero, vsy2 = vzero, vsx = vzero, vsx2 = vzero; \
@@ -1137,8 +1140,53 @@ static RF_NOINLINE __attribute__((target("avx2,popcnt"))) int NAME##_avx2( \
             return rf_find_vdata_error(vdata, o_base, nb, fv0, NF, m2s, bv, NB, SEP); \
         } \
         int any_miss = 0; \
-        { \
-            __m256d macc = _mm256_setzero_pd(); \
+        uint8_t ynz[64]; \
+        uint64_t ynz_bits = 0ULL; \
+        (void)ynz_bits; \
+        if (RF_LIKELY((SEP) && ((NB) == 2) && (nb == 64))) { \
+            __m256d macc = vzero; \
+            for (int k = 0; k < 64; k += 4) { \
+                for (int f = 0; f < (NF); f++) { \
+                    __m256d v = _mm256_load_pd(&bf[f][k]); \
+                    macc = _mm256_or_pd(macc, _mm256_cmp_pd(v, vmv, _CMP_GE_OQ)); \
+                } \
+            } \
+            any_miss = (_mm256_movemask_pd(macc) != 0); \
+            if (RF_LIKELY(!any_miss)) { \
+                __m256d vsy_s = vsy, vsy2_s = vsy2, vsx_s = vsx, vsx2_s = vsx2; \
+                __m256d macc_mod = vzero; \
+                __m256d neg_acc = vzero; \
+                for (int k = 0; k < 64; k += 4) { \
+                    __m256d v0 = _mm256_loadu_pd(work_base + (size_t)k * 2U); \
+                    __m256d v1 = _mm256_loadu_pd(work_base + (size_t)k * 2U + 4U); \
+                    macc_mod = _mm256_or_pd(macc_mod, _mm256_or_pd(_mm256_cmp_pd(v0, vmv, _CMP_GE_OQ), _mm256_cmp_pd(v1, vmv, _CMP_GE_OQ))); \
+                    __m256d vy = _mm256_permute4x64_pd(_mm256_unpacklo_pd(v0, v1), 0xD8); \
+                    if (sums_ok) { \
+                        __m256d vx = _mm256_unpackhi_pd(v0, v1); \
+                        vsy = _mm256_add_pd(vsy, vy); \
+                        vsy2 = _mm256_fmadd_pd(vy, vy, vsy2); \
+                        vsx = _mm256_add_pd(vsx, vx); \
+                        vsx2 = _mm256_fmadd_pd(vx, vx, vsx2); \
+                    } \
+                    neg_acc = _mm256_or_pd(neg_acc, _mm256_cmp_pd(vy, vzero, _CMP_LT_OQ)); \
+                    uint32_t nz_m = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(vy, vzero, _CMP_NEQ_OQ)); \
+                    uint32_t nz_b = rf_mask4_to_bytes(nz_m); \
+                    memcpy(ynz + k, &nz_b, 4); \
+                    memcpy(y_flags_out + c + k, &nz_b, 4); \
+                    ynz_bits |= ((uint64_t)nz_m) << k; \
+                } \
+                if (RF_UNLIKELY(_mm256_movemask_pd(macc_mod) != 0)) { \
+                    vsy = vsy_s; vsy2 = vsy2_s; vsx = vsx_s; vsx2 = vsx2_s; \
+                    any_miss = 1; \
+                } else if (RF_UNLIKELY(_mm256_movemask_pd(neg_acc) != 0)) { \
+                    any_neg = 1; \
+                    for (int k = 0; k < 64; k++) { \
+                        if (work_base[(size_t)k * 2U] < 0.0) y_flags_out[c + k] = 2; \
+                    } \
+                } \
+            } \
+        } else { \
+            __m256d macc = vzero; \
             int k = 0; \
             for (; k + 4 <= nb; k += 4) { \
                 for (int f = 0; f < (NF); f++) { \
@@ -1178,10 +1226,7 @@ static RF_NOINLINE __attribute__((target("avx2,popcnt"))) int NAME##_avx2( \
             o_base += nb; \
             continue; \
         } \
-        uint8_t ynz[64]; \
-        uint64_t ynz_bits = 0ULL; \
-        (void)ynz_bits; \
-        if (SEP) { \
+        if ((SEP) && !((NB) == 2 && (nb == 64))) { \
             if ((NB) == 2) { \
                 int k = 0; \
                 for (; k + 4 <= nb; k += 4) { \
@@ -1189,11 +1234,11 @@ static RF_NOINLINE __attribute__((target("avx2,popcnt"))) int NAME##_avx2( \
                     __m256d v1 = _mm256_loadu_pd(work_base + (size_t)k * 2U + 4U); \
                     __m256d vy = _mm256_permute4x64_pd(_mm256_unpacklo_pd(v0, v1), 0xD8); \
                     if (sums_ok) { \
-                        __m256d vx = _mm256_permute4x64_pd(_mm256_unpackhi_pd(v0, v1), 0xD8); \
+                        __m256d vx = _mm256_unpackhi_pd(v0, v1); \
                         vsy = _mm256_add_pd(vsy, vy); \
-                        vsy2 = _mm256_add_pd(vsy2, _mm256_mul_pd(vy, vy)); \
+                        vsy2 = _mm256_fmadd_pd(vy, vy, vsy2); \
                         vsx = _mm256_add_pd(vsx, vx); \
-                        vsx2 = _mm256_add_pd(vsx2, _mm256_mul_pd(vx, vx)); \
+                        vsx2 = _mm256_fmadd_pd(vx, vx, vsx2); \
                     } \
                     uint32_t nz_m = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(vy, vzero, _CMP_NEQ_OQ)); \
                     uint32_t neg_m = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(vy, vzero, _CMP_LT_OQ)); \
@@ -1231,7 +1276,37 @@ static RF_NOINLINE __attribute__((target("avx2,popcnt"))) int NAME##_avx2( \
             } \
         } \
         if (use_nt) rf_stream_copy_f64(row_base, bmod, nb * (NB)); \
-        { \
+        if (RF_LIKELY(nb == 64)) { \
+            __m256d ok_all = vall1; \
+            for (int k = 0; k < 64; k += 4) { \
+                __m256d v = _mm256_load_pd(&bf[0][k]); \
+                __m256d d = _mm256_sub_pd(v, vfb0); \
+                __m256d ok = _mm256_and_pd(_mm256_cmp_pd(d, vzero, _CMP_GE_OQ), _mm256_cmp_pd(d, vmax_i32, _CMP_LT_OQ)); \
+                __m128i ci = _mm256_cvttpd_epi32(d); \
+                ok = _mm256_and_pd(ok, _mm256_cmp_pd(d, _mm256_cvtepi32_pd(ci), _CMP_EQ_OQ)); \
+                ok_all = _mm256_and_pd(ok_all, ok); \
+                _mm_store_si128((__m128i *)(b0 + k), ci); \
+                _mm_storeu_si128((__m128i *)(fu0 + c + k), ci); \
+            } \
+            if (RF_LIKELY(_mm256_movemask_pd(ok_all) == 0xF)) { \
+                for (int k = 0; k < 64; k += 4) { \
+                    __m128i ci = _mm_load_si128((const __m128i *)(b0 + k)); \
+                    if (RF_LIKELY(st.hc && st.cc <= 2147483647ULL && _mm_movemask_epi8(_mm_cmpeq_epi32(ci, _mm_set1_epi32((int)st.cc))) == 0xFFFF)) { \
+                        st.cn += 4ULL; \
+                        if (SEP) st.cp += (uint64_t)__builtin_popcount((unsigned)((ynz_bits >> k) & 0xFU)); \
+                    } else { \
+                        rf_m1_update_code(b0[k], SEP, drop_singletons, (SEP) ? ynz[k] : 0, &st, &fault); \
+                        rf_m1_update_code(b0[k + 1], SEP, drop_singletons, (SEP) ? ynz[k + 1] : 0, &st, &fault); \
+                        rf_m1_update_code(b0[k + 2], SEP, drop_singletons, (SEP) ? ynz[k + 2] : 0, &st, &fault); \
+                        rf_m1_update_code(b0[k + 3], SEP, drop_singletons, (SEP) ? ynz[k + 3] : 0, &st, &fault); \
+                    } \
+                } \
+            } else { \
+                for (int k = 0; k < 64; k++) { \
+                    rf_m1_scalar_val(bf[0][k], fb0, SEP, drop_singletons, (SEP) ? ynz[k] : 0, &fu0[c + k], &st, &fault); \
+                } \
+            } \
+        } else { \
             int k = 0; \
             for (; k + 4 <= nb; k += 4) { \
                 __m256d v = _mm256_load_pd(&bf[0][k]); \
@@ -1274,34 +1349,123 @@ static RF_NOINLINE __attribute__((target("avx2,popcnt"))) int NAME##_avx2( \
             const uint64_t fbit = 2ULL << j; \
             __m128i vmin = (j == 0) ? vmin1 : ((j == 1) ? vmin2 : vmin3); \
             __m128i vmax = (j == 0) ? vmax1 : ((j == 1) ? vmax2 : vmax3); \
-            int fast_ok = 1; \
-            int k = 0; \
-            for (; k + 4 <= nb; k += 4) { \
-                __m256d v = _mm256_load_pd(&bf[1 + j][k]); \
-                __m256d d = _mm256_sub_pd(v, vfb); \
-                __m256d ok = _mm256_and_pd(_mm256_cmp_pd(d, vzero, _CMP_GE_OQ), _mm256_cmp_pd(d, vcap, _CMP_LT_OQ)); \
-                __m128i ci = _mm256_cvttpd_epi32(d); \
-                ok = _mm256_and_pd(ok, _mm256_cmp_pd(d, _mm256_cvtepi32_pd(ci), _CMP_EQ_OQ)); \
-                if (RF_LIKELY(_mm256_movemask_pd(ok) == 0xF)) { \
+            if (RF_LIKELY(nb == 64)) { \
+                __m128i vmin_s = vmin, vmax_s = vmax; \
+                __m256d ok_all = vall1; \
+                for (int k = 0; k < 64; k += 4) { \
+                    __m256d v = _mm256_load_pd(&bf[1 + j][k]); \
+                    __m256d d = _mm256_sub_pd(v, vfb); \
+                    __m256d ok = _mm256_and_pd(_mm256_cmp_pd(d, vzero, _CMP_GE_OQ), _mm256_cmp_pd(d, vcap, _CMP_LT_OQ)); \
+                    __m128i ci = _mm256_cvttpd_epi32(d); \
+                    ok = _mm256_and_pd(ok, _mm256_cmp_pd(d, _mm256_cvtepi32_pd(ci), _CMP_EQ_OQ)); \
+                    ok_all = _mm256_and_pd(ok_all, ok); \
+                    _mm_store_si128((__m128i *)(bm + k), ci); \
                     _mm_storeu_si128((__m128i *)(fu + c + k), ci); \
                     vmin = _mm_min_epu32(vmin, ci); \
                     vmax = _mm_max_epu32(vmax, ci); \
-                    if (RF_UNLIKELY(!fast_ok)) { \
-                        for (int t = 0; t < 4; t++) { \
-                            uint32_t idx = fu[c + k + t]; \
-                            dcnt[idx]++; \
-                            if (SEP) dpos[idx] += ynz[k + t]; \
-                        } \
-                    } \
-                } else { \
-                    if (fast_ok) { \
-                        for (int t = 0; t < k; t++) { \
-                            uint32_t idx = fu[c + t]; \
+                } \
+                if (RF_LIKELY(_mm256_movemask_pd(ok_all) == 0xF)) { \
+                    if (m2->capd > 65536.0) { \
+                        int t = 0; \
+                        for (; t < 48; t++) { \
+                            uint32_t pf = bm[t + 16]; \
+                            _mm_prefetch((const char *)&dcnt[pf], _MM_HINT_T0); \
+                            if (SEP) _mm_prefetch((const char *)&dpos[pf], _MM_HINT_T0); \
+                            uint32_t idx = bm[t]; \
                             dcnt[idx]++; \
                             if (SEP) dpos[idx] += ynz[t]; \
                         } \
-                        fast_ok = 0; \
+                        for (; t < 64; t++) { \
+                            uint32_t idx = bm[t]; \
+                            dcnt[idx]++; \
+                            if (SEP) dpos[idx] += ynz[t]; \
+                        } \
+                    } else { \
+                        for (int t = 0; t < 64; t += 4) { \
+                            uint32_t i0 = bm[t], i1 = bm[t + 1], i2 = bm[t + 2], i3 = bm[t + 3]; \
+                            dcnt[i0]++; dcnt[i1]++; dcnt[i2]++; dcnt[i3]++; \
+                            if (SEP) { \
+                                dpos[i0] += ynz[t]; dpos[i1] += ynz[t + 1]; \
+                                dpos[i2] += ynz[t + 2]; dpos[i3] += ynz[t + 3]; \
+                            } \
+                        } \
                     } \
+                } else { \
+                    uint32_t tmp_mn[4]; \
+                    _mm_storeu_si128((__m128i *)tmp_mn, vmin_s); \
+                    uint32_t dmn = tmp_mn[0]; \
+                    if (tmp_mn[1] < dmn) dmn = tmp_mn[1]; \
+                    if (tmp_mn[2] < dmn) dmn = tmp_mn[2]; \
+                    if (tmp_mn[3] < dmn) dmn = tmp_mn[3]; \
+                    _mm_storeu_si128((__m128i *)tmp_mn, vmax_s); \
+                    uint32_t dmx = tmp_mn[0]; \
+                    if (tmp_mn[1] > dmx) dmx = tmp_mn[1]; \
+                    if (tmp_mn[2] > dmx) dmx = tmp_mn[2]; \
+                    if (tmp_mn[3] > dmx) dmx = tmp_mn[3]; \
+                    m2->dmin = dmn; m2->dmax = dmx; \
+                    for (int k = 0; k < 64; k++) { \
+                        rf_m2_scalar_val(bf[1 + j][k], SEP, (SEP) ? ynz[k] : 0, fbit, &fu[c + k], m2, &fault); \
+                    } \
+                    vmin = _mm_set1_epi32((int)m2->dmin); \
+                    vmax = _mm_set1_epi32((int)m2->dmax); \
+                } \
+            } else { \
+                int fast_ok = 1; \
+                int k = 0; \
+                for (; k + 4 <= nb; k += 4) { \
+                    __m256d v = _mm256_load_pd(&bf[1 + j][k]); \
+                    __m256d d = _mm256_sub_pd(v, vfb); \
+                    __m256d ok = _mm256_and_pd(_mm256_cmp_pd(d, vzero, _CMP_GE_OQ), _mm256_cmp_pd(d, vcap, _CMP_LT_OQ)); \
+                    __m128i ci = _mm256_cvttpd_epi32(d); \
+                    ok = _mm256_and_pd(ok, _mm256_cmp_pd(d, _mm256_cvtepi32_pd(ci), _CMP_EQ_OQ)); \
+                    if (RF_LIKELY(_mm256_movemask_pd(ok) == 0xF)) { \
+                        _mm_storeu_si128((__m128i *)(fu + c + k), ci); \
+                        vmin = _mm_min_epu32(vmin, ci); \
+                        vmax = _mm_max_epu32(vmax, ci); \
+                        if (RF_UNLIKELY(!fast_ok)) { \
+                            for (int t = 0; t < 4; t++) { \
+                                uint32_t idx = fu[c + k + t]; \
+                                dcnt[idx]++; \
+                                if (SEP) dpos[idx] += ynz[k + t]; \
+                            } \
+                        } \
+                    } else { \
+                        if (fast_ok) { \
+                            for (int t = 0; t < k; t++) { \
+                                uint32_t idx = fu[c + t]; \
+                                dcnt[idx]++; \
+                                if (SEP) dpos[idx] += ynz[t]; \
+                            } \
+                            fast_ok = 0; \
+                        } \
+                        uint32_t tmp_mn[4]; \
+                        _mm_storeu_si128((__m128i *)tmp_mn, vmin); \
+                        uint32_t dmn = tmp_mn[0]; \
+                        if (tmp_mn[1] < dmn) dmn = tmp_mn[1]; \
+                        if (tmp_mn[2] < dmn) dmn = tmp_mn[2]; \
+                        if (tmp_mn[3] < dmn) dmn = tmp_mn[3]; \
+                        _mm_storeu_si128((__m128i *)tmp_mn, vmax); \
+                        uint32_t dmx = tmp_mn[0]; \
+                        if (tmp_mn[1] > dmx) dmx = tmp_mn[1]; \
+                        if (tmp_mn[2] > dmx) dmx = tmp_mn[2]; \
+                        if (tmp_mn[3] > dmx) dmx = tmp_mn[3]; \
+                        m2->dmin = dmn; m2->dmax = dmx; \
+                        for (int t = 0; t < 4; t++) { \
+                            rf_m2_scalar_val(bf[1 + j][k + t], SEP, (SEP) ? ynz[k + t] : 0, fbit, &fu[c + k + t], m2, &fault); \
+                        } \
+                        vmin = _mm_set1_epi32((int)m2->dmin); \
+                        vmax = _mm_set1_epi32((int)m2->dmax); \
+                    } \
+                } \
+                if (RF_LIKELY(fast_ok)) { \
+                    const uint32_t * restrict fup = fu + c; \
+                    for (int t = 0; t < k; t++) { \
+                        uint32_t idx = fup[t]; \
+                        dcnt[idx]++; \
+                        if (SEP) dpos[idx] += ynz[t]; \
+                    } \
+                } \
+                if (k < nb) { \
                     uint32_t tmp_mn[4]; \
                     _mm_storeu_si128((__m128i *)tmp_mn, vmin); \
                     uint32_t dmn = tmp_mn[0]; \
@@ -1314,56 +1478,12 @@ static RF_NOINLINE __attribute__((target("avx2,popcnt"))) int NAME##_avx2( \
                     if (tmp_mn[2] > dmx) dmx = tmp_mn[2]; \
                     if (tmp_mn[3] > dmx) dmx = tmp_mn[3]; \
                     m2->dmin = dmn; m2->dmax = dmx; \
-                    for (int t = 0; t < 4; t++) { \
-                        rf_m2_scalar_val(bf[1 + j][k + t], SEP, (SEP) ? ynz[k + t] : 0, fbit, &fu[c + k + t], m2, &fault); \
+                    for (; k < nb; k++) { \
+                        rf_m2_scalar_val(bf[1 + j][k], SEP, (SEP) ? ynz[k] : 0, fbit, &fu[c + k], m2, &fault); \
                     } \
                     vmin = _mm_set1_epi32((int)m2->dmin); \
                     vmax = _mm_set1_epi32((int)m2->dmax); \
                 } \
-            } \
-            if (RF_LIKELY(fast_ok)) { \
-                const uint32_t * restrict fup = fu + c; \
-                if (m2->capd > 4096.0) { \
-                    int t = 0; \
-                    for (; t + 16 < k; t++) { \
-                        uint32_t pf = fup[t + 16]; \
-                        _mm_prefetch((const char *)&dcnt[pf], _MM_HINT_T0); \
-                        if (SEP) _mm_prefetch((const char *)&dpos[pf], _MM_HINT_T0); \
-                        uint32_t idx = fup[t]; \
-                        dcnt[idx]++; \
-                        if (SEP) dpos[idx] += ynz[t]; \
-                    } \
-                    for (; t < k; t++) { \
-                        uint32_t idx = fup[t]; \
-                        dcnt[idx]++; \
-                        if (SEP) dpos[idx] += ynz[t]; \
-                    } \
-                } else { \
-                    for (int t = 0; t < k; t++) { \
-                        uint32_t idx = fup[t]; \
-                        dcnt[idx]++; \
-                        if (SEP) dpos[idx] += ynz[t]; \
-                    } \
-                } \
-            } \
-            if (k < nb) { \
-                uint32_t tmp_mn[4]; \
-                _mm_storeu_si128((__m128i *)tmp_mn, vmin); \
-                uint32_t dmn = tmp_mn[0]; \
-                if (tmp_mn[1] < dmn) dmn = tmp_mn[1]; \
-                if (tmp_mn[2] < dmn) dmn = tmp_mn[2]; \
-                if (tmp_mn[3] < dmn) dmn = tmp_mn[3]; \
-                _mm_storeu_si128((__m128i *)tmp_mn, vmax); \
-                uint32_t dmx = tmp_mn[0]; \
-                if (tmp_mn[1] > dmx) dmx = tmp_mn[1]; \
-                if (tmp_mn[2] > dmx) dmx = tmp_mn[2]; \
-                if (tmp_mn[3] > dmx) dmx = tmp_mn[3]; \
-                m2->dmin = dmn; m2->dmax = dmx; \
-                for (; k < nb; k++) { \
-                    rf_m2_scalar_val(bf[1 + j][k], SEP, (SEP) ? ynz[k] : 0, fbit, &fu[c + k], m2, &fault); \
-                } \
-                vmin = _mm_set1_epi32((int)m2->dmin); \
-                vmax = _mm_set1_epi32((int)m2->dmax); \
             } \
             if (j == 0) { vmin1 = vmin; vmax1 = vmax; } \
             else if (j == 1) { vmin2 = vmin; vmax2 = vmax; } \

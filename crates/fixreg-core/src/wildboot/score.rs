@@ -787,6 +787,8 @@ fn restricted_glm_fit<'b, 'obj>(
             sd_x,
             off: Some(off_new),
             tw: input.tw.map(<[f64]>::to_vec),
+            pre_const_lny: None,
+            pre_sum_lg: None,
         };
         let highest = 1e-12_f64.max((0.1 * input.glm_tol).min(input.fixef_tol));
         let cfg = IrlsCfg {
