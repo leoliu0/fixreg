@@ -1960,7 +1960,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         }
         let chi2 = wald * df_m;
         // ppmlhdfe leaves reghdfe5's e(rss) and e(rmse) of the final weighted least squares.
-        let rss = if let (Some((_, f_rss, _, _)), false) = (&fused_pr, new_drops) {
+        let mut rss = if let (Some((_, f_rss, _, _)), false) = (&fused_pr, new_drops) {
             *f_rss
         } else {
             par::sum_chunks(pool, n, CHUNK, 1, |range, acc| {
@@ -1970,6 +1970,21 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             })[0]
         };
         let used_df_r = big_n - dof.df_a as f64 - df_m - dof.df_a_nested as f64;
+        // With more parameters counted than observations (df_r < 0, an exact fit) reghdfe5's
+        // sqrt(rss / df_r) is 0 for rss == 0 and missing for any rss > 0, and rss there is rounding
+        // noise whose size depends on the exp kernel: exactly 0 with the AVX-512 kernel, ~6e-32 with
+        // the AVX2 table kernel on glm_p_hard2_keepsing (Fast absorber). An rss below the rounding
+        // floor of the working variable is taken as 0, as ppmlhdfe reports it. Runs only when df_r < 0.
+        // The weights w * cw sum to big_n, so big_n * (1 + max|eta|)^2 bounds sum(w * cw * z^2) at an
+        // exact fit (the Fast absorber's robust_stats leave `w` empty, so it is not read here).
+        if used_df_r < 0.0 && rss > 0.0 {
+            let eta_max = eta.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let scale = big_n * (1.0 + eta_max) * (1.0 + eta_max);
+            let tol = 64.0 * f64::EPSILON;
+            if rss <= tol * tol * scale {
+                rss = 0.0;
+            }
+        }
         let rmse = if used_df_r != 0.0 { (rss / used_df_r).sqrt() } else { rss.sqrt() };
 
         // Undo the standardization.
