@@ -2516,14 +2516,18 @@ mod tests {
                         let mut mu2 = vec![0.0; n];
                         let d512 = unsafe { mu_dev_poisson_unweighted_stats_drift_avx512(&eta, &y, lny_s, pw, want_ratio, want_l1, want_wsq, &mut mu512) };
                         let d2 = unsafe { mu_dev_poisson_unweighted_stats_drift_avx2(&eta, &y, lny_s, pw, want_ratio, want_l1, want_wsq, &mut mu2) };
-                        assert!(mu512.iter().zip(&mu2).all(|(a, b)| a.to_bits() == b.to_bits()));
+                        // The AVX2 kernel uses `exp_tbl64` (Phase 161b) and the AVX-512 kernel its own exp, so mu
+                        // (and the mu-derived ratio bounds lo/hi) agree to a few ulps, not bitwise; the eta minima do.
+                        let rel = |a: f64, b: f64| if a == b { 0.0 } else { (a - b).abs() / a.abs().max(b.abs()) };
+                        let mu_rel = mu512.iter().zip(&mu2).map(|(&a, &b)| rel(a, b)).fold(0.0f64, f64::max);
+                        assert!(mu_rel <= 4.0 * f64::EPSILON, "n={n} mu max rel diff {mu_rel:e}");
                         assert_eq!(d512.all_finite, d2.all_finite);
                         assert_eq!(d512.w_ok, d2.w_ok);
                         assert_eq!(d512.min_pos.to_bits(), d2.min_pos.to_bits());
                         assert_eq!(d512.min_zero.to_bits(), d2.min_zero.to_bits());
                         assert_eq!(d512.min_all.to_bits(), d2.min_all.to_bits());
-                        assert_eq!(d512.lo.to_bits(), d2.lo.to_bits());
-                        assert_eq!(d512.hi.to_bits(), d2.hi.to_bits());
+                        assert!(rel(d512.lo, d2.lo) <= 4.0 * f64::EPSILON, "lo {} vs {}", d512.lo, d2.lo);
+                        assert!(rel(d512.hi, d2.hi) <= 4.0 * f64::EPSILON, "hi {} vs {}", d512.hi, d2.hi);
                         assert!((d512.dev - d2.dev).abs() <= 1e-13 * d2.dev.abs().max(1.0));
                         assert!((d512.wsq - d2.wsq).abs() <= 1e-13 * d2.wsq.abs().max(1.0));
                         assert!((d512.l1 - d2.l1).abs() <= 1e-13 * d2.l1.abs().max(1.0));

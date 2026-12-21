@@ -56058,11 +56058,12 @@ mod tests {
                                             (2, true, true, true) if has_avx2_fma() => unsafe {
                                                 apply_task_nb2_packed_r2_sse2::<false, true, true>(&ops, pk, shift, &p, t_pk)
                                             },
-                                            (2, false, do_p, _) => {
-                                                let _ = do_p;
-                                                apply_task_nb2_packed_inner::<2, true, true, false>(&ops, pk, shift, &p, 2, t_pk);
-                                            }
-                                            _ => {}
+                                            // Portable fallback (non-x86_64 or no AVX2+FMA): the generic packed kernel. It
+                                            // used to cover only the unweighted case, so a weighted r=2 run compared an
+                                            // all-zero `y_pk` with the reference (failed on aarch64 CI).
+                                            (2, false, _, _) => apply_task_nb2_packed_inner::<2, true, true, false>(&ops, pk, shift, &p, 2, t_pk),
+                                            (2, true, _, _) => apply_task_nb2_packed_inner::<2, false, true, false>(&ops, pk, shift, &p, 2, t_pk),
+                                            _ => unreachable!("r is 1 or 2"),
                                         }
                                         let err_pk = y_pk.iter().zip(&y_ref).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
                                         assert!(
@@ -56070,6 +56071,19 @@ mod tests {
                                             "pk same={want_same_common} r={r} weighted={weighted} pref={do_pref} chk={chk} err_pk={err_pk}"
                                         );
                                     }
+                                }
+                                if r == 2 {
+                                    // The generic packed kernel on every target (x86_64 hosts with AVX2 take the SSE2
+                                    // kernels above, so this is the only place they run the portable path).
+                                    let mut y_gen = vec![0.0f64; st.m * r];
+                                    let t_gen = Task { segs: 0..st.g1, c0: 0, acc: &mut y_gen, nacc: 2, zt: None, seg_out: None, extra: &mut [] };
+                                    if weighted {
+                                        apply_task_nb2_packed_inner::<2, false, true, false>(&ops, pk, shift, &p, 2, t_gen);
+                                    } else {
+                                        apply_task_nb2_packed_inner::<2, true, true, false>(&ops, pk, shift, &p, 2, t_gen);
+                                    }
+                                    let err_gen = y_gen.iter().zip(&y_ref).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+                                    assert!(err_gen <= 1e-13 * ref_max, "generic pk same={want_same_common} weighted={weighted} err={err_gen}");
                                 }
                             }
                         })
@@ -59751,7 +59765,8 @@ mod tests {
                     if threads == 1 && !unaligned {
                         let tb_auto = ops.scatter_tasks(r, st.m * r, true);
                         assert!(tb_auto.len() > 2);
-                        assert!(ops.try_apply_serial_nb2_m10_pa_avx2(r, true, pk, &tb_auto, p_vec, &mut y));
+                        // The serial path declines on AVX-512 hosts by design (`has_avx512()` gate).
+                        assert!(ops.try_apply_serial_nb2_m10_pa_avx2(r, true, pk, &tb_auto, p_vec, &mut y) || has_avx512());
                         for pref in [false, true] {
                             let mut y_pq = vec![0.0f64; st.m * r];
                             let mut y_ref = vec![0.0f64; st.m * r];
