@@ -26096,8 +26096,16 @@ fn coupled_step_task_dispatch(
     w_out: Option<&mut [f64]>,
 ) -> (f64, f64, f64, f64, bool) {
     let unit = ops.unit();
+    // `STEP_ONE` must follow `step == 1.0` for every `fit_valid`: the `fast_eta_stats` branch of
+    // `coupled_step_task_inner` drops the `step` factor when `STEP_ONE`, so dispatching a halved step
+    // (Newton line search) with `STEP_ONE = true` silently applied the full step to `eta` while the
+    // caller scaled `beta` by `step` (wrong coefficient, right fit; regression from 0.6.0).
     match (unit, fit_valid, step == 1.0) {
-        (true, true, _) => coupled_step_task_inner::<true, true, true>(
+        (true, true, true) => coupled_step_task_inner::<true, true, true>(
+            ops, segs, row0, b1, d_beta, d_gamma_r, d_gamma_1, step, compute_dg1, packed_nb2, x_rows, k, y, tw, off, lny, sep, eta_prev, eta_out,
+            mu_out, w_out,
+        ),
+        (true, true, false) => coupled_step_task_inner::<true, true, false>(
             ops, segs, row0, b1, d_beta, d_gamma_r, d_gamma_1, step, compute_dg1, packed_nb2, x_rows, k, y, tw, off, lny, sep, eta_prev, eta_out,
             mu_out, w_out,
         ),
@@ -26109,7 +26117,11 @@ fn coupled_step_task_dispatch(
             ops, segs, row0, b1, d_beta, d_gamma_r, d_gamma_1, step, compute_dg1, packed_nb2, x_rows, k, y, tw, off, lny, sep, eta_prev, eta_out,
             mu_out, w_out,
         ),
-        (false, true, _) => coupled_step_task_inner::<false, true, true>(
+        (false, true, true) => coupled_step_task_inner::<false, true, true>(
+            ops, segs, row0, b1, d_beta, d_gamma_r, d_gamma_1, step, compute_dg1, packed_nb2, x_rows, k, y, tw, off, lny, sep, eta_prev, eta_out,
+            mu_out, w_out,
+        ),
+        (false, true, false) => coupled_step_task_inner::<false, true, false>(
             ops, segs, row0, b1, d_beta, d_gamma_r, d_gamma_1, step, compute_dg1, packed_nb2, x_rows, k, y, tw, off, lny, sep, eta_prev, eta_out,
             mu_out, w_out,
         ),
@@ -54757,6 +54769,98 @@ mod tests {
                 assert!(det[0].2.iter().zip(&det[1].2).all(|(a, b)| a.to_bits() == b.to_bits()));
                 assert!(det[0].3.iter().zip(&det[1].3).all(|(a, b)| a.to_bits() == b.to_bits()));
                 assert!(det[0].4.iter().zip(&det[1].4).all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+    }
+
+    /// A halved Newton step must move `eta` by exactly `step` times the unit step:
+    /// `eta(step) = eta_prev + step * (eta(1) - eta_prev)` for valid and invalid fits, with and without
+    /// offsets/separation (the `fast_eta_stats` branch needs neither). Regression: with `fit_valid`, the
+    /// dispatcher used `STEP_ONE = true` for every `step`, so line-search halvings recomputed the full
+    /// step and `fixppml` reported a coefficient off by the first step's unscaled remainder.
+    #[test]
+    fn coupled_step_update_partial_step_is_linear() {
+        let mut rng = SplitMix64::new(163);
+        let n = 4000usize;
+        let terms = vec![
+            term((0..n).map(|i| (i / 4) as u32).collect()),
+            term((0..n).map(|i| ((i % 4) + 4 * ((i / 400) % 5)) as u32).collect()),
+            term((0..n).map(|_| (rng.next_u64() % 60) as u32).collect()),
+        ];
+        let y_base: Vec<f64> = (0..n).map(|i| if i % 5 == 0 { 0.0 } else { 1.0 + (rng.next_u64() % 9) as f64 }).collect();
+        let off_base: Vec<f64> = (0..n).map(|_| 0.1 * (rng.next_f64() - 0.5)).collect();
+        let lny_base: Vec<f64> = y_base.iter().map(|&v| if v > 0.0 { v * v.ln() - v } else { 0.0 }).collect();
+        let sep_base: Vec<bool> = (0..n).map(|i| y_base[i] == 0.0 && i % 25 == 0).collect();
+
+        for k in [0usize, 1, 2] {
+            let x_base: Vec<f64> = (0..n * k).map(|_| rng.next_f64() - 0.5).collect();
+            let w_base: Vec<f64> = (0..n).map(|_| 0.4 + 1.2 * rng.next_f64()).collect();
+            let eta_base: Vec<f64> = (0..n).map(|_| -0.5 + 1.5 * rng.next_f64()).collect();
+            let d_beta: Vec<f64> = (0..k).map(|_| 0.8 * (rng.next_f64() - 0.5)).collect();
+            for fit_valid in [true, false] {
+                for with_off_sep in [false, true] {
+                    for threads in [1usize, 4] {
+                        with_pool(threads, |pool| {
+                            let st = structure::build(&terms, n, 12, pool).unwrap();
+                            assert!(st.cell_obs_off.is_none());
+                            let perm = |v: &[f64], stride: usize| -> Vec<f64> {
+                                let mut out = vec![0.0; n * stride];
+                                for (row, &src) in st.pi().iter().enumerate() {
+                                    let s = src as usize;
+                                    out[row * stride..(row + 1) * stride].copy_from_slice(&v[s * stride..(s + 1) * stride]);
+                                }
+                                out
+                            };
+                            let y = perm(&y_base, 1);
+                            let off_v = perm(&off_base, 1);
+                            let lny = perm(&lny_base, 1);
+                            let x_rows = if k > 0 { perm(&x_base, k) } else { Vec::new() };
+                            let w_init = perm(&w_base, 1);
+                            let eta_prev = perm(&eta_base, 1);
+                            let sep_v: Vec<bool> = st.pi().iter().map(|&s| sep_base[s as usize]).collect();
+                            let off = with_off_sep.then_some(off_v.as_slice());
+                            let sep = with_off_sep.then_some(sep_v.as_slice());
+
+                            let mut ws = weight_state(&st, None, pool).unwrap();
+                            let mut sc = Scratch::default();
+                            let (_dr, crhs) = refresh_weights_and_coupled_rhs(
+                                &st, &mut ws, &mut sc, w_init.clone(), None, true, true, &y, None, None, &eta_prev, off, fit_valid, &x_rows, k,
+                                pool,
+                            )
+                            .unwrap();
+                            let d_gamma_r: Vec<f64> = (0..st.m).map(|j| 0.07 * ((j % 13) as f64 - 6.0)).collect();
+                            let ops = Ops { st: &st, ws: &ws };
+                            let run = |step: f64| -> Vec<f64> {
+                                let mut dg1 = vec![0.0; st.g1];
+                                let mut eta_out = vec![0.0; n];
+                                let mut mu_out = vec![0.0; n];
+                                let upd = ops.coupled_step_update(
+                                    &crhs.b1, &d_beta, &d_gamma_r, &mut dg1, fit_valid, step, true, &x_rows, k, &y, None, off, &lny, sep,
+                                    &eta_prev, &mut eta_out, &mut mu_out, None, pool,
+                                );
+                                assert!(upd.all_finite);
+                                eta_out
+                            };
+                            let eta_full = run(1.0);
+                            let max_move = eta_full.iter().zip(&eta_prev).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+                            assert!(max_move > 1e-3, "test needs a non-trivial step (k={k}, fit_valid={fit_valid})");
+                            for step in [0.5f64, 0.125, 1.0 / 65536.0] {
+                                let eta_part = run(step);
+                                for i in 0..n {
+                                    let want = eta_prev[i] + step * (eta_full[i] - eta_prev[i]);
+                                    let tol = 1e-12 * (1.0 + want.abs() + eta_full[i].abs());
+                                    assert!(
+                                        (eta_part[i] - want).abs() <= tol,
+                                        "row {i}: eta(step={step}) = {} but eta_prev + step*(eta(1) - eta_prev) = {want} \
+                                         (k={k}, fit_valid={fit_valid}, off/sep={with_off_sep}, threads={threads})",
+                                        eta_part[i]
+                                    );
+                                }
+                            }
+                        })
+                        .unwrap();
+                    }
+                }
             }
         }
     }

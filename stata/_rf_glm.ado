@@ -1,4 +1,4 @@
-*! version 0.6.2  fixreg: estimation engine shared by fixppml (Poisson) and fixlogit (logit)
+*! version 0.6.3  fixreg: estimation engine shared by fixppml (Poisson) and fixlogit (logit)
 *! Syntax, messages and e() of fixppml mirror ppmlhdfe 2.3.3 (Correia, Guimaraes, Zylkin).
 *
 * Usage (from fixppml.ado / fixlogit.ado):  _rf_glm poisson|logit <command arguments>

@@ -1,4 +1,4 @@
-*! version 0.6.2  fixreg: header of fixppml and fixlogit results
+*! version 0.6.3  fixreg: header of fixppml and fixlogit results
 *! fixppml layout from ppmlhdfe_header.ado of ppmlhdfe 2.3.3 (MIT, (c) Sergio Correia, Paulo Guimaraes, Thomas Zylkin)
 program _rf_glm_header
 	version 16

@@ -3,7 +3,7 @@
 The ado files in `stata/` drive the plugin through `plugin call`. This file is the contract
 between them; change both sides together.
 
-Version: `fixreg_core::VERSION` (`0.6.2`). Every ado sets `local rf_version 0.6.2`, and
+Version: `fixreg_core::VERSION` (`0.6.3`). Every ado sets `local rf_version 0.6.3`, and
 `_rf_load` (no arguments) compares it with `cmd=version`.
 
 ## Calling convention

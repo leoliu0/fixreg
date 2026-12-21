@@ -1,4 +1,4 @@
-*! version 0.6.2  fixreg: display (or quiet r(table)) of fixppml and fixlogit results
+*! version 0.6.3  fixreg: display (or quiet r(table)) of fixppml and fixlogit results
 program _rf_glm_replay, rclass
 	version 16
 	syntax [, EForm IRr OR noHEader noTABle noFOOTnote NOOMIT *]

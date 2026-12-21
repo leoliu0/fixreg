@@ -1,4 +1,4 @@
-*! version 0.6.2  fixreg: display wild bootstrap results block from e(wb_*)
+*! version 0.6.3  fixreg: display wild bootstrap results block from e(wb_*)
 program _rf_wb_table
 	version 16
 	if (`"`e(wb_method)'"' == "") exit

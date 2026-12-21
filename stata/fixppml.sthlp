@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 0.6.2}{...}
+{* *! version 0.6.3}{...}
 {vieweralsosee "ppmlhdfe" "help ppmlhdfe"}{...}
 {vieweralsosee "fixreg" "help fixreg"}{...}
 {vieweralsosee "fixlogit" "help fixlogit"}{...}
