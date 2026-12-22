@@ -1,36 +1,36 @@
 {smcl}
-{* *! version 0.5.1}{...}
+{* *! version 0.6.3}{...}
 {vieweralsosee "[R] logit" "help logit"}{...}
-{vieweralsosee "fereg" "help fereg"}{...}
-{vieweralsosee "feppml" "help feppml"}{...}
-{viewerjumpto "Syntax" "felogit##syntax"}{...}
-{viewerjumpto "Description" "felogit##description"}{...}
-{viewerjumpto "Options" "felogit##options"}{...}
-{viewerjumpto "Accepted but ignored, and unsupported options" "felogit##ignored"}{...}
-{viewerjumpto "Differences from logit with dummies" "felogit##differences"}{...}
-{viewerjumpto "Postestimation" "felogit##postestimation"}{...}
-{viewerjumpto "Examples" "felogit##examples"}{...}
-{viewerjumpto "Differences from logitfe" "felogit##logitfe"}{...}
-{viewerjumpto "Stored results" "felogit##results"}{...}
-{viewerjumpto "Author" "felogit##author"}{...}
+{vieweralsosee "fixreg" "help fixreg"}{...}
+{vieweralsosee "fixppml" "help fixppml"}{...}
+{viewerjumpto "Syntax" "fixlogit##syntax"}{...}
+{viewerjumpto "Description" "fixlogit##description"}{...}
+{viewerjumpto "Options" "fixlogit##options"}{...}
+{viewerjumpto "Accepted but ignored, and unsupported options" "fixlogit##ignored"}{...}
+{viewerjumpto "Differences from logit with dummies" "fixlogit##differences"}{...}
+{viewerjumpto "Postestimation" "fixlogit##postestimation"}{...}
+{viewerjumpto "Examples" "fixlogit##examples"}{...}
+{viewerjumpto "Differences from logitfe" "fixlogit##logitfe"}{...}
+{viewerjumpto "Stored results" "fixlogit##results"}{...}
+{viewerjumpto "Author" "fixlogit##author"}{...}
 {title:Title}
 
 {p2colset 5 18 20 2}{...}
-{p2col :{cmd:felogit} {hline 2}}Logit regression with multiple high-dimensional fixed effects (compiled plugin){p_end}
+{p2col :{cmd:fixlogit} {hline 2}}Logit regression with multiple high-dimensional fixed effects (compiled plugin){p_end}
 {p2colreset}{...}
 
 
 {marker syntax}{...}
 {title:Syntax}
 
-{p 8 15 2}{cmd:felogit}
+{p 8 15 2}{cmd:fixlogit}
 {depvar} [{indepvars}]
 {ifin} {weight}
-[{cmd:,} {opth a:bsorb(fereg##absorb:absvars)} {help felogit##options_table:options} {help felogit##bias:bias_options}]
+[{cmd:,} {opth a:bsorb(fixreg##absorb:absvars)} {help fixlogit##options_table:options} {help fixlogit##bias:bias_options}]
 {p_end}
 
 {pstd}
-{cmd:felogit} {it:y x}{cmd:, absorb(}{it:fe1 fe2}{cmd:)} gives the same slope coefficients, standard errors and
+{cmd:fixlogit} {it:y x}{cmd:, absorb(}{it:fe1 fe2}{cmd:)} gives the same slope coefficients, standard errors and
 log likelihood as {cmd:logit} {it:y x} {cmd:i.}{it:fe1} {cmd:i.}{it:fe2}, without creating the dummies.
 As with {cmd:logit}, a nonzero, nonmissing {it:depvar} counts as a success.
 {it:indepvars} may contain factor variables and time-series operators; see {help fvvarlist} and {help tsvarlist}.
@@ -41,20 +41,20 @@ As with {cmd:logit}, a nonzero, nonmissing {it:depvar} counts as a success.
 {synopthdr}
 {synoptline}
 {syntab:Fixed effects}
-{synopt :{opth a:bsorb(fereg##absorb:absvars)}}categorical variables (and interactions) to absorb; same syntax as {help fereg##absorb:fereg}{p_end}
+{synopt :{opth a:bsorb(fixreg##absorb:absvars)}}categorical variables (and interactions) to absorb; same syntax as {help fixreg##absorb:fixreg}{p_end}
 {synopt :{cmdab:a:bsorb(}{it:...}{cmd:,} {cmdab:save:fe)}}save every fixed effect as {it:__hdfe#__}{p_end}
 {synopt :{opt noa:bsorb}}absorb only the constant (same as omitting {opt absorb()}){p_end}
-{synopt :{opth d(newvar)}}save the sum of the fixed effects; required by {help felogit##postestimation:predict} {opt pr}, {opt xbd}, {opt d} and {opt score}{p_end}
-{synopt :{opt d}}save the sum of the fixed effects in {it:_felogit_d} (overwritten if it exists){p_end}
+{synopt :{opth d(newvar)}}save the sum of the fixed effects; required by {help fixlogit##postestimation:predict} {opt pr}, {opt xbd}, {opt d} and {opt score}{p_end}
+{synopt :{opt d}}save the sum of the fixed effects in {it:_fixlogit_d} (overwritten if it exists){p_end}
 
 {syntab:Model}
-{synopt :{opth vce:(felogit##vce:vcetype)}}{opt oim} (default), {opt r:obust}, {opt cl:uster} {it:clustervars} (multi-way allowed), {opt dk:raay} [{it:#}], {opt hc2}, {opt hc3}, {opt crv3} {it:clustervars}, or {opt conley} {it:latvar lonvar}[{cmd:,} {it:conley_options}]{p_end}
+{synopt :{opth vce:(fixlogit##vce:vcetype)}}{opt oim} (default), {opt r:obust}, {opt cl:uster} {it:clustervars} (multi-way allowed), {opt dk:raay} [{it:#}], {opt hc2}, {opt hc3}, {opt crv3} {it:clustervars}, {opt conley} {it:latvar lonvar}[{cmd:,} {it:conley_options}], or {opt boot:strap} [{it:clustvar}][{cmd:,} {it:bs_options}]{p_end}
 {synopt :{opth cl:uster(varlist)}}synonym of {cmd:vce(cluster} {it:varlist}{cmd:)}{p_end}
-{synopt :{opt bw()} {opt kernel()} {opt dkraay()} {opt kiefer} {opt psd0} {opt psda}}kernel (HAC) variances, as in {help fereg##variance:fereg}{p_end}
+{synopt :{opt bw()} {opt kernel()} {opt dkraay()} {opt kiefer} {opt psd0} {opt psda}}kernel (HAC) variances, as in {help fixreg##variance:fixreg}{p_end}
 {synopt :{opth off:set(varname)}}include {it:varname} in the model with coefficient constrained to 1{p_end}
 {synopt :{opt keepsin:gletons}}do not drop singleton groups{p_end}
 {synopt :{opt sep:aration(list)}}{cmd:fe} (default), {cmd:fe mu}, {cmd:mu} or {cmd:none}{p_end}
-{synopt :{opt wild:boot(spec)}}wild score bootstrap inference ({help fereg##wildboot:syntax and options}){p_end}
+{synopt :{opt wild:boot(spec)}}wild score bootstrap inference ({help fixreg##wildboot:syntax and options}){p_end}
 
 {syntab:Optimization and performance}
 {synopt :{opt tol:erance(#)}}IRLS convergence tolerance; default {cmd:1e-8}{p_end}
@@ -78,7 +78,7 @@ As with {cmd:logit}, a nonzero, nonmissing {it:depvar} counts as a success.
 {synoptset 26 tabbed}{...}
 {synopthdr:bias_options}
 {synoptline}
-{syntab:Bias correction and APEs ({help felogit##bias:details})}
+{syntab:Bias correction and APEs ({help fixlogit##bias:details})}
 {synopt :{opt ape}}average partial effects of the uncorrected estimator{p_end}
 {synopt :{opt an:alytical}}analytical bias correction of the coefficients and APEs{p_end}
 {synopt :{opt lags(#)}}bandwidth for predetermined regressors; default {cmd:0}{p_end}
@@ -97,15 +97,15 @@ As with {cmd:logit}, a nonzero, nonmissing {it:depvar} counts as a success.
 {title:Description}
 
 {pstd}
-{cmd:felogit} fits logit models by maximum likelihood with any number of absorbed fixed effects. The estimator
+{cmd:fixlogit} fits logit models by maximum likelihood with any number of absorbed fixed effects. The estimator
 is the plain (unconditional) MLE of the logit model with one dummy per fixed-effect category: its slope
 coefficients equal those of {cmd:logit} with explicit dummies (and of {cmd:fixest::feglm(family = "logit")}).
-With panel fixed effects this MLE has an incidental-parameter bias; the {help felogit##bias:bias options} correct
+With panel fixed effects this MLE has an incidental-parameter bias; the {help fixlogit##bias:bias options} correct
 it analytically or by jackknife and report average partial effects, as {cmd:logitfe} does.
 
 {pstd}
 The model is fitted by iteratively reweighted least squares, with step halving when the deviance increases. Each
-step partials out the fixed effects with the compiled solver of {help fereg} (warm-started across iterations),
+step partials out the fixed effects with the compiled solver of {help fixreg} (warm-started across iterations),
 following the algorithm of {cmd:ppmlhdfe} (Correia, Guimar{c a~}es and Zylkin, 2020). Fixed-effect groups whose outcome
 is always 0 or always 1 are dropped first, since their fixed effect is infinite. Results are bit-for-bit
 identical for any number of threads.
@@ -117,13 +117,13 @@ identical for any number of threads.
 {dlgtab:Fixed effects}
 
 {phang}
-{opt absorb(absvars)} lists the fixed effects; the syntax is that of {help fereg##absorb:fereg}.
-Without {opt absorb()} (or with {opt noabsorb}) {cmd:felogit} is a plain logit.
+{opt absorb(absvars)} lists the fixed effects; the syntax is that of {help fixreg##absorb:fixreg}.
+Without {opt absorb()} (or with {opt noabsorb}) {cmd:fixlogit} is a plain logit.
 
 {phang}
 {opt d(newvar)} saves the sum of the fixed effects on the logit (index) scale, with weighted mean zero (weights:
 the final IRLS weights w*p*(1-p)); the constant {cmd:_cons} carries the mean. Hence the predicted probability is
-invlogit(xb + d), where xb includes {cmd:_cons} and the offset. {opt d} without a name uses {it:_felogit_d}.
+invlogit(xb + d), where xb includes {cmd:_cons} and the offset. {opt d} without a name uses {it:_fixlogit_d}.
 Saved fixed effects ({it:target}{cmd:=} or {cmd:savefe}) add up to d.
 
 {marker vce}{...}
@@ -136,7 +136,7 @@ Saved fixed effects ({it:target}{cmd:=} or {cmd:savefe}) add up to d.
 clustering. {cmd:pweight}s imply {cmd:vce(robust)}. These are the conventions of {cmd:logit}.
 
 {phang}
-The other variance estimators of {help fereg##variance:fereg} are available as {it:fereg extensions}
+The other variance estimators of {help fixreg##variance:fixreg} are available as {it:fixreg extensions}
 ({cmd:logit} has none of them for this model), with the same syntax, applied to the scores of the final IRLS
 iteration: {opt vce(dkraay [#])} ({cmd:reghdfe}'s Driscoll-Kraay formula with the asymptotic factor T/(T-1));
 the {cmd:ivreghdfe} kernel options {opt bw()}, {opt kernel()}, {opt dkraay(#)}, {opt kiefer}, {opt psd0} and
@@ -144,7 +144,9 @@ the {cmd:ivreghdfe} kernel options {opt bw()}, {opt kernel()}, {opt dkraay(#)}, 
 clustering); {opt vce(hc2)} and {opt vce(hc3)} (leverage of the IRLS-weighted design including the fixed
 effects, no factor); {opt vce(crv3 clustervars)} (leave-one-cluster-out logit refits, factor G/(G-1); the
 jackknifed {cmd:_cons} is the linearized one); {opt vce(conley ...)} ({cmd:fixest}'s Conley variance, factor
-N/(N-1)). The header adds the lines of {cmd:fereg} (DK bandwidth, Conley cutoff, kernel).
+N/(N-1)); and {opt vce(bootstrap} [{it:clustvar}][{cmd:,} {it:bs_options}]{cmd:)} (nonparametric pairs or
+one-way cluster bootstrap, see {help fixreg##variance:fixreg}; not combined with bias correction or
+{opt ape}). The header adds the lines of {cmd:fixreg}.
 
 {phang}
 {opt offset(varname)} adds {it:varname} to the index with coefficient 1.
@@ -154,21 +156,21 @@ N/(N-1)). The header adds the lines of {cmd:fereg} (DK bandwidth, Conley cutoff,
 
 {phang}
 {opt wildboot(spec[, wb_options])} computes the wild score bootstrap (or heteroskedastic score bootstrap when
-unclustered); see {help fereg##wildboot:fereg} for option syntax and stored {cmd:e(wb_*)} results. Cannot be
+unclustered); see {help fixreg##wildboot:fixreg} for option syntax and stored {cmd:e(wb_*)} results. Cannot be
 combined with bias correction or {opt ape}.
 
 {phang}
 {opt separation(list)}: {cmd:fe} (the default; also {cmd:default}) drops, iteratively together with singletons,
 fixed-effect groups whose outcome is always 0 or always 1. {cmd:mu} additionally drops observations whose fitted
 probability reaches 0 (with y = 0) or 1 (with y = 1) during IRLS. {cmd:all} means {cmd:fe mu}; {cmd:none} disables
-both. The {cmd:relu} and {cmd:simplex} methods of {help feppml} are Poisson-only and not allowed here.
+both. The {cmd:relu} and {cmd:simplex} methods of {help fixppml} are Poisson-only and not allowed here.
 
 {marker bias}{...}
 {dlgtab:Bias correction and average partial effects}
 
 {pstd}
 These options have the names of {cmd:logitfe} (Cruz-Gonzalez, Fern{c a'}ndez-Val and Weidner 2017), whose results
-they reproduce except for the {help felogit##logitfe:differences} listed below. They need the fixed effects of the
+they reproduce except for the {help fixlogit##logitfe:differences} listed below. They need the fixed effects of the
 panel, logit with no weights, at least one regressor and {cmd:separation(fe)} (the default). {opt vce()} applies
 to {cmd:e(V)}, which is always the variance of the uncorrected estimator, as in {cmd:logitfe}.
 
@@ -198,12 +200,12 @@ With {opt analytical} or {opt jackknife}, {cmd:e(V2)}, like {cmd:e(V)}, is the v
 
 {phang}
 {opt jackknife} corrects by the split-panel jackknife of Dhaene and Jochmans (2015) or delete-one jackknives
-({help felogit##logitfe:table}): {opt ss2} (the default: halves of the individuals, and each individual's own
+({help fixlogit##logitfe:table}): {opt ss2} (the default: halves of the individuals, and each individual's own
 halves of its periods), {opt ss1} (four subpanels: halves of the individuals by halves of the periods), {opt js}
 (delete-one individual and time halves), {opt sj} (individual halves and delete-one period), {opt jj}
 (delete-one individual and delete-one period) or {opt double} (delete-one id, for panels whose panel and time
 variables share their ids, such as importer-exporter data). Every subpanel is a subset of the observations
-before the drop of groups with a constant outcome and is refitted with {cmd:felogit}'s own sample rules.
+before the drop of groups with a constant outcome and is refitted with {cmd:fixlogit}'s own sample rules.
 {opt multiple(R)} ({opt ss1} and {opt ss2}) averages the corrections of R random partitions; {opt individuals}
 or {opt time} randomizes only the order of the individuals or of the periods (default both). The partitions are
 {cmd:logitfe}'s (no other package is needed). Partitions that permute only a dimension
@@ -231,12 +233,12 @@ observations ordered by the {cmd:xtset} time variable (not calendar periods: gap
 final tolerance {opt itolerance()}. {opt maxiterations(#)} caps the IRLS iterations (error 430 when reached).
 
 {phang}
-{opt threads(#)}, {opt serialio} and {opt verbose(#)} are as in {help fereg}.
+{opt threads(#)}, {opt serialio} and {opt verbose(#)} are as in {help fixreg}.
 
 {dlgtab:Reporting}
 
 {phang}
-{opt or} reports odds ratios, exp(b). Typing {cmd:felogit} without arguments replays the results and accepts
+{opt or} reports odds ratios, exp(b). Typing {cmd:fixlogit} without arguments replays the results and accepts
 the reporting options.
 
 
@@ -245,7 +247,7 @@ the reporting options.
 
 {pstd}
 Solver-tuning options are accepted and ignored with a note: {opt technique()}, {opt transform()},
-{opt acceleration()} and {opt poolsize()}. The {cmd:feppml} options {opt exposure()}, {opt eform}, {opt irr}
+{opt acceleration()} and {opt poolsize()}. The {cmd:fixppml} options {opt exposure()}, {opt eform}, {opt irr}
 and {opt guess()} are not allowed. {cmd:logit}'s {opt asis} is not available: perfect predictors are always
 dropped by the {cmd:fe} rule. {cmd:aweight}s and {cmd:iweight}s are not allowed.
 
@@ -269,7 +271,7 @@ and {cmd:e(ll_0)} is the log likelihood of the constant-only model on the estima
 {phang2}o {cmd:e(ic)} counts IRLS iterations, not Newton-Raphson iterations.{p_end}
 {phang2}o Saved fixed effects are normalized: every intercept fixed effect other than the first (the one with the
 most categories) has a weighted mean of zero. Only their sum (d) is unique.{p_end}
-{phang2}o {cmd:e(estat_cmd)} is {cmd:fereg_estat}, which provides {cmd:estat summarize}, {cmd:estat vce} and
+{phang2}o {cmd:e(estat_cmd)} is {cmd:fixreg_estat}, which provides {cmd:estat summarize}, {cmd:estat vce} and
 {cmd:estat ic} as after {cmd:ppmlhdfe}; {cmd:estat ic} counts e(df_m) + 1 parameters (the regressors and
 {cmd:_cons}, not the fixed effects), so its AIC and BIC differ from those after {cmd:logit} with dummies.
 {cmd:logit}'s {cmd:estat} subcommands {cmd:classification}, {cmd:gof}, {cmd:lroc} and {cmd:lsens} are not
@@ -283,10 +285,10 @@ available.{p_end}
 The options {opt analytical}, {opt jackknife}, {opt ape} and their suboptions have the names and the meaning of
 {cmd:logitfe} 3.0.3 (Cruz-Gonzalez, Fern{c a'}ndez-Val and Weidner 2017), and their results equal {cmd:logitfe}'s
 (to {cmd:logitfe}'s optimization tolerance) except for the following deliberate differences, where {cmd:logitfe}
-has a bug or {cmd:felogit} follows {cmd:fereg}'s rules:
+has a bug or {cmd:fixlogit} follows {cmd:fixreg}'s rules:
 
 {phang2}o {it:Lags of 2 or more} ({opt lags(L)}, L >= 2): {cmd:logitfe} uses the score of period t-1 for every
-lag j (its ado-file, lines 3409 and 3514); {cmd:felogit} uses period t-j, the estimator of Fern{c a'}ndez-Val and
+lag j (its ado-file, lines 3409 and 3514); {cmd:fixlogit} uses period t-j, the estimator of Fern{c a'}ndez-Val and
 Weidner (2016). {opt lags(0)} and {opt lags(1)} are identical.{p_end}
 {phang2}o {it:APE standard errors} follow Fern{c a'}ndez-Val and Weidner (2016) as implemented in {cmd:alpaca},
 not {cmd:logitfe}'s, which are inflated when groups are dropped (the sampling term is centered at an APE divided
@@ -300,7 +302,7 @@ observations only, which overstates the variance. The numbers are identical when
 {phang2}o {it:Jackknife dimensions}: the individual-effect bias, of order 1/T, is removed by subpanels in the time
 dimension, the time-effect bias, of order 1/N, by subpanels of individuals. {cmd:logitfe} swaps them in
 {opt js} and {opt sj} (both biases: {opt js} corrects the 1/N bias twice and the 1/T bias not at all, {opt sj} the
-reverse) and in the single-bias versions of {opt js}, {opt sj}, {opt jj} and {opt double}. {cmd:felogit} computes
+reverse) and in the single-bias versions of {opt js}, {opt sj}, {opt jj} and {opt double}. {cmd:fixlogit} computes
 (b = full-sample estimate, N individuals, T periods, b(-i) and b(-t) delete-one estimates; IH, TH, PH: individual
 halves, global time halves, each individual's own time halves; Q: the four quadrants IH x TH):{p_end}
 
@@ -326,8 +328,8 @@ number of observations.{p_end}
 {phang2}o A subpanel fit that loses a regressor (collinear or a perfect predictor in the subpanel) or does not
 converge is an error naming the subpanel; {cmd:logitfe} enters a coefficient and APE of 0 in the average.{p_end}
 {phang2}o {it:Sample}: {cmd:logitfe} drops perfect predictors with {cmd:_rmcoll, logit}, then individuals with a
-constant outcome and then periods with a constant outcome, once; {cmd:felogit} drops groups with a constant
-outcome and singletons iteratively (see {help felogit##differences:above}), in the full sample and in every
+constant outcome and then periods with a constant outcome, once; {cmd:fixlogit} drops groups with a constant
+outcome and singletons iteratively (see {help fixlogit##differences:above}), in the full sample and in every
 jackknife subpanel. The samples differ only in cascading cases.{p_end}
 {phang2}o {opt population(M)}: the factor is (M - N*)/(M - 1) with N* the number of observations before the drop of
 groups with a constant outcome (e(N_full)), as {cmd:logitfe}'s help defines it; {cmd:logitfe}'s code uses the
@@ -344,14 +346,14 @@ is {cmd:logitfe}'s {opt nocorrection}. The fixed effects are those of {opt absor
 {opt lags()} with {opt ibias(no)} or time effects only, {opt individuals} or {opt time} without {opt multiple()},
 {opt ibias()}/{opt tbias()} without a correction, {opt ape} with {opt analytical} or {opt jackknife} (the
 corrections report APEs themselves), {opt population(0)} (any value below e(N_full)).{p_end}
-{phang2}o {cmd:e(b)} also holds {cmd:_cons} ({help felogit##differences:above}), re-evaluated at the corrected point.
+{phang2}o {cmd:e(b)} also holds {cmd:_cons} ({help fixlogit##differences:above}), re-evaluated at the corrected point.
 {opt vce()} is allowed and {cmd:e(V)} is the uncorrected variance under it ({cmd:logitfe}: always the inverse
 Hessian). {cmd:e(N_drop)}, {cmd:e(N_group_drop)}, {cmd:e(N_time_drop)}, {cmd:e(rankV)} and {cmd:e(rankV2)} are not
-stored; see {cmd:e(N_full)} and {cmd:e(num_separated)}. {cmd:e(chi2)} is {cmd:felogit}'s Wald test, not
+stored; see {cmd:e(N_full)} and {cmd:e(num_separated)}. {cmd:e(chi2)} is {cmd:fixlogit}'s Wald test, not
 {cmd:logitfe}'s likelihood-ratio test including the dummies.{p_end}
 {phang2}o The network correction ({opt network}) has no {cmd:logitfe} counterpart; it follows {cmd:alpaca}.{p_end}
 {phang2}o Lags count calendar periods of the {cmd:xtset} time variable (gaps respected), as in {cmd:logitfe};
-{cmd:fereg}'s R and Python versions follow {cmd:alpaca}, which counts observations. With {opt network}, lags
+{cmd:fixreg}'s R and Python versions follow {cmd:alpaca}, which counts observations. With {opt network}, lags
 count each pair's observations ordered by the time variable ({cmd:alpaca}), not calendar periods.{p_end}
 {phang2}o {opt multiple()} whose partitions only permute a dimension the subpanels do not split
 ({opt ibias(no)} with {opt time}, {opt tbias(no)} with {opt individuals}, or the one-way models with the
@@ -377,13 +379,13 @@ same split) is an error; {cmd:logitfe} prints a note and computes the estimator 
 {pstd}
 {opt pr}, {opt xbd}, {opt d} and {opt score} require {opt d()} when fixed effects are absorbed.
 {help test}, {help lincom}, {help nlcom}, {help estimates} and {help margins} work as after {cmd:logit}.
-{cmd:estat summarize}, {cmd:estat vce} and {cmd:estat ic} are available (see {help felogit##differences:differences}).
+{cmd:estat summarize}, {cmd:estat vce} and {cmd:estat ic} are available (see {help fixlogit##differences:differences}).
 
 {pstd}
 After {opt analytical} or {opt jackknife}, {cmd:predict} and {opt d()} use the corrected coefficients and the fixed
 effects re-estimated at them; {cmd:test}, {cmd:lincom}, {cmd:nlcom} and {cmd:margins} combine the corrected
 coefficients with the uncorrected variance in {cmd:e(V)}. {cmd:estat ic} uses the log likelihood of the
-uncorrected fit. Replay ({cmd:felogit} alone) shows the table of average partial effects again and returns it in
+uncorrected fit. Replay ({cmd:fixlogit} alone) shows the table of average partial effects again and returns it in
 {cmd:r(table_ape)}.
 
 
@@ -391,21 +393,22 @@ uncorrected fit. Replay ({cmd:felogit} alone) shows the table of average partial
 {title:Examples}
 
 {phang2}{cmd:. webuse nlswork, clear}{p_end}
-{phang2}{cmd:. felogit union age ttl_exp, absorb(idcode year)}{p_end}
-{phang2}{cmd:. felogit union age ttl_exp, absorb(idcode year) vce(cluster idcode) or}{p_end}
-{phang2}{cmd:. felogit union age ttl_exp, absorb(idcode year) vce(cluster idcode) wildboot(ttl_exp = 0, reps(499) seed(7))}{p_end}
-{phang2}{cmd:. felogit union age ttl_exp, absorb(idcode year) d(dsum)}{p_end}
+{phang2}{cmd:. fixlogit union age ttl_exp, absorb(idcode year)}{p_end}
+{phang2}{cmd:. fixlogit union age ttl_exp, absorb(idcode year) vce(cluster idcode) or}{p_end}
+{phang2}{cmd:. fixlogit union age ttl_exp, absorb(idcode year) vce(cluster idcode) wildboot(ttl_exp = 0, reps(499) seed(7))}{p_end}
+{phang2}{cmd:. fixlogit union age ttl_exp, absorb(idcode year) vce(bootstrap idcode, reps(99) seed(7))}{p_end}
+{phang2}{cmd:. fixlogit union age ttl_exp, absorb(idcode year) d(dsum)}{p_end}
 {phang2}{cmd:. predict double phat, pr}{p_end}
 
 {pstd}Bias corrections and average partial effects ({cmd:logitfe}'s example data: {cmd:net get logitfe}):{p_end}
 
 {phang2}{cmd:. use lfp_psid, clear}{p_end}
 {phang2}{cmd:. xtset ID1979 year}{p_end}
-{phang2}{cmd:. felogit lfp kids0_2 kids3_5 kids6_17 loghusbandincome age age2, absorb(ID1979 year) ape}{p_end}
-{phang2}{cmd:. felogit lfp L.lfp kids0_2 kids3_5 kids6_17 loghusbandincome age age2, absorb(ID1979 year) analytical lags(1)}{p_end}
-{phang2}{cmd:. felogit lfp kids0_2 kids3_5 kids6_17 loghusbandincome age age2, absorb(ID1979 year) jackknife ss2 d(dc)}{p_end}
-{phang2}{cmd:. felogit lfp kids0_2 kids3_5 kids6_17 loghusbandincome age age2, absorb(ID1979 year) jackknife ss1 multiple(10)}{p_end}
-{phang2}{cmd:. felogit lfp kids0_2 kids3_5 kids6_17 loghusbandincome age age2, absorb(ID1979) analytical population(20000)}{p_end}
+{phang2}{cmd:. fixlogit lfp kids0_2 kids3_5 kids6_17 loghusbandincome age age2, absorb(ID1979 year) ape}{p_end}
+{phang2}{cmd:. fixlogit lfp L.lfp kids0_2 kids3_5 kids6_17 loghusbandincome age age2, absorb(ID1979 year) analytical lags(1)}{p_end}
+{phang2}{cmd:. fixlogit lfp kids0_2 kids3_5 kids6_17 loghusbandincome age age2, absorb(ID1979 year) jackknife ss2 d(dc)}{p_end}
+{phang2}{cmd:. fixlogit lfp kids0_2 kids3_5 kids6_17 loghusbandincome age age2, absorb(ID1979 year) jackknife ss1 multiple(10)}{p_end}
+{phang2}{cmd:. fixlogit lfp kids0_2 kids3_5 kids6_17 loghusbandincome age age2, absorb(ID1979) analytical population(20000)}{p_end}
 {phang2}{cmd:. matrix list e(b2)}{p_end}
 
 
@@ -413,7 +416,7 @@ uncorrected fit. Replay ({cmd:felogit} alone) shows the table of average partial
 {title:Stored results}
 
 {pstd}
-{cmd:felogit} stores the following in {cmd:e()}:
+{cmd:fixlogit} stores the following in {cmd:e()}:
 
 {synoptset 24 tabbed}{...}
 {p2col 5 24 28 2: Scalars}{p_end}
@@ -444,8 +447,9 @@ certifying its result (a note is printed){p_end}
 {synopt:{cmd:e(N_clust)}}number of clusters (minimum across cluster variables){p_end}
 {synopt:{cmd:e(N_clust#)}}number of clusters of the #th cluster variable{p_end}
 {synopt:{cmd:e(N_clustervars)}}number of cluster variables{p_end}
-{synopt:{cmd:e(dkraay_bw)}, {cmd:e(bw)}, {cmd:e(conley_cutoff)}, {cmd:e(conley_pixel)}}as {help fereg##results:fereg}{p_end}
-{synopt:{cmd:e(wb_*)} scalars, macros, and {cmd:e(wb_ci)}}wild score bootstrap results, as {help fereg##results:fereg}{p_end}
+{synopt:{cmd:e(dkraay_bw)}, {cmd:e(bw)}, {cmd:e(conley_cutoff)}, {cmd:e(conley_pixel)}}as {help fixreg##results:fixreg}{p_end}
+{synopt:{cmd:e(wb_*)} scalars, macros, and {cmd:e(wb_ci)}}wild score bootstrap results, as {help fixreg##results:fixreg}{p_end}
+{synopt:{cmd:e(N_reps)}, {cmd:e(b_bs)}, {cmd:e(ci_*)}, ...}nonparametric bootstrap results ({cmd:vce(bootstrap)}), as {help fixreg##results:fixreg}{p_end}
 
 {pstd}
 With {opt analytical}, {opt jackknife} or {opt ape} also:
@@ -460,7 +464,7 @@ With {opt analytical}, {opt jackknife} or {opt ape} also:
 
 {synoptset 24 tabbed}{...}
 {p2col 5 24 28 2: Macros}{p_end}
-{synopt:{cmd:e(cmd)}}{cmd:felogit}{p_end}
+{synopt:{cmd:e(cmd)}}{cmd:fixlogit}{p_end}
 {synopt:{cmd:e(cmdline)}}command as typed{p_end}
 {synopt:{cmd:e(depvar)}}name of the dependent variable{p_end}
 {synopt:{cmd:e(indepvars)}}names of the estimated regressors, plus {cmd:_cons}{p_end}
@@ -472,9 +476,9 @@ With {opt analytical}, {opt jackknife} or {opt ape} also:
 {synopt:{cmd:e(title2)}}{cmd:Absorbing # HDFE group(s)}{p_end}
 {synopt:{cmd:e(title3)}}{cmd:Statistics robust to heteroskedasticity} (clustered errors, {cmd:dkraay}, {cmd:conley}, robust kernels; {cmd:Statistics robust to autocorrelation} with an AC kernel){p_end}
 {synopt:{cmd:e(title4)}}second line for {cmd:dkraay} and {cmd:conley}{p_end}
-{synopt:{cmd:e(vce)}}{cmd:oim}, {cmd:robust}, {cmd:cluster}, {cmd:dkraay}, {cmd:hc2}, {cmd:hc3}, {cmd:crv3}, {cmd:conley}, or {cmd:ivreghdfe}'s description with a kernel{p_end}
-{synopt:{cmd:e(vcetype)}}{cmd:Robust} for robust, clustered, Driscoll-Kraay and HAC errors; {cmd:Robust HC2}, {cmd:Robust HC3}, {cmd:CRV3}, {cmd:Conley}{p_end}
-{synopt:{cmd:e(kernel)}, {cmd:e(tvar)}, {cmd:e(ivar)}, {cmd:e(bwchoice)}, {cmd:e(hacsubtitleV)}, {cmd:e(hacsubtitleV2)}}kernel variances, as {help fereg##results:fereg}{p_end}
+{synopt:{cmd:e(vce)}}{cmd:oim}, {cmd:robust}, {cmd:cluster}, {cmd:dkraay}, {cmd:hc2}, {cmd:hc3}, {cmd:crv3}, {cmd:conley}, {cmd:bootstrap}, or {cmd:ivreghdfe}'s description with a kernel{p_end}
+{synopt:{cmd:e(vcetype)}}{cmd:Robust} for robust, clustered, Driscoll-Kraay and HAC errors; {cmd:Robust HC2}, {cmd:Robust HC3}, {cmd:CRV3}, {cmd:Conley}, {cmd:Bootstrap}{p_end}
+{synopt:{cmd:e(kernel)}, {cmd:e(tvar)}, {cmd:e(ivar)}, {cmd:e(bwchoice)}, {cmd:e(hacsubtitleV)}, {cmd:e(hacsubtitleV2)}}kernel variances, as {help fixreg##results:fixreg}{p_end}
 {synopt:{cmd:e(conley_lat)}, {cmd:e(conley_lon)}, {cmd:e(conley_distance)}}Conley coordinates and distance{p_end}
 {synopt:{cmd:e(clustvar)}}cluster variables{p_end}
 {synopt:{cmd:e(clustvar#)}}#th cluster variable{p_end}
@@ -483,8 +487,8 @@ With {opt analytical}, {opt jackknife} or {opt ape} also:
 {synopt:{cmd:e(d)}}name of the variable saved by {opt d()}{p_end}
 {synopt:{cmd:e(wtype)}}weight type{p_end}
 {synopt:{cmd:e(wexp)}}weight expression{p_end}
-{synopt:{cmd:e(predict)}}{cmd:felogit_p}{p_end}
-{synopt:{cmd:e(estat_cmd)}}{cmd:fereg_estat}{p_end}
+{synopt:{cmd:e(predict)}}{cmd:fixlogit_p}{p_end}
+{synopt:{cmd:e(estat_cmd)}}{cmd:fixreg_estat}{p_end}
 {synopt:{cmd:e(footnote)}}{cmd:_rf_footnote}{p_end}
 {synopt:{cmd:e(marginsok)}}predictions allowed by {cmd:margins}{p_end}
 {synopt:{cmd:e(marginsnotok)}}predictions not allowed by {cmd:margins}{p_end}
@@ -523,10 +527,10 @@ With {opt analytical}, {opt jackknife} or {opt ape} also:
 UTS Business School, University of Technology Sydney{break}
 Sydney, Australia{break}
 {browse "mailto:leo.liu@uts.edu.au":leo.liu@uts.edu.au}{break}
-{browse "https://github.com/leoliu0/fereg":github.com/leoliu0/fereg}{p_end}
+{browse "https://github.com/leoliu0/fixreg":github.com/leoliu0/fixreg}{p_end}
 
 {pstd}
-The IRLS algorithm, separation checks and displays of {cmd:felogit} follow {cmd:ppmlhdfe} by Sergio Correia,
+The IRLS algorithm, separation checks and displays of {cmd:fixlogit} follow {cmd:ppmlhdfe} by Sergio Correia,
 Paulo Guimar{c a~}es and Thomas Zylkin (MIT license):{p_end}
 
 {phang}Correia, S., P. Guimar{c a~}es, and T. Zylkin. 2020. Fast Poisson estimation with high-dimensional fixed effects.
@@ -535,7 +539,7 @@ Paulo Guimar{c a~}es and Thomas Zylkin (MIT license):{p_end}
 {pstd}
 The bias corrections, average partial effects and jackknives follow {cmd:logitfe} 3.0.3 by Mario Cruz-Gonzalez,
 Iv{c a'}n Fern{c a'}ndez-Val and Martin Weidner, with the corrections listed under
-{help felogit##logitfe:differences from logitfe}; the variance of the average partial effects and the network
+{help fixlogit##logitfe:differences from logitfe}; the variance of the average partial effects and the network
 correction follow {cmd:alpaca} 0.3.5 by Amrei Stammann:{p_end}
 
 {phang}Cruz-Gonzalez, M., I. Fern{c a'}ndez-Val, and M. Weidner. 2017. Bias corrections for probit and logit models with

@@ -1,4 +1,4 @@
-*! version 0.5.1  fereg: estimation header (adapted from reghdfe_header.ado of reghdfe 6.13.1, MIT, (c) Sergio Correia)
+*! version 0.6.3  fixreg: estimation header (adapted from reghdfe_header.ado of reghdfe 6.13.1, MIT, (c) Sergio Correia)
 program _rf_header
 	version 16
 	if !c(noisily) exit
@@ -30,6 +30,9 @@ program _rf_header
 
 	*N obs
 	.`right'.Arrpush `C3' "Number of obs" `C4' "= " as res %`c4wfmt'.0fc e(N)
+	if ("`e(vce)'" == "bootstrap" & !missing(e(N_reps))) {
+		.`right'.Arrpush `C3' "Replications" `C4' "= " as res %`c4wfmt'.0fc e(N_reps)
+	}
 
 	* Ftest
 	if `"`e(chi2)'"' != "" | "`e(df_r)'" == "" {
@@ -78,12 +81,13 @@ program _rf_header
 		.`left'.Arrpush "" // Empty
 	}
 
-	* Clusters
+	* Clusters and strata
 	local kr = `.`right'.arrnels' // number of elements in the right header
 	local kl = `.`left'.arrnels' // number of elements in the left header
 	local N_clustervars = e(N_clustervars)
 	if (`N_clustervars'==.) local N_clustervars 0
-	local space = `kr' - `kl' - `N_clustervars'
+	local has_strata = ("`e(vce)'" == "bootstrap" & !missing(e(N_strata)))
+	local space = `kr' - `kl' - `N_clustervars' - `has_strata'
 	local clustvar = e(clustvar)
 	forv i=1/`space' {
 		.`left'.Arrpush ""
@@ -93,13 +97,16 @@ program _rf_header
 		local num = e(N_clust`i')
 		.`left'.Arrpush `C1' "Number of clusters (" as res "`cluster'" as text  ") " `C2' as text "= " as res %`c2wfmt'.0fc `num'
 	}
+	if (`has_strata') {
+		.`left'.Arrpush `C1' "Number of strata (" as res "`e(strata)'" as text ") " `C2' as text "= " as res %`c2wfmt'.0fc e(N_strata)
+	}
 
 	* Driscoll-Kraay bandwidth
 	if ("`e(vce)'" == "dkraay" & e(dkraay_bw) < .) {
 		.`left'.Arrpush `C1' "DK Bandwidth" `C2' "= " as res %`c2wfmt'.0fc e(dkraay_bw)
 	}
 
-	* fereg: kernel variances (ivreghdfe's lines) and the Conley cutoff
+	* fixreg: kernel variances (ivreghdfe's lines) and the Conley cutoff
 	if ("`e(kernel)'" != "") {
 		.`left'.Arrpush `C1' "  kernel=`e(kernel)'; bandwidth=" as res e(bw)
 		if ("`e(bwchoice)'" != "") .`left'.Arrpush `C1' "  `e(bwchoice)'"
@@ -123,7 +130,7 @@ program HeaderDisplay
 		di
 		if `"`title1'"' != "" {
 				* (reghdfe_header displays an undefined local here, i.e. an empty line; reghdfe's own
-				* titles always fit the left column, fereg's kernel titles may not)
+				* titles always fit the left column, fixreg's kernel titles may not)
 				di as txt `"`title1'"'
 				forval i = 2/5 {
 					if `"`title`i''"' != "" {

@@ -1,44 +1,44 @@
 {smcl}
-{* *! version 0.5.1}{...}
+{* *! version 0.6.3}{...}
 {vieweralsosee "reghdfe" "help reghdfe"}{...}
-{vieweralsosee "feppml" "help feppml"}{...}
-{vieweralsosee "felogit" "help felogit"}{...}
+{vieweralsosee "fixppml" "help fixppml"}{...}
+{vieweralsosee "fixlogit" "help fixlogit"}{...}
 {vieweralsosee "[R] areg" "help areg"}{...}
-{viewerjumpto "Syntax" "fereg##syntax"}{...}
-{viewerjumpto "Absorb syntax" "fereg##absorb"}{...}
-{viewerjumpto "Description" "fereg##description"}{...}
-{viewerjumpto "Options" "fereg##options"}{...}
-{viewerjumpto "Variance estimators" "fereg##variance"}{...}
-{viewerjumpto "Accepted but ignored, and unsupported options" "fereg##ignored"}{...}
-{viewerjumpto "Differences from reghdfe" "fereg##differences"}{...}
-{viewerjumpto "Postestimation" "fereg##postestimation"}{...}
-{viewerjumpto "Examples" "fereg##examples"}{...}
-{viewerjumpto "Stored results" "fereg##results"}{...}
-{viewerjumpto "Author" "fereg##author"}{...}
+{viewerjumpto "Syntax" "fixreg##syntax"}{...}
+{viewerjumpto "Absorb syntax" "fixreg##absorb"}{...}
+{viewerjumpto "Description" "fixreg##description"}{...}
+{viewerjumpto "Options" "fixreg##options"}{...}
+{viewerjumpto "Variance estimators" "fixreg##variance"}{...}
+{viewerjumpto "Accepted but ignored, and unsupported options" "fixreg##ignored"}{...}
+{viewerjumpto "Differences from reghdfe" "fixreg##differences"}{...}
+{viewerjumpto "Postestimation" "fixreg##postestimation"}{...}
+{viewerjumpto "Examples" "fixreg##examples"}{...}
+{viewerjumpto "Stored results" "fixreg##results"}{...}
+{viewerjumpto "Author" "fixreg##author"}{...}
 {title:Title}
 
 {p2colset 5 16 18 2}{...}
-{p2col :{cmd:fereg} {hline 2}}Fast linear regression with multiple high-dimensional fixed effects (compiled plugin){p_end}
+{p2col :{cmd:fixreg} {hline 2}}Fast linear regression with multiple high-dimensional fixed effects (compiled plugin){p_end}
 {p2colreset}{...}
 
 
 {marker syntax}{...}
 {title:Syntax}
 
-{p 8 15 2}{cmd:fereg}
+{p 8 15 2}{cmd:fixreg}
 {depvar} [{indepvars}]
 {ifin} {weight}
-[{cmd:,} {opth a:bsorb(fereg##absorb:absvars)} {help fereg##options_table:options}]
+[{cmd:,} {opth a:bsorb(fixreg##absorb:absvars)} {help fixreg##options_table:options}]
 {p_end}
 
-{p 8 15 2}{cmd:fereg}
+{p 8 15 2}{cmd:fixreg}
 {depvar} [{it:exogvars}] {cmd:(}{it:endogvars} {cmd:=} {it:instruments}{cmd:)} [{it:exogvars}]
 {ifin} {weight}
-[{cmd:,} {opth a:bsorb(fereg##absorb:absvars)} {opt first} {opt ffirst} {help fereg##options_table:options}]
+[{cmd:,} {opth a:bsorb(fixreg##absorb:absvars)} {opt first} {opt ffirst} {help fixreg##options_table:options}]
 {p_end}
 
 {pstd}
-{cmd:fereg} is a drop-in replacement for {help reghdfe} 6.13.1 for linear models, and for {cmd:ivreghdfe} 1.1.4
+{cmd:fixreg} is a drop-in replacement for {help reghdfe} 6.13.1 for linear models, and for {cmd:ivreghdfe} 1.1.4
 for 2SLS: same syntax, same defaults, same output and the same stored results, computed by a parallel compiled
 solver.
 {it:indepvars} may contain factor variables and time-series operators; see {help fvvarlist} and {help tsvarlist}.
@@ -57,19 +57,19 @@ supported.
 {synopthdr}
 {synoptline}
 {syntab:Fixed effects}
-{synopt :{opth a:bsorb(fereg##absorb:absvars)}}categorical variables (and interactions/slopes) to absorb{p_end}
+{synopt :{opth a:bsorb(fixreg##absorb:absvars)}}categorical variables (and interactions/slopes) to absorb{p_end}
 {synopt :{cmdab:a:bsorb(}{it:...}{cmd:,} {cmdab:save:fe)}}save every fixed effect as {it:__hdfe#__} (also {cmd:generate}){p_end}
 {synopt :{cmdab:a:bsorb(}{it:...}{cmd:,} {cmd:replace)}}overwrite existing target variables{p_end}
 {synopt :{opt noa:bsorb}}absorb only the constant (same as omitting {opt absorb()}){p_end}
 
 {syntab:Model}
-{synopt :{opth vce:(fereg##vce:vcetype)}}{opt un:adjusted} (default), {opt r:obust}, {opt cl:uster} {it:clustervars} (multi-way allowed), {opt dk:raay} [{it:#}], {opt hc2}, {opt hc3}, {opt crv3} {it:clustervars}, or {opt conley} {it:latvar lonvar}[{cmd:,} {it:conley_options}]{p_end}
+{synopt :{opth vce:(fixreg##vce:vcetype)}}{opt un:adjusted} (default), {opt r:obust}, {opt cl:uster} {it:clustervars} (multi-way allowed), {opt dk:raay} [{it:#}], {opt hc2}, {opt hc3}, {opt crv3} {it:clustervars}, {opt conley} {it:latvar lonvar}[{cmd:,} {it:conley_options}], or {opt boot:strap} [{it:clustvar}][{cmd:,} {it:bs_options}]{p_end}
 {synopt :{opth cl:uster(varlist)}}synonym of {cmd:vce(cluster} {it:varlist}{cmd:)}{p_end}
-{synopt :{opth res:iduals(newvar)}}save the regression residuals; required by several {help fereg##postestimation:predict} options{p_end}
+{synopt :{opth res:iduals(newvar)}}save the regression residuals; required by several {help fixreg##postestimation:predict} options{p_end}
 {synopt :{opt res:iduals}}save the residuals in {it:_reghdfe_resid} (overwritten if it exists){p_end}
 {synopt :{opt nocons:tant}}do not report the constant{p_end}
 {synopt :{opt keepsin:gletons}}do not drop singleton groups (not recommended){p_end}
-{synopt :{opt wild:boot(spec)}}wild bootstrap inference ({help fereg##wildboot:syntax and options}){p_end}
+{synopt :{opt wild:boot(spec)}}wild bootstrap inference ({help fixreg##wildboot:syntax and options}){p_end}
 
 {syntab:Kernel (HAC) variances, as ivreghdfe}
 {synopt :{opt bw(#|auto)}}kernel bandwidth; with {cmd:vce(robust)} heteroskedasticity- and autocorrelation-consistent (HAC), without it autocorrelation-consistent (AC){p_end}
@@ -79,7 +79,7 @@ supported.
 {synopt :{opt psd0}, {opt psda}}make the kernel-weighted covariance of the moments positive semidefinite{p_end}
 
 {syntab:Degrees of freedom}
-{synopt :{opth dof:adjustments(fereg##dof:list)}}{opt all} (default), {opt none}, or any of {opt first:pair}|{opt pair:wise}, {opt cl:usters}, {opt cont:inuous}{p_end}
+{synopt :{opth dof:adjustments(fixreg##dof:list)}}{opt all} (default), {opt none}, or any of {opt first:pair}|{opt pair:wise}, {opt cl:usters}, {opt cont:inuous}{p_end}
 {synopt :{opth groupv:ar(newvar)}}save the identifier of the first mobility group{p_end}
 
 {syntab:Optimization and performance}
@@ -126,7 +126,7 @@ Variable abbreviations are expanded.
 {it:target}{cmd:=} saves the estimated fixed effect in the new variable {it:target}; a term with slopes also
 creates {it:target}{cmd:Slope1}, {it:target}{cmd:Slope2}, .... The suboption {cmd:savefe} saves every
 term ({it:__hdfe1__}, {it:__hdfe2__Slope1}, ...). Saved fixed effects are labeled {cmd:[FE]} {it:term}.
-As in {cmd:reghdfe}, variables named {it:__hdfe*} are dropped at the start of every {cmd:fereg} call.
+As in {cmd:reghdfe}, variables named {it:__hdfe*} are dropped at the start of every {cmd:fixreg} call.
 {cmd:replace} overwrites existing target variables.
 
 
@@ -134,7 +134,7 @@ As in {cmd:reghdfe}, variables named {it:__hdfe*} are dropped at the start of ev
 {title:Description}
 
 {pstd}
-{cmd:fereg} estimates linear regressions with any number of absorbed fixed effects, heterogeneous slopes,
+{cmd:fixreg} estimates linear regressions with any number of absorbed fixed effects, heterogeneous slopes,
 and unadjusted, robust or multi-way clustered standard errors, following the conventions of {cmd:reghdfe}
 6.13.1: the same sample (singletons are dropped iteratively), the same degrees-of-freedom corrections
 ({it:absorbed degrees of freedom} table), the same collinearity rules and messages, the same small-sample
@@ -154,8 +154,8 @@ of threads.
 {dlgtab:Fixed effects}
 
 {phang}
-{opt absorb(absvars)} lists the fixed effects; see {help fereg##absorb:absorb syntax}.
-Without {opt absorb()} (or with {opt noabsorb}) only the constant is absorbed and {cmd:fereg} is a
+{opt absorb(absvars)} lists the fixed effects; see {help fixreg##absorb:absorb syntax}.
+Without {opt absorb()} (or with {opt noabsorb}) only the constant is absorbed and {cmd:fixreg} is a
 plain least-squares regression.
 
 {marker vce}{...}
@@ -168,14 +168,14 @@ Several cluster variables give multi-way clustering (Cameron, Gelbach and Miller
 adjustment applied when the variance matrix is not positive semidefinite. A cluster variable may be an
 interaction such as {it:firm#year}, and may be a string variable. {cmd:pweight}s imply {cmd:vce(robust)} and
 cannot be combined with {cmd:vce(unadjusted)}. The time-series, leverage-based, jackknife and spatial
-variances ({opt dkraay}, {opt hc2}, {opt hc3}, {opt crv3}, {opt conley} and the kernel options) are described
-in {help fereg##variance:Variance estimators}.
+variances ({opt dkraay}, {opt hc2}, {opt hc3}, {opt crv3}, {opt conley}, {opt bootstrap} and the kernel options) are described
+in {help fixreg##variance:Variance estimators}.
 
 {phang}
 {opt residuals(newvar)} saves the residuals; {opt residuals} without a name uses {it:_reghdfe_resid}.
 
 {phang}
-{opt noconstant} suppresses the reported constant. By default, as in {cmd:reghdfe}, {cmd:fereg} reports a
+{opt noconstant} suppresses the reported constant. By default, as in {cmd:reghdfe}, {cmd:fixreg} reports a
 constant (the mean of the fixed effects) whenever a fixed effect has an intercept, so that {cmd:margins} works.
 
 {phang}
@@ -218,7 +218,7 @@ error of every partialled-out variable (in the weighted sum-of-squares norm) is 
 {phang}
 {opt threads(#)} sets the number of threads used by the plugin; 0 (default) uses all logical CPUs.
 The results do not depend on the number of threads. On Linux, with as many threads as physical
-cores, each thread is bound to its own core; the environment variable {cmd:FEREG_PIN=0} turns this off.
+cores, each thread is bound to its own core; the environment variable {cmd:FIXREG_PIN=0} turns this off.
 
 {phang}
 {opt serialio} reads the data from Stata with a single thread.
@@ -231,8 +231,8 @@ cores, each thread is bound to its own core; the environment variable {cmd:FEREG
 {title:Variance estimators}
 
 {pstd}
-Each estimator follows the command that defines it in Stata; where no Stata command does, {cmd:fereg} borrows
-the definition named below (marked {it:fereg extension}). With the kernel options and {cmd:vce(dkraay)} the data
+Each estimator follows the command that defines it in Stata; where no Stata command does, {cmd:fixreg} borrows
+the definition named below (marked {it:fixreg extension}). With the kernel options and {cmd:vce(dkraay)} the data
 must be {help tsset} or {help xtset}; the time variable is {cmd:_dta[_TStvar]}, the panel variable
 {cmd:_dta[_TSpanel]} and the period {cmd:_dta[_TSdelta]}, read as {cmd:reghdfe} and {cmd:ivreghdfe} read them.
 Observations with a missing time variable (and, with a kernel on panel data, panel variable) or coordinate are
@@ -266,8 +266,8 @@ The small-sample factors are {cmd:ivreghdfe}'s with the absorbed degrees of free
 N/(N-K-df_a) without a cluster, (N-1)/(N-K-df_a) G/(G-1) with one (G = periods, or the smaller of panels and
 periods). Options, error messages, {cmd:e(vce)}, {cmd:e(kernel)}, {cmd:e(bw)}, {cmd:e(tvar)}, {cmd:e(ivar)},
 {cmd:e(bwchoice)}, {cmd:e(hacsubtitleV)} and the header lines are those of {cmd:ivreghdfe}. {cmd:fweight}s are not
-allowed, as in {cmd:ivreghdfe}. With OLS, {cmd:fereg} posts {cmd:reghdfe}'s results and shows the
-{cmd:ivreghdfe} description of the variance in the header ({it:fereg extension} of {cmd:reghdfe}, which has no
+allowed, as in {cmd:ivreghdfe}. With OLS, {cmd:fixreg} posts {cmd:reghdfe}'s results and shows the
+{cmd:ivreghdfe} description of the variance in the header ({it:fixreg extension} of {cmd:reghdfe}, which has no
 kernel options; the numbers equal {cmd:ivreghdfe}'s without endogenous regressors).
 
 {phang}
@@ -279,7 +279,7 @@ factor, and {cmd:fweight}s count as repeated observations. {cmd:pweight}s are no
 with instrumental variables (error 198, {cmd:ivreghdfe}'s message).
 
 {phang}
-{opt vce(crv3 clustervars)} ({it:fereg extension}; the CRV3 of MacKinnon, Nielsen and Webb 2023, as defined
+{opt vce(crv3 clustervars)} ({it:fixreg extension}; the CRV3 of MacKinnon, Nielsen and Webb 2023, as defined
 by {cmd:pyfixest}): the leave-one-cluster-out jackknife sum_g (b_(-g) - b)(b_(-g) - b)', centered at the
 full-sample estimate, times the cluster small-sample factor of the model ({cmd:reghdfe}'s for OLS,
 {cmd:ivreghdfe}'s for IV); several cluster variables combine by inclusion-exclusion with the multi-way
@@ -288,19 +288,29 @@ regressors times b_(-g) over the observations outside the cluster. IV allows at 
 
 {phang}
 {opt vce(conley latvar lonvar} [{cmd:,} {opt cut:off(#)} {opt pix:el(#)} {opt dist:ance(triangular|spherical)}]{cmd:)}
-({it:fereg extension}; the Conley (1999) spatial variance of {cmd:fixest} 0.14.2): scores of observations
+({it:fixreg extension}; the Conley (1999) spatial variance of {cmd:fixest} 0.14.2): scores of observations
 within {opt cutoff()} kilometers of each other (uniform kernel) are correlated; latitude and longitude are in
 degrees. Without {opt cutoff()} the cutoff is {cmd:fixest}'s data-driven choice (stored in
 {cmd:e(conley_cutoff)}). {opt pixel(#)} (km, default 0) first sums the scores within grid cells of that size;
 {opt distance()} is {cmd:fixest}'s planar approximation ({cmd:triangular}, default) or the great-circle distance
 ({cmd:spherical}). The small-sample factor is N/(N-df_m-df_a), and e(df_r) = N-df_m-df_a.
 
+{phang}
+{opt vce(bootstrap} [{it:clustvar}] [{cmd:,} {opt r:eps(#)} {opt seed(#)} {opt cl:uster(var)} {opt st:rata(varlist)} {opt l:evel(#)}]{cmd:)}
+(also {opt bs}, {opt boot}): native nonparametric pairs or one-way cluster bootstrap (clustered when
+{it:clustvar} or {opt cluster()} is given, optionally stratified by {opt strata()}). Uses thread-independent
+replications, empirical VCE with (B_ok - 1) denominator (no small-sample adjustment), normal z inference, and
+stores {cmd:e(b_bs)}, {cmd:e(bias)}, {cmd:e(se)}, {cmd:e(z0)}, {cmd:e(reps)}, {cmd:e(ci_normal)},
+{cmd:e(ci_percentile)} and {cmd:e(ci_bc)} for {cmd:estat bootstrap}. Cannot be combined with {opt wildboot()},
+HAC/kernel options, multi-way clustering, or unclustered {cmd:fweight}s (which are allowed when
+clustered). With fine fixed effects (small group size), pairs bootstrap can inflate variance; prefer clustering at the fixed-effect level.
+
 
 {marker ignored}{...}
 {title:Accepted but ignored, and unsupported options}
 
 {pstd}
-Solver-tuning options of {cmd:reghdfe} are accepted and ignored with a note, because {cmd:fereg} uses its own
+Solver-tuning options of {cmd:reghdfe} are accepted and ignored with a note, because {cmd:fixreg} uses its own
 solver: {opt technique()}, {opt transform()}, {opt acceleration()}, {opt preconditioner()}, {opt poolsize()} and
 {opt compact}.
 
@@ -319,15 +329,15 @@ estimators only 2SLS is available, and of its variance options {opt sw}, {opt ce
 other than the first (the one with the most categories) has a weighted mean of zero, and the first absorbs the
 shift. Only their sum per observation (the {cmd:d} prediction) is unique; how the sum splits across fixed effects
 depends on the algorithm and differs from {cmd:reghdfe}'s split.{p_end}
-{phang2}o {cmd:e(ic)} reports the iterations of {cmd:fereg}'s solver, which differ from {cmd:reghdfe}'s.
-Estimation messages read "(fereg converged in # iterations)".{p_end}
+{phang2}o {cmd:e(ic)} reports the iterations of {cmd:fixreg}'s solver, which differ from {cmd:reghdfe}'s.
+Estimation messages read "(fixreg converged in # iterations)".{p_end}
 {phang2}o String variables are allowed inside fixed-effect and cluster interactions ({cmd:reghdfe} rejects them).{p_end}
-{phang2}o {cmd:e(estat_cmd)} is {cmd:fereg_estat} (OLS), which provides the subcommands of {cmd:reghdfe_estat}
-({cmd:estat summarize}, {cmd:estat vce}, {cmd:estat ic}); unlike {cmd:reghdfe_estat}, {cmd:estat summarize}
-passes its variable list and options on to {help estat summarize}. After IV estimation it is not set, as after
-{cmd:ivreghdfe}.{p_end}
+{phang2}o {cmd:e(estat_cmd)} is {cmd:fixreg_estat} (OLS, and IV with {cmd:vce(bootstrap)}), which provides
+{cmd:estat bootstrap} as well as the subcommands of {cmd:reghdfe_estat} ({cmd:estat summarize}, {cmd:estat vce},
+{cmd:estat ic}); unlike {cmd:reghdfe_estat}, {cmd:estat summarize} passes its variable list and options on to
+{help estat summarize}. After non-bootstrap IV estimation it is not set, as after {cmd:ivreghdfe}.{p_end}
 {phang2}o When the model fits the data exactly (residual sum of squares at most 1e-20 times the total sum of
-squares), {cmd:fereg} prints a note after the table that the standard errors are not meaningful
+squares), {cmd:fixreg} prints a note after the table that the standard errors are not meaningful
 ({cmd:reghdfe} prints nothing). The stored results are not affected.{p_end}
 {phang2}o The mobility-group identifiers saved by {opt groupvar()} describe the same groups as {cmd:reghdfe}'s but
 may be numbered differently.{p_end}
@@ -336,8 +346,8 @@ collinearity notes rather than after them.{p_end}
 {phang2}o After the Cameron-Gelbach-Miller adjustment of multi-way clustered standard errors, {cmd:reghdfe}
 sometimes posts a zero {cmd:e(V)} (standard errors shown as "."), with the warning "variance matrix is
 nonsymmetric or highly singular", because the two triangles of its adjusted matrix differ in the last digit;
-{cmd:fereg} posts the adjusted matrix.{p_end}
-{phang2}o Extensions of the variance options (see {help fereg##variance:Variance estimators}): the
+{cmd:fixreg} posts the adjusted matrix.{p_end}
+{phang2}o Extensions of the variance options (see {help fixreg##variance:Variance estimators}): the
 {cmd:ivreghdfe} kernel options, {cmd:vce(hc2)}, {cmd:vce(hc3)}, {cmd:vce(crv3)} and {cmd:vce(conley)}.
 {cmd:ivreghdfe}'s combination errors are raised before estimation (after the singleton message in
 {cmd:ivreghdfe}), and an error code of 9 is kept where {cmd:reghdfe} uses it ({cmd:vce(dkraay)}).{p_end}
@@ -364,31 +374,33 @@ nonsymmetric or highly singular", because the two triangles of its adjusted matr
 {help test}, {help lincom}, {help nlcom}, {help estimates} and {help margins} work as after {cmd:regress}
 ({cmd:margins} uses the xb component; {cmd:residuals} and {cmd:score} are not allowed in {cmd:margins}).
 {cmd:estat summarize}, {cmd:estat vce} and {cmd:estat ic} work as after {cmd:reghdfe} ({cmd:estat ic} counts
-e(df_m) + 1 parameters). Typing {cmd:fereg} without arguments replays the results.
+e(df_m) + 1 parameters). Typing {cmd:fixreg} without arguments replays the results.
 
 
 {marker examples}{...}
 {title:Examples}
 
 {phang2}{cmd:. webuse nlswork, clear}{p_end}
-{phang2}{cmd:. fereg ln_wage age ttl_exp tenure, absorb(idcode year occ_code) vce(cluster idcode)}{p_end}
-{phang2}{cmd:. fereg ln_wage age i.race c.age#c.age, absorb(idcode year) vce(cluster idcode year)}{p_end}
-{phang2}{cmd:. fereg ln_wage tenure, absorb(fe1=idcode fe2=year##c.age) residuals(res)}{p_end}
+{phang2}{cmd:. fixreg ln_wage age ttl_exp tenure, absorb(idcode year occ_code) vce(cluster idcode)}{p_end}
+{phang2}{cmd:. fixreg ln_wage age i.race c.age#c.age, absorb(idcode year) vce(cluster idcode year)}{p_end}
+{phang2}{cmd:. fixreg ln_wage tenure, absorb(fe1=idcode fe2=year##c.age) residuals(res)}{p_end}
 {phang2}{cmd:. predict double dhat, d}{p_end}
-{phang2}{cmd:. fereg ln_wage tenure [aw=hours], absorb(idcode ind_code#year) threads(8)}{p_end}
+{phang2}{cmd:. fixreg ln_wage tenure [aw=hours], absorb(idcode ind_code#year) threads(8)}{p_end}
 {phang2}{cmd:. xtset idcode year}{p_end}
-{phang2}{cmd:. fereg ln_wage age ttl_exp tenure, absorb(idcode) vce(dkraay 3)}{p_end}
-{phang2}{cmd:. fereg ln_wage age (tenure = union south), absorb(idcode) vce(robust) bw(3) kernel(parzen)}{p_end}
-{phang2}{cmd:. fereg ln_wage age ttl_exp tenure, absorb(idcode year) vce(hc3)}{p_end}
-{phang2}{cmd:. fereg ln_wage age ttl_exp tenure, absorb(idcode year) vce(crv3 ind_code)}{p_end}
-{phang2}{cmd:. fereg ln_wage age ttl_exp tenure, absorb(idcode year) vce(cluster idcode) wildboot(tenure = 0, reps(999) seed(42))}{p_end}
+{phang2}{cmd:. fixreg ln_wage age ttl_exp tenure, absorb(idcode) vce(dkraay 3)}{p_end}
+{phang2}{cmd:. fixreg ln_wage age (tenure = union south), absorb(idcode) vce(robust) bw(3) kernel(parzen)}{p_end}
+{phang2}{cmd:. fixreg ln_wage age ttl_exp tenure, absorb(idcode year) vce(hc3)}{p_end}
+{phang2}{cmd:. fixreg ln_wage age ttl_exp tenure, absorb(idcode year) vce(crv3 ind_code)}{p_end}
+{phang2}{cmd:. fixreg ln_wage age ttl_exp tenure, absorb(idcode year) vce(cluster idcode) wildboot(tenure = 0, reps(999) seed(42))}{p_end}
+{phang2}{cmd:. fixreg ln_wage age ttl_exp tenure, absorb(idcode year) vce(bootstrap idcode, reps(99) seed(42))}{p_end}
+{phang2}{cmd:. estat bootstrap, all}{p_end}
 
 
 {marker results}{...}
 {title:Stored results}
 
 {pstd}
-{cmd:fereg} stores the following in {cmd:e()}:
+{cmd:fixreg} stores the following in {cmd:e()}:
 
 {synoptset 24 tabbed}{...}
 {p2col 5 24 28 2: Scalars}{p_end}
@@ -432,10 +444,12 @@ e(df_m) + 1 parameters). Typing {cmd:fereg} without arguments replays the result
 {synopt:{cmd:e(wb_reps)}, {cmd:e(wb_reps_feasible)}, {cmd:e(wb_q)}}bootstrap replications, feasible count, and restrictions count{p_end}
 {synopt:{cmd:e(wb_full_enum)}, {cmd:e(wb_impose_null)}, {cmd:e(wb_ssc)}, {cmd:e(wb_level)}}full-enumeration flag, null-imposed flag, small-sample factor, and CI level{p_end}
 {synopt:{cmd:e(wb_n_clust)}, {cmd:e(wb_point)}, {cmd:e(wb_se)}, {cmd:e(wb_ci_lo)}, {cmd:e(wb_ci_hi)}}bootstrap clusters, point estimate, bootstrap SE, and CI endpoints ({cmd:q = 1}){p_end}
+{synopt:{cmd:e(N_reps)}, {cmd:e(N_misreps)}, {cmd:e(bs_seed)}, {cmd:e(level)}, {cmd:e(N_strata)}, {cmd:e(bs_version)}}nonparametric bootstrap counts, seed, level, strata, and version ({cmd:vce(bootstrap)}){p_end}
+{synopt:{cmd:e(chi2)}, {cmd:e(p)}, {cmd:e(chi2df)}}Wald chi-squared test, p-value, and degrees of freedom ({cmd:vce(bootstrap)}){p_end}
 
 {synoptset 24 tabbed}{...}
 {p2col 5 24 28 2: Macros}{p_end}
-{synopt:{cmd:e(cmd)}}{cmd:fereg}{p_end}
+{synopt:{cmd:e(cmd)}}{cmd:fixreg}{p_end}
 {synopt:{cmd:e(cmdline)}}command as typed{p_end}
 {synopt:{cmd:e(model)}}{cmd:ols}{p_end}
 {synopt:{cmd:e(depvar)}}name of the dependent variable{p_end}
@@ -447,8 +461,10 @@ e(df_m) + 1 parameters). Typing {cmd:fereg} without arguments replays the result
 {synopt:{cmd:e(title2)}}{cmd:Absorbing # HDFE group(s)}{p_end}
 {synopt:{cmd:e(title3)}}{cmd:Statistics robust to heteroskedasticity} (clustered errors, {cmd:dkraay}, {cmd:conley}); with a kernel, {cmd:e(hacsubtitleV)}{p_end}
 {synopt:{cmd:e(title4)}}{cmd:and autocorrelation (Driscoll-Kraay)} ({cmd:dkraay}), {cmd:and spatial correlation (Conley)} ({cmd:conley}); with a kernel, {cmd:e(hacsubtitleV2)}{p_end}
-{synopt:{cmd:e(vce)}}{cmd:ols}, {cmd:robust}, {cmd:cluster}, {cmd:dkraay}, {cmd:hc2}, {cmd:hc3}, {cmd:crv3} or {cmd:conley}; with a kernel, {cmd:ivreghdfe}'s description (e.g. {cmd:robust hac bartlett bw=3}){p_end}
-{synopt:{cmd:e(vcetype)}}{cmd:Robust} for robust, clustered, Driscoll-Kraay and HAC errors; {cmd:Robust HC2}, {cmd:Robust HC3} ({cmd:regress}); {cmd:CRV3}; {cmd:Conley}{p_end}
+{synopt:{cmd:e(vce)}}{cmd:ols}, {cmd:robust}, {cmd:cluster}, {cmd:dkraay}, {cmd:hc2}, {cmd:hc3}, {cmd:crv3}, {cmd:conley} or {cmd:bootstrap}; with a kernel, {cmd:ivreghdfe}'s description (e.g. {cmd:robust hac bartlett bw=3}){p_end}
+{synopt:{cmd:e(vcetype)}}{cmd:Robust} for robust, clustered, Driscoll-Kraay and HAC errors; {cmd:Robust HC2}, {cmd:Robust HC3} ({cmd:regress}); {cmd:CRV3}; {cmd:Conley}; {cmd:Bootstrap}{p_end}
+{synopt:{cmd:e(prefix)}}{cmd:bootstrap} ({cmd:vce(bootstrap)}){p_end}
+{synopt:{cmd:e(seed)}, {cmd:e(strata)}, {cmd:e(chi2type)}}bootstrap seed string, strata variable, and {cmd:Wald} ({cmd:vce(bootstrap)}){p_end}
 {synopt:{cmd:e(kernel)}}kernel ({cmd:Bartlett}, {cmd:Parzen}, {cmd:Truncated}, {cmd:Tukey-Hanning}, {cmd:Tukey-Hamming}, {cmd:Quadratic Spectral}, {cmd:Danielle}, {cmd:Tent}){p_end}
 {synopt:{cmd:e(tvar)}, {cmd:e(ivar)}}time and panel variables of the kernel{p_end}
 {synopt:{cmd:e(bwchoice)}}bandwidth selection of {cmd:bw(auto)}{p_end}
@@ -459,8 +475,8 @@ e(df_m) + 1 parameters). Typing {cmd:fereg} without arguments replays the result
 {synopt:{cmd:e(wtype)}}weight type{p_end}
 {synopt:{cmd:e(wexp)}}weight expression{p_end}
 {synopt:{cmd:e(resid)}}name of the residuals variable{p_end}
-{synopt:{cmd:e(predict)}}{cmd:fereg_p}{p_end}
-{synopt:{cmd:e(estat_cmd)}}{cmd:fereg_estat} (OLS){p_end}
+{synopt:{cmd:e(predict)}}{cmd:fixreg_p}{p_end}
+{synopt:{cmd:e(estat_cmd)}}{cmd:fixreg_estat} (OLS){p_end}
 {synopt:{cmd:e(footnote)}}{cmd:_rf_footnote}{p_end}
 {synopt:{cmd:e(marginsnotok)}}predictions not allowed by {cmd:margins}{p_end}
 {synopt:{cmd:e(properties)}}{cmd:b V}{p_end}
@@ -472,6 +488,8 @@ e(df_m) + 1 parameters). Typing {cmd:fereg} without arguments replays the result
 {synopt:{cmd:e(V)}}variance-covariance matrix of the estimators{p_end}
 {synopt:{cmd:e(dof_table)}}absorbed degrees of freedom: categories, redundant, coefficients, inexact, nested{p_end}
 {synopt:{cmd:e(wb_ci)}}1 x 2 wild bootstrap confidence interval ({cmd:q = 1}){p_end}
+{synopt:{cmd:e(b_bs)}, {cmd:e(bias)}, {cmd:e(se)}, {cmd:e(z0)}, {cmd:e(reps)}}bootstrap means, bias, SEs, bias-correction z0, and completed replications ({cmd:vce(bootstrap)}){p_end}
+{synopt:{cmd:e(ci_normal)}, {cmd:e(ci_percentile)}, {cmd:e(ci_bc)}}2 x K bootstrap normal, percentile, and BC confidence intervals ({cmd:vce(bootstrap)}){p_end}
 
 {synoptset 24 tabbed}{...}
 {p2col 5 24 28 2: Functions}{p_end}
@@ -485,10 +503,10 @@ e(df_m) + 1 parameters). Typing {cmd:fereg} without arguments replays the result
 UTS Business School, University of Technology Sydney{break}
 Sydney, Australia{break}
 {browse "mailto:leo.liu@uts.edu.au":leo.liu@uts.edu.au}{break}
-{browse "https://github.com/leoliu0/fereg":github.com/leoliu0/fereg}{p_end}
+{browse "https://github.com/leoliu0/fixreg":github.com/leoliu0/fixreg}{p_end}
 
 {pstd}
-{cmd:fereg} reproduces the conventions of {cmd:reghdfe} by Sergio Correia; its header and footnote displays are
+{cmd:fixreg} reproduces the conventions of {cmd:reghdfe} by Sergio Correia; its header and footnote displays are
 adapted from {cmd:reghdfe} (MIT license). Please cite reghdfe when reporting results:{p_end}
 
 {phang}Correia, S. 2016. Linear Models with High-Dimensional Fixed Effects: An Efficient and Feasible Estimator.

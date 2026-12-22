@@ -1,7 +1,7 @@
-*! version 0.5.1  felogit: predict
-program define felogit_p
+*! version 0.6.3  fixlogit: predict
+program define fixlogit_p
 	version 16
-	_assert "`e(cmd)'" == "felogit"
+	_assert "`e(cmd)'" == "fixlogit"
 	_assert "`e(depvar)'" != ""
 
 	* Intercept -scores- (margins sends var* wildcards)
@@ -23,7 +23,7 @@ program define felogit_p
 
 	* Every option except xb and stdp needs the sum of fixed effects
 	if !inlist("`opt'", "xb", "stdp") & ("`e(absvars)'" != "_cons") {
-		_assert `"`e(d)'"' != "", msg("predict `opt' requires the -d- option of felogit")
+		_assert `"`e(d)'"' != "", msg("predict `opt' requires the -d- option of fixlogit")
 		conf double var `e(d)', exact
 	}
 

@@ -1,7 +1,7 @@
-*! version 0.5.1  feppml: predict (port of ppmlhdfe_p.ado of ppmlhdfe 2.3.3, MIT, (c) Sergio Correia, Paulo Guimaraes, Thomas Zylkin)
-program define feppml_p
+*! version 0.6.3  fixppml: predict (port of ppmlhdfe_p.ado of ppmlhdfe 2.3.3, MIT, (c) Sergio Correia, Paulo Guimaraes, Thomas Zylkin)
+program define fixppml_p
 	version 16
-	_assert "`e(cmd)'" == "feppml"
+	_assert "`e(cmd)'" == "fixppml"
 	_assert "`e(depvar)'" != ""
 
 	* Intercept -scores- (margins sends var* wildcards)
@@ -33,7 +33,7 @@ program define feppml_p
 
 	* Every option except -xb- needs the sum of fixed effects
 	if ("`opt'" != "xb") & ("`e(absvars)'" != "_cons") {
-		_assert `"`e(d)'"' != "", msg("predict `opt' requires the -d- option of feppml")
+		_assert `"`e(d)'"' != "", msg("predict `opt' requires the -d- option of fixppml")
 		conf double var `e(d)', exact
 	}
 

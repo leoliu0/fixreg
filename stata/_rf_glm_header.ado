@@ -1,5 +1,5 @@
-*! version 0.5.1  fereg: header of feppml and felogit results
-*! feppml layout from ppmlhdfe_header.ado of ppmlhdfe 2.3.3 (MIT, (c) Sergio Correia, Paulo Guimaraes, Thomas Zylkin)
+*! version 0.6.3  fixreg: header of fixppml and fixlogit results
+*! fixppml layout from ppmlhdfe_header.ado of ppmlhdfe 2.3.3 (MIT, (c) Sergio Correia, Paulo Guimaraes, Thomas Zylkin)
 program _rf_glm_header
 	version 16
 
@@ -13,7 +13,7 @@ Log pseudolikelihood = ###########                Pseudo R2      = ###########
 Number of clusters (#)    = ######
 ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+--*/
 
-	if ("`e(cmd)'" == "feppml") {
+	if ("`e(cmd)'" == "fixppml") {
 		di as text ""
 		di as text "`e(title)'" _c
 		di as text _col(51) "No. of obs" _col(67) "=" _c
@@ -38,7 +38,7 @@ Number of clusters (#)    = ######
 		di as text _col(69) as res %10.4f e(r2_p)
 	}
 	else {
-		* felogit: the layout of Stata's logit header plus the absorbed groups; with a bias
+		* fixlogit: the layout of Stata's logit header plus the absorbed groups; with a bias
 		* correction or APEs, logitfe's title block first (logitfe.ado lines 2398-2406)
 		local llname = cond("`e(vcetype)'" == "Robust", "Log pseudolikelihood", "Log likelihood")
 		if (`"`e(bctitle)'"' != "") {
@@ -71,8 +71,8 @@ Number of clusters (#)    = ######
 
 	local N_clustervars = e(N_clustervars)
 	if (`N_clustervars' == .) local N_clustervars 0
-	* fereg: the second title line of dkraay/conley and the kernel lines (ivreghdfe's)
-	local extra = (`"`e(title4)'"' != "" | "`e(kernel)'" != "" | "`e(vce)'" == "dkraay" | "`e(vce)'" == "conley")
+	* fixreg: the second title line of dkraay/conley, kernel lines, and bootstrap replications/strata
+	local extra = (`"`e(title4)'"' != "" | "`e(kernel)'" != "" | inlist("`e(vce)'", "dkraay", "conley", "bootstrap"))
 	if (`N_clustervars' > 0 | `extra') di as text ""
 	if (`"`e(title4)'"' != "") di as text `"`e(title4)'"'
 	forval i = 1/`N_clustervars' {
@@ -80,6 +80,15 @@ Number of clusters (#)    = ######
 		local num = "`e(N_clust`i')'"
 		di as text "Number of clusters (" as res "`cluster'" as text ")" _col(29) as text "=" _c
 		di as text _col(31) as res %10.0fc `num'
+	}
+	if ("`e(vce)'" == "bootstrap") {
+		if (!missing(e(N_strata))) {
+			di as text "Number of strata (" as res "`e(strata)'" as text ")" _col(29) as text "=" _c
+			di as text _col(31) as res %10.0fc e(N_strata)
+		}
+		if (!missing(e(N_reps))) {
+			di as text "Replications" _col(29) "=" _col(31) as res %10.0fc e(N_reps)
+		}
 	}
 	if ("`e(vce)'" == "dkraay" & e(dkraay_bw) < .) {
 		di as text "DK Bandwidth" _col(29) "=" _col(31) as res %10.0fc e(dkraay_bw)

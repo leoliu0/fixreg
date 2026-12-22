@@ -1,10 +1,10 @@
-*! version 0.5.1  fereg: estat after fereg, feppml and felogit (e(estat_cmd))
+*! version 0.6.3  fixreg: estat after fixreg, fixppml and fixlogit (e(estat_cmd))
 *! Mirrors reghdfe_estat (reghdfe 6.13.1), which is also what estat runs after ppmlhdfe 2.3.3
 *! (its e(estat_cmd) is reghdfe5_estat, the same program): summarize, vce, and ic with
 *! df = e(df_m) + 1. Unlike reghdfe_estat, estat summarize passes its varlist and options on.
-program fereg_estat, rclass
+program fixreg_estat, rclass
 	version 16
-	if !inlist("`e(cmd)'", "fereg", "feppml", "felogit") {
+	if !inlist("`e(cmd)'", "fixreg", "fixppml", "fixlogit") {
 		error 301
 	}
 
@@ -23,6 +23,9 @@ program fereg_estat, rclass
 		local 0 `"`rest'"'
 		syntax [, *]
 		estat_default ic, df(`=e(df_m) + 1') `options'
+	}
+	else if (`"`key'"' == "bs" | (`lkey' >= 4 & `"`key'"' == substr("bootstrap", 1, `lkey'))) {
+		_bs_display `rest'
 	}
 	else {
 		di as error `"invalid subcommand `key'"'

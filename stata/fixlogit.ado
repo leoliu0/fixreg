@@ -1,9 +1,9 @@
-*! version 0.5.1  felogit: logit (maximum likelihood) with high-dimensional fixed effects (Rust plugin)
-*! Coefficients equal those of -logit y x i.fe1 i.fe2-; layout and options follow feppml.
-program define felogit, eclass
+*! version 0.6.3  fixlogit: logit (maximum likelihood) with high-dimensional fixed effects (Rust plugin)
+*! Coefficients equal those of -logit y x i.fe1 i.fe2-; layout and options follow fixppml.
+program define fixlogit, eclass
 	version 16
 	if replay() {
-		if (`"`e(cmd)'"' != "felogit") error 301
+		if (`"`e(cmd)'"' != "fixlogit") error 301
 		_rf_glm_replay `0'
 		exit
 	}

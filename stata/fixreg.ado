@@ -1,15 +1,25 @@
-*! version 0.5.1  fereg: fast linear regression with high-dimensional fixed effects (Rust plugin)
+*! version 0.6.3  fixreg: fast linear regression with high-dimensional fixed effects (Rust plugin)
 *! Syntax, defaults, messages, display and e() mirror reghdfe 6.13.1 (Sergio Correia).
-program define fereg, eclass
+program define fixreg, eclass
 	version 16
 	if replay() {
-		if (`"`e(cmd)'"' != "fereg") error 301
+		if (`"`e(cmd)'"' != "fixreg") error 301
 		Replay `0'
 		exit
 	}
+	local _rf_fast_clean 0
+	local _rf_clean_cl 0
 	capture noisily Estimate `0'
 	local rc = _rc
-	Cleanup
+	if (!`_rf_fast_clean' | `rc') Cleanup
+	else {
+		scalar drop __rf_N __rf_N_full __rf_num_singletons __rf_num_fe_separated __rf_neg_y ///
+			__rf_rank __rf_df_r __rf_df_m __rf_tss __rf_tss_within __rf_rss __rf_mss __rf_rmse ///
+			__rf_F __rf_ll __rf_ll_0 __rf_r2 __rf_r2_within __rf_r2_a __rf_r2_a_within ///
+			__rf_sumweights __rf_ic __rf_converged __rf_report_constant ///
+			__rf_df_a __rf_df_a_initial __rf_df_a_redundant __rf_df_a_nested __rf_y_absorbed
+		if (`_rf_clean_cl') scalar drop __rf_N_clust __rf_N_clustervars __rf_N_clust1
+	}
 	exit `rc'
 end
 
@@ -22,13 +32,15 @@ end
 
 
 program Replay, rclass
-	syntax [, noHEader noTABle noFOOTnote FIRST FFIRST *]
-	_get_diopts options, `options'
+	syntax [, noHEader noTABle noFOOTnote FIRST FFIRST NOOMIT *]
+	if (`"`options'"' != "") {
+		_get_diopts options, `options'
+	}
 	if (!c(noisily)) {
 		* Output is suppressed (quietly): skip the display work, but leave r(table) and r(level)
 		* exactly as _coef_table would.
 		if ("`table'" == "") {
-			QuietTable, `options'
+			QuietTable, `noomit' `options'
 			return add
 		}
 		exit
@@ -71,20 +83,22 @@ end
 
 * r(table) and r(level) of _coef_table, computed without formatting any output
 program QuietTable, rclass
-	syntax [, Level(cilevel) *]
+	syntax [, Level(cilevel) NOOMIT *]
 	capture confirm matrix e(b)
 	if (_rc) exit
 	tempname T
-	_ms_omit_info e(b)
-	mata: _rf_rtable("`T'", `level')
+	if ("`noomit'" == "") {
+		_ms_omit_info e(b)
+	}
+	mata: _rf_rtable("`T'", `level', `=("`noomit'" != "")')
 	return scalar level = `level'
 	return matrix table = `T'
 end
 
 
 program Estimate, eclass
-	local rf_version 0.5.1
-	local cmdline `"fereg `0'"'
+	local rf_version 0.6.3
+	local cmdline `"fixreg `0'"'
 
 // --------------------------------------------------------------------------
 // Syntax
@@ -116,19 +130,25 @@ program Estimate, eclass
 	foreach opt in individual_id group_id aggregation {
 		if (`"``opt''"' != "") {
 			local optname = cond("`opt'" == "aggregation", "aggregation", subinstr("`opt'", "_id", "", 1))
-			di as err "fereg: `optname'() not supported"
+			di as err "fixreg: `optname'() not supported"
 			exit 198
 		}
 	}
 	foreach opt in technique transform acceleration poolsize preconditioner {
-		if (`"``opt''"' != "") di as text "(fereg: option `opt'() ignored)"
+		if (`"``opt''"' != "") di as text "(fixreg: option `opt'() ignored)"
 	}
-	if ("`compact'" != "") di as text "(fereg: option compact ignored)"
+	if ("`compact'" != "") di as text "(fixreg: option compact ignored)"
 
-	_get_diopts diopts options, `options'
-	if (`"`options'"' != "") {
-		di as err `"option `options' not allowed"'
-		exit 198
+	local raw_diopts `"`options'"'
+	if (strtrim(`"`options'"') != "") {
+		_get_diopts diopts options, `options'
+		if (`"`options'"' != "") {
+			di as err `"option `options' not allowed"'
+			exit 198
+		}
+	}
+	else {
+		local diopts
 	}
 	if ("`noabsorb'" != "" & `"`absorb'"' != "") {
 		di as err "options absorb() and noabsorb are mutually exclusive"
@@ -158,7 +178,7 @@ program Estimate, eclass
 // --------------------------------------------------------------------------
 	* Instrumental-variable syntax: depvar [exog] (endog = inst) [exog]
 	if ("`liml'`gmm2s'`cue'" != "" | `"`fuller'`kclass'"' != "") {
-		di as err "fereg: only 2SLS is supported"
+		di as err "fixreg: only 2SLS is supported"
 		exit 198
 	}
 	local model ols
@@ -197,15 +217,17 @@ program Estimate, eclass
 		local `m' `"`keep_`m''"'
 	}
 	gettoken depvar indepvars : varlist, bind
-	fvexpand `depvar'
-	local depvar `r(varlist)'
-	if (`: word count `depvar'' != 1) {
-		di as err "more than one depvar specified: `depvar'"
-		exit 198
-	}
-	if (strpos("`depvar'", "o.")) {
-		di as err "the values of depvar are omitted: `depvar'"
-		exit 198
+	if (strpos("`depvar'", ".") | strpos("`depvar'", "#") | strpos("`depvar'", "(")) {
+		fvexpand `depvar'
+		local depvar `r(varlist)'
+		if (`: word count `depvar'' != 1) {
+			di as err "more than one depvar specified: `depvar'"
+			exit 198
+		}
+		if (strpos("`depvar'", "o.")) {
+			di as err "the values of depvar are omitted: `depvar'"
+			exit 198
+		}
 	}
 	local indepvars `indepvars' // trim
 
@@ -228,16 +250,42 @@ program Estimate, eclass
 		}
 		local vce cluster `cluster'
 	}
-	_rf_parse_vce, vce(`vce') weighttype(`weight')
-	local vcetype `s(vcetype)'
-	local clustervars `s(clustervars)'
-	local num_clusters `s(num_clusters)'
-	local dkraay_bw `s(dkraay_bw)'
-	local conley_lat `s(conley_lat)'
-	local conley_lon `s(conley_lon)'
-	local conley_cutoff `s(cutoff)'
-	local conley_pixel `s(pixel)'
-	local conley_distance `s(distance)'
+	if (`"`vce'`cluster'`raw_diopts'"' == "") {
+		local vcetype = cond("`weight'" == "pweight", "robust", "unadjusted")
+		local clustervars
+		local num_clusters 0
+		local stratavars
+		local base_stratavars
+		local bs_reps
+		local bs_seed
+		local bs_level
+		local cmd_level
+		local dkraay_bw
+		local conley_lat
+		local conley_lon
+		local conley_cutoff
+		local conley_pixel 0
+		local conley_distance triangular
+	}
+	else {
+		_rf_parse_vce, vce(`vce') weighttype(`weight') diopts(`raw_diopts')
+		local vcetype `s(vcetype)'
+		local clustervars `s(clustervars)'
+		local num_clusters `s(num_clusters)'
+		local stratavars `s(stratavars)'
+		local base_stratavars `s(base_stratavars)'
+		local bs_reps `s(bs_reps)'
+		local bs_seed `s(bs_seed)'
+		local bs_level `s(bs_level)'
+		local cmd_level `s(cmd_level)'
+		if ("`vcetype'" == "bootstrap" & `"`cmd_level'"' == "") local diopts `diopts' level(`bs_level')
+		local dkraay_bw `s(dkraay_bw)'
+		local conley_lat `s(conley_lat)'
+		local conley_lon `s(conley_lon)'
+		local conley_cutoff `s(cutoff)'
+		local conley_pixel `s(pixel)'
+		local conley_distance `s(distance)'
+	}
 	if ("`model'" == "iv" & inlist("`vcetype'", "hc2", "hc3")) {
 		* (ivreghdfe's message; no reference defines HC2/HC3 for IV)
 		di as err "vce() only supports cluster, robust, and unadjusted"
@@ -245,19 +293,34 @@ program Estimate, eclass
 	}
 	* ivreghdfe kernel options (bw, kernel, kiefer, dkraay, psd0/psda) and vce(dkraay)
 	local userrobust = inlist("`vcetype'", "robust", "cluster") & !(`"`vce'"' == "" & "`weight'" == "pweight")
-	_rf_parse_hac, vcetype(`vcetype') clustervars(`clustervars') weighttype(`weight') userrobust(`userrobust') ///
-		bw(`bw') kernel(`kernel') `kiefer' dkraay(`dkraay') `psd0' `psda'
-	local hac `s(hac)'
-	local hac_kernel `s(kernel)'
-	local hac_kernelkey `s(kernelkey)'
-	local hac_bw `s(bw)'
-	local hac_kiefer `s(kiefer)'
-	local hac_psd `s(psd)'
-	local hac_robust `s(robust)'
-	local tvar `s(tvar)'
-	local ivar `s(ivar)'
-	local xtivar `s(xtivar)'
-	local tdelta `s(tdelta)'
+	if (`"`bw'`kernel'`kiefer'`psd0'`psda'"' == "" & `dkraay' == 0 & "`vcetype'" != "dkraay") {
+		local hac 0
+		local hac_kernel
+		local hac_kernelkey
+		local hac_bw
+		local hac_kiefer 0
+		local hac_psd none
+		local hac_robust = inlist("`vcetype'", "robust", "cluster")
+		local tvar
+		local ivar
+		local xtivar
+		local tdelta
+	}
+	else {
+		_rf_parse_hac, vcetype(`vcetype') clustervars(`clustervars') weighttype(`weight') userrobust(`userrobust') ///
+			bw(`bw') kernel(`kernel') `kiefer' dkraay(`dkraay') `psd0' `psda'
+		local hac `s(hac)'
+		local hac_kernel `s(kernel)'
+		local hac_kernelkey `s(kernelkey)'
+		local hac_bw `s(bw)'
+		local hac_kiefer `s(kiefer)'
+		local hac_psd `s(psd)'
+		local hac_robust `s(robust)'
+		local tvar `s(tvar)'
+		local ivar `s(ivar)'
+		local xtivar `s(xtivar)'
+		local tdelta `s(tdelta)'
+	}
 	local clustvar_e `clustervars'
 	if (`hac') {
 		local vcetype `s(vcetype)'
@@ -274,6 +337,10 @@ program Estimate, eclass
 	local base_clustervars : list uniq base_clustervars
 
 	if (`"`wildboot'"' != "") {
+		if ("`vcetype'" == "bootstrap") {
+			di as err "wildboot() cannot be combined with vce(bootstrap)"
+			exit 198
+		}
 		if ("`vcetype'" == "conley" | "`vcetype'" == "dkraay" | `hac') {
 			di as err "wildboot() is not supported with dkraay, conley, or kernel/HAC variances"
 			exit 198
@@ -299,29 +366,98 @@ program Estimate, eclass
 	}
 
 	capture drop __hdfe* // previously saved FEs (as reghdfe)
-	_rf_parse_absorb `absorb'
-	local G `s(G)'
-	local absvars `"`s(absvars)'"'
-	local extended_absvars `"`s(extended_absvars)'"'
-	local dof_rownames `"`s(dof_rownames)'"'
-	local fe_labels `"`s(fe_labels)'"'
-	local all_ivars `"`s(ivars)'"'
-	local all_cvars `"`s(cvars)'"'
-	local intercepts `s(intercepts)'
-	local num_slopes `s(num_slopes)'
-	local all_targets `"`s(targets)'"'
-	local absfactors `s(factors)'
-	local slopevars `s(slopevars)'
-	local num_slots `s(num_slots)'
-	local has_intercept `s(has_intercept)'
-	local save_any_fe `s(save_any_fe)'
+	local _rf_absskip 0
+	if (strtrim(`"`absorb'"') == "") {
+		local G 1
+		local absvars "_cons"
+		local extended_absvars "_cons"
+		local dof_rownames "_cons"
+		local fe_labels `""""'
+		local all_ivars `""_cons""'
+		local all_cvars `""""'
+		local intercepts "1"
+		local num_slopes "0"
+		local all_targets `""""'
+		local absfactors ""
+		local slopevars ""
+		local num_slots 1
+		local has_intercept 1
+		local save_any_fe 0
+		local _rf_absskip 1
+	}
+	else {
+		local _rf_tmp : subinstr local absorb "#" "", count(local _rf_ac1)
+		local _rf_tmp : subinstr local absorb "." "", count(local _rf_ac2)
+		local _rf_tmp : subinstr local absorb "(" "", count(local _rf_ac3)
+		local _rf_tmp : subinstr local absorb "=" "", count(local _rf_ac4)
+		local _rf_tmp : subinstr local absorb "," "", count(local _rf_ac5)
+		local _rf_tmp : subinstr local absorb "-" "", count(local _rf_ac6)
+		if (!`_rf_ac1' & !`_rf_ac2' & !`_rf_ac3' & !`_rf_ac4' & !`_rf_ac5' & !`_rf_ac6') {
+			capture unab _rf_absexp : `absorb', name(absorb())
+			if (!_rc & `"`: list dups _rf_absexp'"' == "") {
+				local G : word count `_rf_absexp'
+				local absvars `"`_rf_absexp'"'
+				local extended_absvars `"`_rf_absexp'"'
+				local absfactors `"`_rf_absexp'"'
+				local slopevars ""
+				local num_slots `G'
+				local has_intercept 1
+				local save_any_fe 0
+				local dof_rownames
+				local fe_labels
+				local all_ivars
+				local all_cvars
+				local intercepts
+				local num_slopes
+				local all_targets
+				local _rf_empty
+				foreach _v of local _rf_absexp {
+					local dof_rownames `dof_rownames' 1.`_v'
+					local fe_labels `"`fe_labels' "[FE] 1.`_v'""'
+					local all_ivars `"`all_ivars' "`_v'""'
+					local all_cvars `"`all_cvars' "`_rf_empty'""'
+					local intercepts `intercepts' 1
+					local num_slopes `num_slopes' 0
+					local all_targets `"`all_targets' "`_rf_empty'""'
+				}
+				local dof_rownames `dof_rownames'
+				local intercepts `intercepts'
+				local num_slopes `num_slopes'
+				local _rf_absskip 1
+			}
+		}
+	}
+	if (!`_rf_absskip') {
+		_rf_parse_absorb `absorb'
+		local G `s(G)'
+		local absvars `"`s(absvars)'"'
+		local extended_absvars `"`s(extended_absvars)'"'
+		local dof_rownames `"`s(dof_rownames)'"'
+		local fe_labels `"`s(fe_labels)'"'
+		local all_ivars `"`s(ivars)'"'
+		local all_cvars `"`s(cvars)'"'
+		local intercepts `s(intercepts)'
+		local num_slopes `s(num_slopes)'
+		local all_targets `"`s(targets)'"'
+		local absfactors `s(factors)'
+		local slopevars `s(slopevars)'
+		local num_slots `s(num_slots)'
+		local has_intercept `s(has_intercept)'
+		local save_any_fe `s(save_any_fe)'
+	}
 	local is_noabsorb = (`"`absvars'"' == "_cons")
 
-	ParseDOF, `dofadjustments'
-	local dofmethod `s(dofadjustments)'
-	local dofmethod : list retokenize dofmethod
-	local dofkey : subinstr local dofmethod " " ",", all
-	if ("`dofkey'" == "") local dofkey none
+	if (`"`dofadjustments'"' == "") {
+		local dofmethod pairwise clusters continuous
+		local dofkey pairwise,clusters,continuous
+	}
+	else {
+		ParseDOF, `dofadjustments'
+		local dofmethod `s(dofadjustments)'
+		local dofmethod : list retokenize dofmethod
+		local dofkey : subinstr local dofmethod " " ",", all
+		if ("`dofkey'" == "") local dofkey none
+	}
 
 	if ("`residuals'" != "" & "`residuals2'" != "") {
 		di as err "only one of residuals() and residuals can be specified"
@@ -350,17 +486,26 @@ program Estimate, eclass
 	* (protocol); terms with factor-variable or time-series operators are marked out here.
 	* Drop the previous e(sample) before touse exists: Stata rewrites every observation when it
 	* drops a variable that is not the last one. Kept when -if- may reference e().
-	if (!strpos(`"`if'"', "e(")) ereturn clear
+	if ((`"`e(cmd)'"' != "" | !missing(e(N))) & !strpos(`"`if'"', "e(")) ereturn clear
 	marksample touse, novarlist
-	_rf_model split `depvar' `indepvars' `endogvars' `instvars'
-	local modelvars `rf_modelvars'
+	local _rf_allvars `depvar' `indepvars' `endogvars' `instvars'
+	local _rf_tmp : subinstr local _rf_allvars "." "", count(local _rf_m1)
+	local _rf_tmp : subinstr local _rf_allvars "#" "", count(local _rf_m2)
+	if (!`_rf_m1' & !`_rf_m2') {
+		local modelvars : list uniq _rf_allvars
+		local rf_markvars
+	}
+	else {
+		_rf_model split `_rf_allvars'
+		local modelvars `rf_modelvars'
+	}
 	if ("`rf_markvars'" != "") markout `touse' `rf_markvars'
 	local nmodel : word count `modelvars'
 
-	* Factor variables sent to the plugin: absorbed factors first, then cluster-only variables,
+	* Factor variables sent to the plugin: absorbed factors first, then cluster/strata variables,
 	* then the tsset time and panel variables of the time-series variances
 	local factors `absfactors'
-	foreach v in `base_clustervars' `tvar' `ivar' `wb_bc_vars' {
+	foreach v in `base_clustervars' `base_stratavars' `tvar' `ivar' `wb_bc_vars' {
 		if (!`: list v in factors') local factors `factors' `v'
 	}
 	local nfac : word count `factors'
@@ -413,11 +558,17 @@ program Estimate, eclass
 		}
 	}
 
-	* variance-estimator keys (cluster dimensions, time variables, kernel, Conley)
-	_rf_vce_args, factors(`factors') vcetype(`vcetype') clustervars(`clustervars') tvar(`tvar') ivar(`ivar') ///
-		tdelta(`tdelta') dkraay_bw(`dkraay_bw') hac(`hac') kernelkey(`hac_kernelkey') bw(`hac_bw') ///
-		kiefer(`hac_kiefer') psd(`hac_psd') lat(`conley_lat') lon(`conley_lon') cutoff(`conley_cutoff') ///
-		pixel(`conley_pixel') distance(`conley_distance')
+	* variance-estimator keys (cluster dimensions, time variables, kernel, Conley, bootstrap)
+	if (inlist("`vcetype'", "unadjusted", "robust") & !`hac' & "`tvar'`ivar'" == "") {
+		local rf_vceargs `""vce=`vcetype'""'
+	}
+	else {
+		_rf_vce_args, factors(`factors') vcetype(`vcetype') clustervars(`clustervars') tvar(`tvar') ivar(`ivar') ///
+			tdelta(`tdelta') dkraay_bw(`dkraay_bw') hac(`hac') kernelkey(`hac_kernelkey') bw(`hac_bw') ///
+			kiefer(`hac_kiefer') psd(`hac_psd') lat(`conley_lat') lon(`conley_lon') cutoff(`conley_cutoff') ///
+			pixel(`conley_pixel') distance(`conley_distance') stratavars(`stratavars') bsreps(`bs_reps') ///
+			bsseed(`bs_seed') bslevel(`bs_level')
+	}
 
 	* Keys common to prepare and ols (every key=value is quoted: see protocol)
 	local common `""threads=`threads'" "verbose=`plugin_verbose'""'
@@ -428,120 +579,210 @@ program Estimate, eclass
 
 // --------------------------------------------------------------------------
 // Prepare: factorize, drop singletons, build the fixed-effects structure
+// (or run fused single-call OLS when no FV/output/HAC/bootstrap/wildboot is needed)
 // --------------------------------------------------------------------------
 	_rf_load
-	local args `""nfac=`nfac'" "nslope=`nslope'" "nmodel=`nmodel'" "absorb=`abskey'" "wtype=`wtype'" "singletons=`drop_singletons'" "family=gaussian""'
+	local args `""nfac=`nfac'" "nslope=`nslope'" "nmodel=`nmodel'" "absorb=`abskey'" "wtype=`wtype'" "singletons=`drop_singletons'""'
 	local args `"`args' `rf_vceargs'"'
 	if (`nfac' > 0) local args `"`args' "factype=`factype'""'
-	if ("`wb_bc_vars'" != "") {
-		local wb_clpos
-		foreach v of local wb_bc_vars {
-			local k : list posof "`v'" in factors
-			local wb_clpos = cond("`wb_clpos'" == "", "`k'", "`wb_clpos'*`k'")
-		}
-		local args `"`args' "wb_cluster=`wb_clpos'""'
-	}
 	* No if, in, weight or markout: touse is 1 everywhere and the plugin does not read it
 	if (`"`if'`in'`weight'`rf_markvars'"' == "") local args `"`args' "sample=all""'
-	local _rf_token
-	_rf_load `facvars' `slopevars_r' `conley_lat' `conley_lon' `wvar' `modelvars' `touse', prepare `args' `common' `abskind'
-	local token `_rf_token'
-	local num_singletons = scalar(__rf_num_singletons)
-	if (`drop_singletons' & `num_singletons' > 0 & `verbose' > -1) {
-		local ns = strtrim(string(`num_singletons', "%20.0f"))
-		di as text `"(dropped `ns' {browse "http://scorreia.com/research/singletons.pdf":singleton observations})"'
+
+	local _rf_ols_direct = ("`model'" == "ols" & !`hac' & `"`wildboot'"' == "" ///
+		& "`vcetype'" != "bootstrap" & "`residuals'`groupvar'" == "" ///
+		& !`save_any_fe' & !`_rf_m1' & !`_rf_m2')
+	if (`_rf_ols_direct') {
+		local fullvarlist `indepvars'
+		local selected `indepvars'
+		local sent_full `indepvars'
+		local xvars `indepvars'
+		local mask
+		foreach _v of local indepvars {
+			local mask `mask' 1
+		}
+		local mask `mask'
+		local nx : word count `xvars'
+		local yvar `depvar'
+		local report_constant = `has_intercept' & ("`constant'" != "noconstant")
+		local K_all = `nx' + `report_constant'
+		local collinear_tol = min(1e-6, `tolerance' / 10)
+		local outvars
+		local nout 0
+		local pos_resid 0
+		local pos_group 0
+		local pos_fe 0
+		local fevars
+		local fevar_labels
+		tempname b V doft
+		local matargs `""doft=`doft'""'
+		if (`K_all' > 0) {
+			matrix `b' = J(1, `K_all', 0)
+			matrix `V' = J(`K_all', `K_all', 0)
+			local matargs `"`matargs' "b=`b'" "V=`V'""'
+		}
+		matrix `doft' = J(`num_slots', 5, 0)
+		local tolstr = strtrim(string(`tolerance', "%21.17g"))
+		local _rf_yx `yvar' `xvars'
+		if (`: list _rf_yx === modelvars') {
+			local rf_cached
+			local _rf_sep
+			local _rf_nm : word count `modelvars'
+			forval _j = 1/`_rf_nm' {
+				local rf_cached `rf_cached'`_rf_sep'`_j'
+				local _rf_sep ,
+			}
+		}
+		else {
+			_rf_model cached `yvar' `xvars' : `modelvars'
+		}
+		local args `"`args' "nx=`nx'" "tol=`tolstr'" "maxiter=`iterate'" "dof=`dofkey'" "noconstant=`=("`constant'" == "noconstant")'" "cached=`rf_cached'" `matargs'"'
+		local _rf_status
+		_rf_load `facvars' `slopevars_r' `conley_lat' `conley_lon' `wvar' `modelvars' `touse', ols_direct `args' `common' `abskind'
+		local num_singletons = scalar(__rf_num_singletons)
+		if (`drop_singletons' & `num_singletons' > 0 & `verbose' > -1) {
+			local ns = strtrim(string(`num_singletons', "%20.0f"))
+			di as text `"(dropped `ns' {browse "http://scorreia.com/research/singletons.pdf":singleton observations})"'
+		}
 	}
-	if (`hac') _rf_hac_gaps `touse' `tvar'
+	else {
+		local args `"`args' "family=gaussian""'
+		if ("`wb_bc_vars'" != "") {
+			local wb_clpos
+			foreach v of local wb_bc_vars {
+				local k : list posof "`v'" in factors
+				local wb_clpos = cond("`wb_clpos'" == "", "`k'", "`wb_clpos'*`k'")
+			}
+			local args `"`args' "wb_cluster=`wb_clpos'""'
+		}
+		local _rf_token
+		_rf_load `facvars' `slopevars_r' `conley_lat' `conley_lon' `wvar' `modelvars' `touse', prepare `args' `common' `abskind'
+		local token `_rf_token'
+		local num_singletons = scalar(__rf_num_singletons)
+		if (`drop_singletons' & `num_singletons' > 0 & `verbose' > -1) {
+			local ns = strtrim(string(`num_singletons', "%20.0f"))
+			di as text `"(dropped `ns' {browse "http://scorreia.com/research/singletons.pdf":singleton observations})"'
+		}
+		if (`hac') _rf_hac_gaps `touse' `tvar'
 
 // --------------------------------------------------------------------------
 // Regressors: expand factor variables over the final sample (as ms_expand_varlist)
 // --------------------------------------------------------------------------
-	ExpandFV `indepvars', touse(`touse')
-	local fullvarlist `rf_full'          // b colnames: 1b.rep78 2.rep78 ...
-	local selected `rf_selected'         // sent regressors, bn form: 2bn.rep78 ...
-	local sent_full `rf_sent_full'
-	local mask `rf_mask'                 // 1 = sent to the plugin, 0 = base/omitted (status 1)
-	local xvars
-	if ("`selected'" != "") {
-		fvrevar `selected'
-		local xvars `r(varlist)'
-	}
-	if ("`model'" == "iv") {
-		foreach part in endog inst {
-			ExpandFV ``part'vars', touse(`touse')
-			local `part'_full `rf_full'
-			local `part'_selected `rf_selected'
-			local `part'_sent_full `rf_sent_full'
-			local `part'_mask `rf_mask'
-			local `part'_revars
-			if ("`rf_selected'" != "") {
-				fvrevar `rf_selected'
-				local `part'_revars `r(varlist)'
+		local _rf_tmp : subinstr local indepvars "." "", count(local _rf_fv1)
+		local _rf_tmp : subinstr local indepvars "#" "", count(local _rf_fv2)
+		if (!`_rf_fv1' & !`_rf_fv2') {
+			local fullvarlist `indepvars'
+			local selected `indepvars'
+			local sent_full `indepvars'
+			local xvars `indepvars'
+			local mask
+			foreach _v of local indepvars {
+				local mask `mask' 1
+			}
+			local mask `mask'
+		}
+		else {
+			ExpandFV `indepvars', touse(`touse')
+			local fullvarlist `rf_full'          // b colnames: 1b.rep78 2.rep78 ...
+			local selected `rf_selected'         // sent regressors, bn form: 2bn.rep78 ...
+			local sent_full `rf_sent_full'
+			local mask `rf_mask'                 // 1 = sent to the plugin, 0 = base/omitted (status 1)
+			local xvars
+			if ("`selected'" != "") {
+				if (!strpos("`selected'", ".") & !strpos("`selected'", "#")) {
+					local xvars `selected'
+				}
+				else {
+					fvrevar `selected'
+					local xvars `r(varlist)'
+				}
 			}
 		}
-		local nendog : word count `endog_revars'
-		local ninst : word count `inst_revars'
-		if (`nendog' == 0 | `ninst' == 0) {
-			di as err "fereg: endogenous regressors and excluded instruments must not be empty or omitted"
-			exit 198
+		if ("`model'" == "iv") {
+			foreach part in endog inst {
+				ExpandFV ``part'vars', touse(`touse')
+				local `part'_full `rf_full'
+				local `part'_selected `rf_selected'
+				local `part'_sent_full `rf_sent_full'
+				local `part'_mask `rf_mask'
+				local `part'_revars
+				if ("`rf_selected'" != "") {
+					if (!strpos("`rf_selected'", ".") & !strpos("`rf_selected'", "#")) {
+						local `part'_revars `rf_selected'
+					}
+					else {
+						fvrevar `rf_selected'
+						local `part'_revars `r(varlist)'
+					}
+				}
+			}
+			local nendog : word count `endog_revars'
+			local ninst : word count `inst_revars'
+			if (`nendog' == 0 | `ninst' == 0) {
+				di as err "fixreg: endogenous regressors and excluded instruments must not be empty or omitted"
+				exit 198
+			}
+			if (`num_clusters' > 2) {
+				di as err "fixreg: IV supports at most two cluster variables"
+				exit 198
+			}
 		}
-		if (`num_clusters' > 2) {
-			di as err "fereg: IV supports at most two cluster variables"
-			exit 198
+		local nx : word count `xvars'
+		if (!strpos("`depvar'", ".") & !strpos("`depvar'", "#")) {
+			local yvar `depvar'
 		}
-	}
-	local nx : word count `xvars'
-	fvrevar `depvar'
-	local yvar `r(varlist)'
+		else {
+			fvrevar `depvar'
+			local yvar `r(varlist)'
+		}
 
-	local report_constant = `has_intercept' & ("`constant'" != "noconstant")
-	local K_all = `nx' + `report_constant'
-	local collinear_tol = min(1e-6, `tolerance' / 10)
+		local report_constant = `has_intercept' & ("`constant'" != "noconstant")
+		local K_all = `nx' + `report_constant'
+		local collinear_tol = min(1e-6, `tolerance' / 10)
 
 // --------------------------------------------------------------------------
 // Output variables (pre-created; the plugin fills kept observations)
 // --------------------------------------------------------------------------
-	local outvars
-	local nout 0
-	local pos_resid 0
-	local pos_group 0
-	local pos_fe
-	if ("`residuals'" != "") {
-		qui gen double `residuals' = .
-		local outvars `outvars' `residuals'
-		local pos_resid = `++nout'
-	}
-	if ("`groupvar'" != "") {
-		qui gen long `groupvar' = .
-		local outvars `outvars' `groupvar'
-		local pos_group = `++nout'
-	}
-	local fevars
-	local fevar_labels
-	local slot 0
-	forval g = 1/`G' {
-		local tg : word `g' of `all_targets'
-		local nslots_g = `: word `g' of `intercepts'' + `: word `g' of `num_slopes''
-		forval h = 1/`nslots_g' {
-			local ++slot
-			if ("`tg'" != "") {
-				local t : word `h' of `tg'
-				local lab : word `slot' of `fe_labels'
-				qui gen double `t' = .
-				local fevars `fevars' `t'
-				local fevar_labels `"`fevar_labels' "`lab'""'
-				local outvars `outvars' `t'
-				local ++nout
-				local pos_fe = cond("`pos_fe'" == "", "`nout'", "`pos_fe',`nout'")
+		local outvars
+		local nout 0
+		local pos_resid 0
+		local pos_group 0
+		local pos_fe
+		if ("`residuals'" != "") {
+			qui gen double `residuals' = .
+			local outvars `outvars' `residuals'
+			local pos_resid = `++nout'
+		}
+		if ("`groupvar'" != "") {
+			qui gen long `groupvar' = .
+			local outvars `outvars' `groupvar'
+			local pos_group = `++nout'
+		}
+		local fevars
+		local fevar_labels
+		local slot 0
+		forval g = 1/`G' {
+			local tg : word `g' of `all_targets'
+			local nslots_g = `: word `g' of `intercepts'' + `: word `g' of `num_slopes''
+			forval h = 1/`nslots_g' {
+				local ++slot
+				if ("`tg'" != "") {
+					local t : word `h' of `tg'
+					local lab : word `slot' of `fe_labels'
+					qui gen double `t' = .
+					local fevars `fevars' `t'
+					local fevar_labels `"`fevar_labels' "`lab'""'
+					local outvars `outvars' `t'
+					local ++nout
+					local pos_fe = cond("`pos_fe'" == "", "`nout'", "`pos_fe',`nout'")
+				}
 			}
 		}
-	}
-	if ("`pos_fe'" == "") local pos_fe 0
+		if ("`pos_fe'" == "") local pos_fe 0
 
 // --------------------------------------------------------------------------
 // IV/2SLS (ivreghdfe 1.1.4 conventions): estimate, post and display
 // --------------------------------------------------------------------------
-	if ("`model'" == "iv") {
+		if ("`model'" == "iv") {
 		tempname b V doft S W firstm ccev cdev sy fsb fsV fss
 		local nz = `ninst' + `nx'
 		local K_all = `nendog' + `nx'
@@ -553,6 +794,12 @@ program Estimate, eclass
 		matrix `cdev' = J(1, `nendog', .)
 		matrix `doft' = J(`num_slots', 5, 0)
 		local matargs `""b=`b'" "V=`V'" "doft=`doft'" "S=`S'" "W=`W'" "ccev=`ccev'" "cdev=`cdev'""'
+		if ("`vcetype'" == "bootstrap") {
+			tempname bs_b bs_bias bs_se bs_z0 bs_reps_m bs_cin bs_cip bs_cib
+			local bs_mats `bs_b' `bs_bias' `bs_se' `bs_z0' `bs_reps_m' `bs_cin' `bs_cip' `bs_cib'
+			BootMatArgs "`bs_mats'" `K_all'
+			local matargs `"`matargs' `s(args)'"'
+		}
 		if ("`first'`ffirst'" != "") {
 			matrix `firstm' = J(21, `nendog', .)
 			local matargs `"`matargs' "firstm=`firstm'""'
@@ -598,7 +845,7 @@ program Estimate, eclass
 		if (`: word count `status'' != `nsent') {
 			if ("`outvars'" != "") capture drop `outvars'
 			DropFirstMats `fsb' `fsV' `fss' `nendog'
-			di as err "fereg: internal error: plugin returned `: word count `status'' status codes for `nsent' variables"
+			di as err "fixreg: internal error: plugin returned `: word count `status'' status codes for `nsent' variables"
 			exit 9999
 		}
 		* Stock-Yogo critical values (row 1: L1 and K1; row 2: L1 and one endogenous regressor)
@@ -634,7 +881,7 @@ program Estimate, eclass
 		local k1 : word count `endog1'
 		if (`verbose' > -1) {
 			local ic = scalar(__rf_ic)
-			di as text "(fereg converged in `ic' iteration" cond(`ic' == 1, "", "s") ")"
+			di as text "(fixreg converged in `ic' iteration" cond(`ic' == 1, "", "s") ")"
 			local tolfmt = string(`collinear_tol', "%3.1e")
 			forval j = 1/`nsent' {
 				local st : word `j' of `status'
@@ -672,8 +919,13 @@ program Estimate, eclass
 			local vcestr conley
 			local vcetype_e Conley
 		}
+		if ("`vcetype'" == "bootstrap") {
+			local hacV
+			local vcestr bootstrap
+			local vcetype_e Bootstrap
+		}
 
-		* First-stage regressions: posted and stored as _fereg_<endog> before the main results
+		* First-stage regressions: posted and stored as _fixreg_<endog> before the main results
 		local firsteqs
 		if ("`first'" != "") {
 			local zfull `inst_full' `fullvarlist'
@@ -698,7 +950,7 @@ program Estimate, eclass
 				ereturn scalar df_r = `fdf'
 				ereturn scalar df_m = `fdfm'
 				ereturn scalar k_eq = `k1'
-				ereturn local cmd fereg
+				ereturn local cmd fixreg
 				ereturn local model first
 				ereturn local depvar `en'
 				ereturn local title "First-stage regression: `en'"
@@ -716,7 +968,7 @@ program Estimate, eclass
 						PostScalar N_clust2
 					}
 				}
-				local eqname = substr("_fereg_" + subinstr("`en'", ".", "_", .), 1, 27)
+				local eqname = substr("_fixreg_" + subinstr("`en'", ".", "_", .), 1, 27)
 				capture estimates store `eqname', title("First-stage regression: `en'")
 				if (_rc) di as text "Unable to store first-stage regression of `en'."
 				else local firsteqs `firsteqs' `eqname'
@@ -734,14 +986,23 @@ program Estimate, eclass
 		ereturn clear
 		* no buildfvinfo: ivreghdfe builds it only without partialling out, and absorb always
 		* partials out (ivreghdfe l.1929-1932)
-		ereturn post `b' `V', esample(`touse') depname(`depvar') obs(`N') dof(`df_r')
-
-		* Scalars computed by the plugin (names = ivreghdfe e() names)
-		foreach s in N df_r df_m sdofminus dofminus center partial_ct partialcons cons nocollin ///
-			inexog_ct exexog_ct endog_ct r2 r2u r2c r2_a rmse rss mss yy yyc ll F Fp Fdf1 Fdf2 ///
-			condxx condzz rankxx rankzz rankS rankV j jdf jp sargan sargandf sarganp ///
-			N_clust N_clust1 N_clust2 idstat iddf idp cd cdf widstat rkf ///
-			arf arfp archi2 archi2p ardf ardf_r sstat sstatp sstatdf df_a df_a_initial df_a_redundant df_a_nested {
+		if ("`vcetype'" == "bootstrap") {
+			ereturn post `b' `V', esample(`touse') depname(`depvar') obs(`N')
+			local iv_scalars N df_m sdofminus dofminus center partial_ct partialcons cons nocollin ///
+				inexog_ct exexog_ct endog_ct r2 r2u r2c r2_a rmse rss mss yy yyc ll chi2 p chi2df ///
+				condxx condzz rankxx rankzz rankS rankV j jdf jp sargan sargandf sarganp ///
+				N_clust N_clust1 N_clust2 idstat iddf idp cd cdf widstat rkf ///
+				arf arfp archi2 archi2p ardf ardf_r sstat sstatp sstatdf df_a df_a_initial df_a_redundant df_a_nested
+		}
+		else {
+			ereturn post `b' `V', esample(`touse') depname(`depvar') obs(`N') dof(`df_r')
+			local iv_scalars N df_r df_m sdofminus dofminus center partial_ct partialcons cons nocollin ///
+				inexog_ct exexog_ct endog_ct r2 r2u r2c r2_a rmse rss mss yy yyc ll F Fp Fdf1 Fdf2 ///
+				condxx condzz rankxx rankzz rankS rankV j jdf jp sargan sargandf sarganp ///
+				N_clust N_clust1 N_clust2 idstat iddf idp cd cdf widstat rkf ///
+				arf arfp archi2 archi2p ardf ardf_r sstat sstatp sstatdf df_a df_a_initial df_a_redundant df_a_nested
+		}
+		foreach s of local iv_scalars {
 			PostScalar `s'
 		}
 		ereturn scalar N_hdfe = `G'
@@ -772,10 +1033,10 @@ program Estimate, eclass
 				local `grp'0 ``grp'0' `v'
 			}
 		}
-		ereturn local cmd fereg
+		ereturn local cmd fixreg
 		ereturn local cmdline `"`cmdline'"'
 		ereturn local model iv
-		ereturn local predict fereg_p
+		ereturn local predict fixreg_p
 		ereturn local footnote _rf_footnote
 		ereturn local title "IV (2SLS) estimation"
 		ereturn local title2 "Absorbing `G' HDFE group`=cond(`G' == 1, "", "s")'"
@@ -789,6 +1050,10 @@ program Estimate, eclass
 		if (`"`hacV2'"' != "") ereturn local hacsubtitleV2 "`hacV2'"
 		if ("`vcestr'" != "") ereturn local vce `vcestr'
 		if ("`vcetype_e'" != "") ereturn local vcetype `vcetype_e'
+		if ("`vcetype'" == "bootstrap") {
+			ereturn local chi2type "Wald"
+			ereturn local estat_cmd fixreg_estat
+		}
 		if (`iv_ncl' > 0) {
 			ereturn local clustvar `iv_clustvar'
 			if (`iv_ncl' == 2) {
@@ -860,6 +1125,11 @@ program Estimate, eclass
 
 		PostTail, doft(`doft') nslots(`num_slots') dofrows(`dof_rownames') fevars(`fevars') ///
 			felabels(`fevar_labels') groupvar(`groupvar') intercepts(`intercepts') ivars(`all_ivars')
+		if ("`vcetype'" == "bootstrap") {
+			_rf_bs_post, b_bs(`bs_b') bias(`bs_bias') se(`bs_se') z0(`bs_z0') reps(`bs_reps_m') ///
+				cin(`bs_cin') cip(`bs_cip') cib(`bs_cib') mask("`endog_mask' `mask'") ///
+				kfull(`: word count `colnames'') kall(`K_all') repcons(0) strata(`stratavars') seed(`bs_seed')
+		}
 		if (`"`wildboot'"' != "") {
 			_rf_wb_post, level(`wb_level') bootcluster(`wb_bootcluster') cimat(`wb_cimat') savet(`wb_savet') ///
 				method(`_rf_wb_method') boottype(`_rf_wb_boottype') weights(`_rf_wb_weights') ///
@@ -867,61 +1137,82 @@ program Estimate, eclass
 		}
 		Replay, `diopts' `header' `table' `footnote' `first' `ffirst'
 		exit
-	}
+		}
 
 // --------------------------------------------------------------------------
 // Estimate
 // --------------------------------------------------------------------------
-	tempname b V doft
-	local matargs `""doft=`doft'""'
-	if (`K_all' > 0) {
-		matrix `b' = J(1, `K_all', 0)
-		matrix `V' = J(`K_all', `K_all', 0)
-		local matargs `"`matargs' "b=`b'" "V=`V'""'
-	}
-	matrix `doft' = J(`num_slots', 5, 0)
-	local tolstr = strtrim(string(`tolerance', "%21.17g"))
-	local args `""token=`token'" "nx=`nx'" "nout=`nout'" "tol=`tolstr'" "maxiter=`iterate'" "dof=`dofkey'" "noconstant=`=("`constant'" == "noconstant")'""'
-	_rf_model cached `yvar' `xvars' : `modelvars'
-	local args `"`args' "resid=`pos_resid'" "d=0" "groupvar=`pos_group'" "fe=`pos_fe'" "cached=`rf_cached'" `matargs'"'
-	tempname wb_cimat
-	if (`"`wildboot'"' != "") {
-		local wb_full `fullvarlist'
-		local wb_smask `mask'
-		if (`report_constant') {
-			local wb_full `wb_full' _cons
-			local wb_smask `wb_smask' 1
+		tempname b V doft
+		local matargs `""doft=`doft'""'
+		if (`K_all' > 0) {
+			matrix `b' = J(1, `K_all', 0)
+			matrix `V' = J(`K_all', `K_all', 0)
+			local matargs `"`matargs' "b=`b'" "V=`V'""'
 		}
-		_rf_parse_wildboot, step(hyp) spec(`"`wb_spec'"') rmat(`"`wb_rmat'"') rvec(`"`wb_rvec'"') ///
-			fullnames(`"`wb_full'"') sentmask(`"`wb_smask'"') ///
-			reps(`wb_reps') weights(`wb_weights') boottype(`wb_boottype') method(`wb_method') ///
-			imposenull(`wb_imposenull') pvaltype(`wb_pvaltype') wantci(`wb_wantci') level(`wb_level') ///
-			seed(`wb_seed') tol(`wb_tol') maxiter(`wb_maxiter') savet(`"`wb_savet'"') cimat(`wb_cimat')
-		local args `"`args' `r(args)'"'
-	}
-	local _rf_status
-	local _rf_wb_method
-	local _rf_wb_boottype
-	local _rf_wb_weights
-	local _rf_wb_pvaltype
-	local _rf_wb_stattype
-	capture noisily _rf_load `yvar' `xvars' `touse' `outvars', ols `args' `common'
-	if (_rc) {
-		local rc = _rc
-		if ("`outvars'" != "") capture drop `outvars'
-		exit `rc'
+		if ("`vcetype'" == "bootstrap") {
+			tempname bs_b bs_bias bs_se bs_z0 bs_reps_m bs_cin bs_cip bs_cib
+			local bs_mats `bs_b' `bs_bias' `bs_se' `bs_z0' `bs_reps_m' `bs_cin' `bs_cip' `bs_cib'
+			if (`K_all' > 0) {
+				BootMatArgs "`bs_mats'" `K_all'
+				local matargs `"`matargs' `s(args)'"'
+			}
+		}
+		matrix `doft' = J(`num_slots', 5, 0)
+		local tolstr = strtrim(string(`tolerance', "%21.17g"))
+		local args `""token=`token'" "nx=`nx'" "nout=`nout'" "tol=`tolstr'" "maxiter=`iterate'" "dof=`dofkey'" "noconstant=`=("`constant'" == "noconstant")'""'
+		local _rf_yx `yvar' `xvars'
+		if (`: list _rf_yx === modelvars') {
+			local rf_cached
+			local _rf_sep
+			local _rf_nm : word count `modelvars'
+			forval _j = 1/`_rf_nm' {
+				local rf_cached `rf_cached'`_rf_sep'`_j'
+				local _rf_sep ,
+			}
+		}
+		else {
+			_rf_model cached `yvar' `xvars' : `modelvars'
+		}
+		local args `"`args' "resid=`pos_resid'" "d=0" "groupvar=`pos_group'" "fe=`pos_fe'" "cached=`rf_cached'" `matargs'"'
+		tempname wb_cimat
+		if (`"`wildboot'"' != "") {
+			local wb_full `fullvarlist'
+			local wb_smask `mask'
+			if (`report_constant') {
+				local wb_full `wb_full' _cons
+				local wb_smask `wb_smask' 1
+			}
+			_rf_parse_wildboot, step(hyp) spec(`"`wb_spec'"') rmat(`"`wb_rmat'"') rvec(`"`wb_rvec'"') ///
+				fullnames(`"`wb_full'"') sentmask(`"`wb_smask'"') ///
+				reps(`wb_reps') weights(`wb_weights') boottype(`wb_boottype') method(`wb_method') ///
+				imposenull(`wb_imposenull') pvaltype(`wb_pvaltype') wantci(`wb_wantci') level(`wb_level') ///
+				seed(`wb_seed') tol(`wb_tol') maxiter(`wb_maxiter') savet(`"`wb_savet'"') cimat(`wb_cimat')
+			local args `"`args' `r(args)'"'
+		}
+		local _rf_status
+		local _rf_wb_method
+		local _rf_wb_boottype
+		local _rf_wb_weights
+		local _rf_wb_pvaltype
+		local _rf_wb_stattype
+		capture noisily _rf_load `yvar' `xvars' `touse' `outvars', ols `args' `common'
+		if (_rc) {
+			local rc = _rc
+			if ("`outvars'" != "") capture drop `outvars'
+			exit `rc'
+		}
 	}
 	local status `_rf_status'
 	if (`: word count `status'' != `nx') {
 		if ("`outvars'" != "") capture drop `outvars'
-		di as err "fereg: internal error: plugin returned `: word count `status'' status codes for `nx' regressors"
+		di as err "fixreg: internal error: plugin returned `: word count `status'' status codes for `nx' regressors"
 		exit 9999
 	}
 
 	* Messages that reference variable names (the plugin cannot see them)
 	if (`verbose' > -1) {
 		local ic = scalar(__rf_ic)
-		di as text "(fereg converged in `ic' iteration" cond(`ic' == 1, "", "s") ")"
+		di as text "(fixreg converged in `ic' iteration" cond(`ic' == 1, "", "s") ")"
 		local tolfmt = string(`collinear_tol', "%3.1e")
 		capture confirm scalar __rf_y_absorbed
 		if (!_rc) {
@@ -968,65 +1259,106 @@ program Estimate, eclass
 
 	local N = scalar(__rf_N)
 	local df_r = scalar(__rf_df_r)
+	* Clustered variances (reghdfe: cluster, dkraay with the time variable as the cluster; also
+	* crv3 and the kernel clusters)
+	local post_clusters `clustervars'
+	if ("`vcetype'" == "dkraay") local post_clusters `tvar'
+	local post_ncl : word count `post_clusters'
+	local _rf_need_mata = (`post_ncl' > 1 | inlist("`vcetype'", "dkraay", "conley") | `hac')
 	* clearing first is much cheaper than letting -ereturn post- replace an existing e(sample)
 	* (reghdfe's EreturnPost also clears first)
-	ereturn clear
+	if (`"`e(cmd)'"' != "" | !missing(e(N))) ereturn clear
+	local _rf_noomit 0
 	if (`K_full' > 0) {
 		* Stata posts a V that is not positive semidefinite (as after the Cameron-Gelbach-Miller
 		* fix with a constant) only when the matrix was stored by Mata, as reghdfe stores it;
-		* -matrix- or a plugin give "variance matrix is nonsymmetric or highly singular"
-		mata: st_matrix(st_local("V"), st_matrix(st_local("V")))
+		* -matrix- or a plugin give "variance matrix is nonsymmetric or highly singular".
+		* Skip the Mata round-trip on guaranteed-PSD VCEs and fall back only on r(506).
+		if (`_rf_need_mata') {
+			mata: st_matrix(st_local("V"), st_matrix(st_local("V")))
+		}
 		matrix colnames `b' = `colnames'
 		matrix colnames `V' = `colnames'
 		matrix rownames `V' = `colnames'
 		_ms_findomitted `b' `V'
-		ereturn post `b' `V', esample(`touse') buildfvinfo depname(`depvar') obs(`N') dof(`df_r')
+		if (`K_full' == `K_all' & inlist("`: list uniq status'", "", "0")) {
+			local _rf_bn : colnames `b'
+			local _rf_tmp : subinstr local _rf_bn "." "", count(local _rf_nd)
+			if (`_rf_nd' == 0) local _rf_noomit 1
+		}
+		local _rf_fvopt = cond(`_rf_m1' | `_rf_m2' | (!`_rf_noomit' & `K_full' > 0), "buildfvinfo", "")
+		if (`_rf_need_mata') {
+			if ("`vcetype'" == "bootstrap") ereturn post `b' `V', esample(`touse') `_rf_fvopt' depname(`depvar') obs(`N')
+			else ereturn post `b' `V', esample(`touse') `_rf_fvopt' depname(`depvar') obs(`N') dof(`df_r')
+		}
+		else {
+			tempname _rf_bsav _rf_Vsav
+			matrix `_rf_bsav' = `b'
+			matrix `_rf_Vsav' = `V'
+			if ("`vcetype'" == "bootstrap") capture ereturn post `b' `V', esample(`touse') `_rf_fvopt' depname(`depvar') obs(`N')
+			else capture ereturn post `b' `V', esample(`touse') `_rf_fvopt' depname(`depvar') obs(`N') dof(`df_r')
+			if (_rc == 506) {
+				mata: st_matrix(st_local("_rf_Vsav"), st_matrix(st_local("_rf_Vsav")))
+				if ("`vcetype'" == "bootstrap") ereturn post `_rf_bsav' `_rf_Vsav', esample(`touse') `_rf_fvopt' depname(`depvar') obs(`N')
+				else ereturn post `_rf_bsav' `_rf_Vsav', esample(`touse') `_rf_fvopt' depname(`depvar') obs(`N') dof(`df_r')
+			}
+			else {
+				local _rf_erc = _rc
+				capture matrix drop `_rf_bsav' `_rf_Vsav'
+				if (`_rf_erc') exit `_rf_erc'
+			}
+		}
 	}
 	else {
-		ereturn post, esample(`touse') buildfvinfo depname(`depvar') obs(`N') dof(`df_r')
+		local _rf_fvopt = cond(`_rf_m1' | `_rf_m2', "buildfvinfo", "")
+		if ("`vcetype'" == "bootstrap") ereturn post, esample(`touse') `_rf_fvopt' depname(`depvar') obs(`N')
+		else ereturn post, esample(`touse') `_rf_fvopt' depname(`depvar') obs(`N') dof(`df_r')
 	}
 
 	* Scalars computed by the plugin (names = reghdfe e() names)
-	foreach s in N rank df_r df_m tss tss_within rss mss rmse F ll ll_0 r2 r2_within r2_a r2_a_within ic converged {
-		PostScalar `s'
+	if ("`vcetype'" == "bootstrap") {
+		local ols_scalars N rank df_m tss tss_within rss mss rmse chi2 p ll ll_0 r2 r2_within r2_a r2_a_within ic converged
+	}
+	else {
+		local ols_scalars N rank df_r df_m tss tss_within rss mss rmse F ll ll_0 r2 r2_within r2_a r2_a_within ic converged
+	}
+	foreach s of local ols_scalars {
+		capture ereturn scalar `s' = scalar(__rf_`s')
 	}
 	capture confirm scalar __rf_sumweights
 	if (!_rc) {
 		if (!missing(scalar(__rf_sumweights))) ereturn scalar sumweights = scalar(__rf_sumweights)
 	}
 	ereturn scalar report_constant = `report_constant'
-	* Clustered variances (reghdfe: cluster, dkraay with the time variable as the cluster; also
-	* crv3 and the kernel clusters)
-	local post_clusters `clustervars'
-	if ("`vcetype'" == "dkraay") local post_clusters `tvar'
-	local post_ncl : word count `post_clusters'
 	if (`post_ncl' > 0) {
-		PostScalar N_clust
+		capture ereturn scalar N_clust = scalar(__rf_N_clust)
 		ereturn scalar N_clustervars = `post_ncl'
 		forval i = 1/`post_ncl' {
-			PostScalar N_clust`i'
+			capture ereturn scalar N_clust`i' = scalar(__rf_N_clust`i')
 			local cv : word `i' of `post_clusters'
 			ereturn local clustvar`i' `cv'
 		}
 		ereturn local clustvar `post_clusters'
-		ereturn local title3 "Statistics robust to heteroskedasticity"
-		if ("`vcetype'" == "dkraay") ereturn local title4 "and autocorrelation (Driscoll-Kraay)"
+		if ("`vcetype'" != "bootstrap") {
+			ereturn local title3 "Statistics robust to heteroskedasticity"
+			if ("`vcetype'" == "dkraay") ereturn local title4 "and autocorrelation (Driscoll-Kraay)"
+		}
 	}
 	ereturn scalar N_hdfe = `G'
 	ereturn scalar N_hdfe_extended = `num_slots'
 	foreach s in df_a df_a_initial df_a_redundant df_a_nested {
-		PostScalar `s'
+		capture ereturn scalar `s' = scalar(__rf_`s')
 	}
 	ereturn scalar drop_singletons = `drop_singletons'
 	ereturn scalar num_singletons = `num_singletons'
 	ereturn scalar N_full = scalar(__rf_N_full)
 
 	* Macros
-	ereturn local cmd fereg
+	ereturn local cmd fixreg
 	ereturn local cmdline `"`cmdline'"'
 	ereturn local model `model'
-	ereturn local predict fereg_p
-	ereturn local estat_cmd fereg_estat
+	ereturn local predict fixreg_p
+	ereturn local estat_cmd fixreg_estat
 	ereturn local footnote _rf_footnote
 	ereturn local marginsnotok "Residuals SCore"
 	ereturn local depvar `depvar'
@@ -1038,7 +1370,7 @@ program Estimate, eclass
 		ereturn local title4 "and spatial correlation (Conley)"
 	}
 	* e(vce) and e(vcetype): reghdfe (ols, robust, cluster, dkraay), regress (hc2, hc3: Robust HC2,
-	* Robust HC3), ivreghdfe's strings for the kernel options; crv3 and conley are fereg's
+	* Robust HC3), ivreghdfe's strings for the kernel options; crv3 and conley are fixreg's
 	if (`hac') {
 		_rf_hac_post, hac(1) kernel(`hac_kernel') tvar(`tvar') ivar(`xtivar') robust(`hac_robust') ///
 			clustvar(`clustvar_e') clusters(`clustervars') kiefer(`hac_kiefer') psd(`hac_psd') bwchoice(`_rf_bwchoice')
@@ -1054,7 +1386,11 @@ program Estimate, eclass
 		if inlist("`vcetype'", "hc2", "hc3") ereturn local vcetype = "Robust " + upper("`vcetype'")
 		if ("`vcetype'" == "crv3") ereturn local vcetype CRV3
 		if ("`vcetype'" == "conley") ereturn local vcetype Conley
-		ereturn local vce = cond("`vcetype'" == "unadjusted", "ols", "`vcetype'")
+		if ("`vcetype'" == "bootstrap") {
+			ereturn local vcetype Bootstrap
+			ereturn local chi2type "Wald"
+		}
+		else ereturn local vce = cond("`vcetype'" == "unadjusted", "ols", "`vcetype'")
 	}
 	if ("`vcetype'" == "dkraay") PostScalar dkraay_bw
 	if ("`vcetype'" == "conley") _rf_conley_post, lat(`conley_lat') lon(`conley_lon') pixel(`conley_pixel') distance(`conley_distance')
@@ -1072,13 +1408,24 @@ program Estimate, eclass
 
 	PostTail, doft(`doft') nslots(`num_slots') dofrows(`dof_rownames') fevars(`fevars') ///
 		felabels(`fevar_labels') groupvar(`groupvar') intercepts(`intercepts') ivars(`all_ivars')
+	if ("`vcetype'" == "bootstrap") {
+		local bs_opts strata(`stratavars') seed(`bs_seed')
+		if (`K_full' > 0) {
+			local bs_opts b_bs(`bs_b') bias(`bs_bias') se(`bs_se') z0(`bs_z0') reps(`bs_reps_m') ///
+				cin(`bs_cin') cip(`bs_cip') cib(`bs_cib') mask(`mask') ///
+				kfull(`K_full') kall(`K_all') repcons(`report_constant') strata(`stratavars') seed(`bs_seed')
+		}
+		_rf_bs_post, `bs_opts'
+	}
 	if (`"`wildboot'"' != "") {
 		_rf_wb_post, level(`wb_level') bootcluster(`wb_bootcluster') cimat(`wb_cimat') savet(`wb_savet') ///
 			method(`_rf_wb_method') boottype(`_rf_wb_boottype') weights(`_rf_wb_weights') ///
 			pvaltype(`_rf_wb_pvaltype') stattype(`_rf_wb_stattype')
 	}
 
-	Replay, `diopts' `header' `table' `footnote'
+	Replay, `diopts' `header' `table' `footnote' `=cond(`_rf_noomit', "noomit", "")'
+	c_local _rf_fast_clean `=(`_rf_ols_direct' & inlist("`vcetype'", "unadjusted", "robust", "cluster") & `post_ncl' <= 1)'
+	c_local _rf_clean_cl `=(`post_ncl' == 1)'
 end
 
 
@@ -1089,13 +1436,28 @@ program PostScalar, eclass
 end
 
 
+program BootMatArgs, sclass
+	args mats kall
+	local keys b_bs bs_bias bs_se bs_z0 bs_reps_mat ci_normal ci_percentile ci_bc
+	local out
+	forval i = 1/8 {
+		local m : word `i' of `mats'
+		local k : word `i' of `keys'
+		local r = cond(`i' >= 6, 2, 1)
+		local fill = cond(inlist(`i', 4, 6, 7, 8), ., 0)
+		matrix `m' = J(`r', `kall', `fill')
+		local out `"`out' "`k'=`m'""'
+	}
+	sreturn local args `"`out'"'
+end
+
+
 * Posts e(dof_table) and labels the saved fixed effects and the mobility-group variable (OLS and IV)
 program PostTail, eclass
 	syntax, doft(name) nslots(integer) [dofrows(string) fevars(string) felabels(string asis) ///
 		groupvar(string) intercepts(string) ivars(string asis)]
 	ereturn matrix dof_table = `doft'
-	mata: st_matrixrowstripe("e(dof_table)", (J(`nslots', 1, ""), tokens(st_local("dofrows"))'))
-	mata: st_matrixcolstripe("e(dof_table)", (J(5, 1, ""), ("Categories" \ "Redundant" \ "Num Coefs" \ "Inexact?" \ "Nested?")))
+	mata: st_matrixrowstripe("e(dof_table)", (J(`nslots', 1, ""), tokens(st_local("dofrows"))')); st_matrixcolstripe("e(dof_table)", (J(5, 1, ""), ("Categories" \ "Redundant" \ "Num Coefs" \ "Inexact?" \ "Nested?")))
 
 	* Labels of saved fixed effects and of the mobility-group variable
 	local i 0
@@ -1168,25 +1530,25 @@ program ParseIV, sclass
 	local p1 = strpos(`"`s'"', "(")
 	local p2 = strpos(`"`s'"', ")")
 	if (`p1' == 0 | `p2' < `p1') {
-		di as err "fereg: instrumental-variable syntax is depvar [exogvars] (endogvars = instruments)"
+		di as err "fixreg: instrumental-variable syntax is depvar [exogvars] (endogvars = instruments)"
 		exit 198
 	}
 	local before = substr(`"`s'"', 1, `p1' - 1)
 	local inside = substr(`"`s'"', `p1' + 1, `p2' - `p1' - 1)
 	local after = substr(`"`s'"', `p2' + 1, .)
 	if (strpos(`"`after'"', "(") | strpos(`"`after'"', ")") | strpos(`"`before'"', "=")) {
-		di as err "fereg: only one (endogvars = instruments) group is allowed"
+		di as err "fixreg: only one (endogvars = instruments) group is allowed"
 		exit 198
 	}
 	local eq = strpos(`"`inside'"', "=")
 	if (`eq' == 0 | strpos(substr(`"`inside'"', `eq' + 1, .), "=")) {
-		di as err "fereg: instrumental-variable syntax is depvar [exogvars] (endogvars = instruments)"
+		di as err "fixreg: instrumental-variable syntax is depvar [exogvars] (endogvars = instruments)"
 		exit 198
 	}
 	local endog = strtrim(substr(`"`inside'"', 1, `eq' - 1))
 	local inst = strtrim(substr(`"`inside'"', `eq' + 1, .))
 	if (`"`endog'"' == "" | `"`inst'"' == "") {
-		di as err "fereg: both endogenous variables and excluded instruments are required"
+		di as err "fixreg: both endogenous variables and excluded instruments are required"
 		exit 198
 	}
 	sreturn local lhs `before' `after'
@@ -1367,11 +1729,24 @@ program DispHeaderIV
 		di as text "Number of clusters (`clustvar') = " _col(33) as res %6.0f `N_clust' _c
 	}
 	di as text _col(55) "Number of obs = " as res %8.0f e(N)
-	if ("`e(clustvar2)'" != "") di as text "Number of clusters (`e(clustvar2)') = " _col(33) as res %6.0f e(N_clust2) _c
-	di as text _c _col(55) "F(" %3.0f e(Fdf1) "," %6.0f e(Fdf2) ") = "
-	if (e(F) < 99999) di as res %8.2f e(F)
-	else di as res %8.2e e(F)
-	di as text _col(55) "Prob > F      = " as res %8.4f e(Fp)
+	if ("`e(vce)'" == "bootstrap") {
+		if (!missing(e(N_strata))) {
+			di as text "Number of strata (`e(strata)') = " _col(33) as res %6.0f e(N_strata) _c
+		}
+		di as text _col(55) "Replications  = " as res %8.0f e(N_reps)
+		local chi2df = cond(!missing(e(chi2df)), e(chi2df), e(df_m))
+		di as text _c _col(55) "Wald chi2(" as res %2.0f `chi2df' as text ") = "
+		if (e(chi2) < 99999) di as res %8.2f e(chi2)
+		else di as res %8.2e e(chi2)
+		di as text _col(55) "Prob > chi2   = " as res %8.4f e(p)
+	}
+	else {
+		if ("`e(clustvar2)'" != "") di as text "Number of clusters (`e(clustvar2)') = " _col(33) as res %6.0f e(N_clust2) _c
+		di as text _c _col(55) "F(" %3.0f e(Fdf1) "," %6.0f e(Fdf2) ") = "
+		if (e(F) < 99999) di as res %8.2f e(F)
+		else di as res %8.2e e(F)
+		di as text _col(55) "Prob > F      = " as res %8.4f e(Fp)
+	}
 	di as text "Total (centered) SS     = " as res %12.0g e(yyc) _c
 	di as text _col(55) "Centered R2   = " as res %8.4f e(r2c)
 	di as text "Total (uncentered) SS   = " as res %12.0g e(yy) _c
@@ -1597,15 +1972,17 @@ mata:
 // r(table) as _coef_table builds it: rows b se t pvalue ll ul df crit eform; omitted and base
 // coefficients (r(omit) from _ms_omit_info) get missing se, t, pvalue, ll and ul. Also posts the
 // statistic labels e(_r_z__CL) and e(_r_z_abs__CL) that _coef_table leaves in e().
-void _rf_rtable(string scalar name, real scalar level)
+void _rf_rtable(string scalar name, real scalar level, | real scalar noomit)
 {
 	real rowvector b, se, t, p, omit
 	real scalar k, df, crit
 	b = st_matrix("e(b)")
 	k = cols(b)
-	omit = st_matrix("r(omit)")
 	se = sqrt(diagonal(st_matrix("e(V)")))'
-	se = se :/ (omit :== 0)
+	if (args() < 3 | noomit == 0) {
+		omit = st_matrix("r(omit)")
+		se = se :/ (omit :== 0)
+	}
 	df = st_numscalar("e(df_r)")
 	if (missing(df)) {
 		crit = invnormal(1 - (100 - level) / 200)
