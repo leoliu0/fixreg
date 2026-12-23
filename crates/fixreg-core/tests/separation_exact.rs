@@ -367,6 +367,10 @@ fn check_paths(what: &str, all: &[Problem]) {
                 Err(e) if path == Path::Irls && e.contains("not finite") => continue,
                 // Two regressors that differ by 1e-8 of their size.
                 Err(e) if p.id == 7016 && p.weights.is_some() && (e.starts_with("Code(430") || e.starts_with("incomplete")) => continue,
+                // Fitted means of e^-200 next to ordinary ones: whether the fit that is to confirm the first one
+                // settles depends on the last digit of the data, and so on the platform's `exp` and `ln` (with
+                // MSVC's it does not). It may be refused, but every fit that comes back must be right.
+                Err(e) if p.id == 320 && p.weights.is_some() && e.starts_with("Code(430") => continue,
                 // Nor is there a fit on the right sample from the start.
                 Err(e) if truth.is_none() && (e == NOT_CONVERGED || e.starts_with("Code(430") || e.starts_with("incomplete")) => continue,
                 Err(e) => {
