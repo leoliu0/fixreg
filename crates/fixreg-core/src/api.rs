@@ -354,9 +354,9 @@ pub enum Guess {
 /// Separation checks run during GLM estimation (the `fe` rule lives in [`Prep::sep_fe`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Separation {
-    /// ReLU method (ppmlhdfe `relu`; `simplex` is an alias).
+    /// Drop the other separated observations, each verified by a certificate (ppmlhdfe `relu`; `simplex` is an alias).
     pub relu: bool,
-    /// IRLS-step detection (ppmlhdfe `mu`).
+    /// ppmlhdfe `mu`, a rule of thumb on small fitted means; used only without `relu`.
     pub mu: bool,
 }
 
@@ -399,7 +399,8 @@ pub enum GlmCollinear {
 pub enum GlmConvention {
     /// ppmlhdfe 2.3.3 / Stata `logit` (the Stata plugin): Poisson and pweighted VCE forced to
     /// robust; stop when ppmlhdfe's eps = |Delta dev| / max(min(dev, dev_old), 0.1) < `tol` with the
-    /// inner tolerance at its final value; reaching `maxiter` is error 430.
+    /// inner tolerance at its final value; error 430 when `maxiter` is reached, or when the fit is not
+    /// at the maximum of the likelihood in the end.
     #[default]
     Ppmlhdfe,
     /// fixest / pyfixest: the VCE is the session's as requested; fixest's starting values
@@ -409,9 +410,9 @@ pub enum GlmConvention {
     /// `glm.tol`, deviance on the original scale) in an iteration without step halving whose FE
     /// solve was exact or ran at the final inner tolerance max(min(`itol`, `tol`/10), 1e-12); the
     /// inner tolerance follows eps^{3/2} (eps = relative deviance change) instead of ppmlhdfe's
-    /// schedule. `maxiter` is the IRLS cap (fixest `glm.iter`, 25); reaching it is a note in
-    /// [`EstResult::notes`] with [`GlmParts::converged`] = false (scalar `converged` = 0), not an
-    /// error. Iteration logs are not printed (SMCL text). Separation checks run only as set in
+    /// schedule. `maxiter` is the IRLS cap (fixest `glm.iter`, 25); reaching it, or a fit that is not
+    /// at the maximum of the likelihood in the end, is a note in [`EstResult::notes`] with
+    /// [`GlmParts::converged`] = false (scalar `converged` = 0), not an error. Iteration logs are not printed (SMCL text). Separation checks run only as set in
     /// [`GlmOptions::separation`].
     Fixest,
 }
@@ -456,18 +457,22 @@ pub struct GlmParts {
     /// IRLS iterations.
     pub iterations: usize,
     pub converged: bool,
+    /// The separation check could not be completed: separated observations may remain.
+    pub separation_open: bool,
+    /// Warnings about the accuracy of the fit.
+    pub caveats: Vec<String>,
 }
 
 /// Result of [`crate::Session::glm_separation`] (ppmlhdfe `tagsep()` / `zvarname()`): the
-/// separation check (the `fe` rule unless prepare applied it, and ReLU rounds) on the current
+/// separation check (the `fe` rule unless prepare applied it, and the certified one) on the current
 /// sample, without estimation. Vectors are in kept order over the session sample at the call
 /// (the session is left on the sample without the separated observations).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SeparationCheck {
     pub separated: Vec<bool>,
     /// Certificate of separation: positive on separated observations, 0 elsewhere. Each value
-    /// comes from the step that separated the observation (the ReLU prediction, or 1 for the
-    /// `fe` rule: the group indicator).
+    /// comes from the step that separated the observation (1 for the `fe` rule: the group
+    /// indicator).
     pub certificate: Vec<f64>,
     pub num_separated: usize,
     /// False when the check stopped without certifying its result.

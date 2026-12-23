@@ -17,6 +17,8 @@ use crate::structure::split_bounds;
 use super::GlmData;
 use super::family::{self, EPS1};
 use super::irls::{self, IrlsCfg, IrlsOut, RobustStats};
+use super::levels;
+use super::separation;
 
 fn recycle_crhs(crhs: CoupledRhs) {
     par::recycle_f64(crhs.b1);
@@ -244,7 +246,14 @@ pub(crate) fn solve_poisson(
     let avx2 = par::has_avx2_fma();
     let mut eta_cand = PooledF64::uninit(n)?;
     let mut mu_cand = PooledF64::uninit(n)?;
-    let (mut lny, mut const_lny, mut pending_next, init_fv, init_beta0, init_dev0) = if no_tw {
+    let (mut lny, mut const_lny, mut pending_next, init_fv, init_beta0, init_dev0) = if let Some(rs) = &c.resume {
+        assert!(mu.len() == n && eta.len() == n && d.y.len() == n);
+        let lny = irls::ln_y(Family::Poisson, &d.y, pool)?;
+        // No censoring of `mu`: `eta` is the fit so far, and rows with tiny means keep theirs.
+        let dev0 = irls::update_mu_deviance(Family::Poisson, d, eta, None, &lny, mu, pool);
+        let beta = if c.want_coefs { None } else { rs.beta.clone().filter(|b| b.len() == k) };
+        (lny, 0.0, None, beta.is_some(), beta.unwrap_or_default(), dev0)
+    } else if no_tw {
         if init_simple.is_some() && d.off.is_none() && fe.can_sinkhorn_init_with_rhs(k) {
             let (info, mut pw, crhs) = fe.poisson_sinkhorn_init_with_rhs(&d.y, &d.x, k, !c.want_coefs, d.pre_const_lny, mu, eta, pool)?;
             pw.w_rows = std::mem::take(mu);
@@ -355,11 +364,22 @@ pub(crate) fn solve_poisson(
     let mut dev = init_dev0;
     let mut iter = 0usize;
     let mut subiter = 0usize;
+    let (mut unsettled, mut waited) = (0.0f64, 0usize);
     let mut prev_halved = false;
     let mut final_crhs = None;
     let mut x_fe_warm: Option<PooledF64> = None;
     let mut final_x_fe: Option<PooledF64> = None;
-    let mut final_robust_raw: Option<crate::operator::PoissonRobustRaw> = None;
+    let mut candidates: Vec<f64> = Vec::new();
+    let mut verdict: Option<separation::Certified> = None;
+    let mut sep_certified = false;
+    // Some zero row fell in one of the scans.
+    let mut fell = false;
+    if let Some(rs) = &c.resume {
+        // The former run's last iteration counts as this run's first.
+        iter = 1;
+        eps = rs.eps;
+        tol_in = rs.tol_in.max(newton_highest);
+    }
 
     loop {
         iter += 1;
@@ -389,7 +409,10 @@ pub(crate) fn solve_poisson(
                 || (eps < 50.0 * c.tol && predicted.is_finite() && predicted < 5e-4 * c.tol))
             && tol_in <= newton_highest
             && !fast;
-        let cg_tol = if prev_halved {
+        let cg_tol = if c.resume.is_some() && !fit_valid {
+            // Solves for the whole linear predictor: loose, it would lose the fit so far.
+            newton_highest
+        } else if prev_halved {
             tol_in.min(1e-4)
         } else if c.exact || next_polish || (iter > 1 && eps < c.tol) {
             tol_in
@@ -430,7 +453,10 @@ pub(crate) fn solve_poisson(
             && !prev_halved
             && !fe.has_exact_coupled_ready();
         let want_x_fe = (likely_final || warm_penult) && k > 0 && k <= 12;
-        let col0_tol_mult = if likely_final && eps.is_finite() && eps < 3e-9 {
+        let col0_tol_mult = if c.resume.is_some() {
+            // `eps` is tiny right after a resume; the relaxed final solve would cost the VCE digits.
+            1.0
+        } else if likely_final && eps.is_finite() && eps < 3e-9 {
             1000.0
         } else if likely_final && eps.is_finite() && eps < 5e-9 {
             120.0
@@ -537,97 +563,11 @@ pub(crate) fn solve_poisson(
         let mut halved = false;
         let cur_x_fe = sol.x_fe.take().map(PooledF64);
         let check_sep = c.check_sep && n_sep > 0;
-        let need_polish_pre = !c.exact && (tol_in > 1.1 * newton_highest || cg_tol > 1.1 * newton_highest);
-        let try_fuse_final_robust = likely_final
-            && fit_valid
-            && iter > 1
-            && !fast
-            && !need_polish_pre
-            && no_tw
-            && !c.want_coefs
-            && c.lean_poisson_robust
-            && k > 0
-            && k <= 32
-            && cur_x_fe.is_some()
-            && !check_sep
-            && d.off.is_none()
-            && fe.structure().cell_obs_off.is_none();
         if mu_cand.0.len() != n {
             mu_cand = PooledF64::uninit(n)?;
         }
-        let mut fused_raw_this_iter: Option<crate::operator::PoissonRobustRaw> = None;
-        let (mut upd, mut next_opt) = if try_fuse_final_robust {
-            let x_fe_slice = cur_x_fe.as_ref().expect("checked").0.as_slice();
-            let (u, raw) = fe.coupled_step_and_poisson_robust(
-                &crhs.b1,
-                &sol.d_beta,
-                &sol.d_gamma_r,
-                &mut d_gamma_1,
-                &d.x,
-                k,
-                x_fe_slice,
-                &d.y,
-                &lny,
-                eta,
-                c.has_const,
-                c.sd_y,
-                family::MU_MIN,
-                d.pre_sum_lg,
-                pool,
-                ctx,
-            );
-            let cand_dev_pre = irls::finish_deviance(u.dev_sum + const_lny, n);
-            let bad_step_pre = !u.all_finite || !cand_dev_pre.is_finite() || cand_dev_pre > dev + 1e-9 * dev.abs().max(1.0);
-            let need_lny_pre = !bad_step_pre && lny.is_empty() && const_lny.abs() > 1e6 * cand_dev_pre.abs().max(1.0);
-            let sep_trig_pre = c.check_sep && u.min_zero_unsep <= log_septol + (u.min_pos + 5.0).min(0.0);
-            let eps_pre = if !bad_step_pre && !need_lny_pre && !sep_trig_pre {
-                let mut delta_pre = dev - cand_dev_pre;
-                if !delta_pre.is_nan() && cand_dev_pre < 0.1 * delta_pre {
-                    delta_pre = cand_dev_pre;
-                }
-                let denom_pre = cand_dev_pre.min(dev).max(0.1);
-                delta_pre.abs() / denom_pre
-            } else {
-                f64::INFINITY
-            };
-            let full_rank_pre = if eps_pre < c.tol && raw.sumw > 0.0 && raw.sumw.is_finite() {
-                let cw_pre = (n as f64) / raw.sumw;
-                let mut gxx_chk = raw.gxx_upper.clone();
-                crate::vcov::mirror_upper(&mut gxx_chk, k);
-                gxx_chk.iter_mut().for_each(|v| *v *= cw_pre);
-                let (_, dropped_pre) = crate::vcov::invsym(&gxx_chk, k, crate::vcov::INVSYM_TOL);
-                !dropped_pre.iter().any(|&dr| dr)
-            } else {
-                false
-            };
-            if !bad_step_pre && !need_lny_pre && !sep_trig_pre && eps_pre < c.tol && full_rank_pre {
-                fused_raw_this_iter = Some(raw);
-                (u, None)
-            } else {
-                let u_fb = fe.coupled_step_update(
-                    &crhs.b1,
-                    &sol.d_beta,
-                    &sol.d_gamma_r,
-                    &mut d_gamma_1,
-                    fit_valid,
-                    step,
-                    true,
-                    &d.x,
-                    k,
-                    &d.y,
-                    d.tw.as_deref(),
-                    d.off.as_deref(),
-                    &lny,
-                    check_sep.then_some(sep.as_slice()),
-                    eta,
-                    &mut eta_cand.0,
-                    &mut mu_cand.0,
-                    w_cand.as_mut().map(|w| w.0.as_mut_slice()),
-                    pool,
-                );
-                (u_fb, None)
-            }
-        } else if no_tw && !likely_final {
+        // With one fixed effect, the pass that also prepares the next step is the faster one.
+        let (mut upd, mut next_opt) = if no_tw && (!likely_final || fe.structure().blocks.is_empty()) {
             fe.coupled_step_and_next_rhs(
                 &crhs.b1,
                 &sol.d_beta,
@@ -750,7 +690,9 @@ pub(crate) fn solve_poisson(
             cand_dev = irls::finish_deviance(upd.dev_sum + const_lny, n);
             h += 1;
         }
-        if !upd.all_finite || !cand_dev.is_finite() {
+        // Not a step to take, however short: IRLS goes on from the last good means.
+        let astray = halved && dev.is_finite() && cand_dev > dev + dev.abs().max(1.0);
+        if !upd.all_finite || !cand_dev.is_finite() || astray {
             if let Some((pw, crhs_n)) = next_opt.take() {
                 recycle_prepared(pw);
                 recycle_crhs(crhs_n);
@@ -857,7 +799,43 @@ pub(crate) fn solve_poisson(
             init_eps1 = delta.abs() / denom;
         }
         let need_polish = !c.exact && (tol_in > 1.1 * newton_highest || cg_tol > 1.1 * newton_highest);
-        let converged = iter > 1 && !halved && eps < c.tol && !fast && !need_polish;
+        let mut converged = iter > 1 && !halved && eps < c.tol && !fast && !need_polish;
+        let level = c.step_sep.unwrap_or(separation::STEP_LEVEL);
+        // The search for a certificate on the whole sample waits until the candidates are settled;
+        // the one on the moving levels alone costs next to nothing and starts earlier.
+        let settled = converged || (eps < separation::STEP_EPS && cg_tol <= separation::STEP_CG_TOL);
+        let judge = c.step_sep.is_some() && iter > 1 && !halved && (settled || eps < separation::STEP_EPS_EARLY);
+        if judge || converged {
+            let s = separation::scan_step(&d.y, eta, &eta_cand.0, level, pool);
+            if converged {
+                let settled = c.last_step.is_none_or(|limit| s.max_rest <= limit);
+                unsettled = if settled { 0.0 } else { s.max_rest };
+                waited += usize::from(!settled);
+                converged = settled || waited > separation::LAST_STEP_WAIT;
+            }
+            fell |= s.max_zero >= 0.5;
+            if judge && converged && s.max_zero < 0.5 {
+                sep_certified = true;
+            } else if judge && s.max_zero >= 0.5 {
+                let last = levels::LastStep { eta_old: eta, eta_new: &eta_cand.0, x: &d.x, d_beta: &sol.d_beta, d_gamma: &sol.d_gamma_r };
+                let falls = |i: usize| d.y[i] == 0.0 && last.eta_old[i] - last.eta_new[i] > 0.5;
+                let found = levels::certify_by_levels(fe.structure(), falls, s.falling, &last, separation::STEP_LEVEL, pool);
+                if ctx.verbose >= 2 {
+                    let (sure, left) = found.as_ref().map_or((0, 0), |v| (v.found, v.left));
+                    ctx.log(&format!("fixreg: separation certificate on the moving levels: {sure} rows, {left} candidates left"));
+                }
+                // A few candidates may be left: zero rows that still fall for another reason, or
+                // that need a regressor to separate. The rest of the fit judges them.
+                if let Some(v) = found.filter(|v| 4 * v.left <= v.found) {
+                    candidates = separation::step_candidates(&d.y, eta, &eta_cand.0, 0.5, pool);
+                    verdict = Some(separation::Certified::Separated(v.separated, v.z));
+                } else if settled && (converged || s.gap(level)) {
+                    let floor = if converged { (10.0 * s.max_pos).max(1e-5) } else { level };
+                    candidates = separation::step_candidates(&d.y, eta, &eta_cand.0, floor, pool);
+                }
+            }
+            crate::solve::log_phase(ctx, &mut t_phase, "newton: separation scan");
+        }
         if c.log {
             let flags = format!(
                 "{}{}{}{}",
@@ -898,7 +876,7 @@ pub(crate) fn solve_poisson(
         }
         par::recycle_f64(sol.d_gamma_r);
 
-        if converged && n_sep == 0 {
+        if converged && n_sep == 0 && candidates.is_empty() {
             if let Some((pw, crhs_n)) = next_opt.take() {
                 recycle_prepared(pw);
                 recycle_crhs(crhs_n);
@@ -907,15 +885,13 @@ pub(crate) fn solve_poisson(
             // intact so post-convergence finalization can residualize `X` without re-walking rows.
             final_crhs = Some(crhs);
             final_x_fe = cur_x_fe;
-            final_robust_raw = fused_raw_this_iter;
             break;
         }
-        debug_assert!(fused_raw_this_iter.is_none());
         recycle_crhs(crhs);
         x_fe_warm = if !halved && n_sep == 0 { cur_x_fe } else { None };
 
         std::mem::swap(eta, &mut eta_cand.0);
-        if converged {
+        if converged || !candidates.is_empty() {
             if let Some((pw, crhs_n)) = next_opt.take() {
                 recycle_prepared(pw);
                 recycle_crhs(crhs_n);
@@ -980,6 +956,32 @@ pub(crate) fn solve_poisson(
         par::recycle_f64(lny);
     }
 
+    if !candidates.is_empty() {
+        return Ok(Some(IrlsOut {
+            iter,
+            subiter,
+            deviance: dev,
+            dev_trace,
+            block: Vec::new(),
+            w: Vec::new(),
+            beta: beta_cur,
+            resid: Vec::new(),
+            coefs: None,
+            robust_stats: None,
+            separated: Vec::new(),
+            n_sep: 0,
+            tol_in,
+            converged: eps < c.tol,
+            excluded: vec![false; k],
+            sep_candidates: candidates,
+            sep_verdict: verdict,
+            sep_certified: false,
+            fell,
+            unsettled,
+            eps,
+        }));
+    }
+
     if n_sep > 0 {
         drop(final_x_fe);
         let w_ret = if no_tw {
@@ -1003,6 +1005,12 @@ pub(crate) fn solve_poisson(
             tol_in,
             converged: true,
             excluded: vec![false; k],
+            sep_candidates: Vec::new(),
+            sep_verdict: None,
+            sep_certified,
+            fell,
+            unsettled,
+            eps,
         }));
     }
 
@@ -1023,12 +1031,11 @@ pub(crate) fn solve_poisson(
     let (x_res_guard, x_coefs) = if k > 0 {
         if !c.want_coefs && c.lean_poisson_robust && no_tw && k <= 32 && final_crhs.is_some() {
             let crhs = final_crhs.take().expect("checked");
-            let (used_fused_final_robust, raw, x_fe) = if let Some(raw) = final_robust_raw.take() {
-                (true, raw, final_x_fe.take().expect("checked").into_inner())
-            } else if let Some(cached) = final_x_fe.take() {
+            let (raw, x_fe) = if let Some(cached) = final_x_fe.take() {
                 let raw = fe.poisson_robust_from_cached_x_fe(
                     &d.x,
                     k,
+                    &beta_cur,
                     &crhs,
                     &cached.0,
                     &d.y,
@@ -1043,12 +1050,13 @@ pub(crate) fn solve_poisson(
                     ctx,
                 );
                 crate::solve::log_phase(ctx, &mut t_phase, "newton: post residualize+robust");
-                (false, raw, cached.into_inner())
+                (raw, cached.into_inner())
             } else {
                 let opts = SolveOpts { tol: newton_highest, maxiter: c.inner_maxiter, want_coefs: false };
                 let (x_info, raw, x_fe) = fe.residualize_x_poisson_robust(
                     &d.x,
                     k,
+                    &beta_cur,
                     &crhs,
                     &d.y,
                     d.off.as_deref(),
@@ -1064,7 +1072,7 @@ pub(crate) fn solve_poisson(
                 )?;
                 subiter += x_info.iterations;
                 crate::solve::log_phase(ctx, &mut t_phase, "newton: post residualize+robust");
-                (false, raw, x_fe)
+                (raw, x_fe)
             };
 
             let big_n = n as f64;
@@ -1081,25 +1089,35 @@ pub(crate) fn solve_poisson(
             let mut gxx = raw.gxx_upper;
             crate::vcov::mirror_upper(&mut gxx, k);
             gxx.iter_mut().for_each(|v| *v *= cw);
-            let (_, dropped) = crate::vcov::invsym(&gxx, k, crate::vcov::INVSYM_TOL);
-            if !dropped.iter().any(|&dr| dr) {
-                let msize = k + usize::from(c.has_const);
-                let mut meat = vec![0.0f64; msize * msize];
-                let cw2 = cw * cw;
-                for a in 0..k {
-                    let xa = if c.has_const { xbar[a] } else { 0.0 };
-                    for b in a..k {
-                        let xb = if c.has_const { xbar[b] } else { 0.0 };
-                        meat[a * msize + b] = cw2 * (raw.meat0_zz[a * k + b] + xa * raw.meat0_z[b] + xb * raw.meat0_z[a] + xa * xb * raw.meat0_1);
-                    }
-                    if c.has_const {
-                        meat[a * msize + k] = cw2 * (raw.meat0_z[a] + xa * raw.meat0_1);
-                    }
+            let (inv, dropped) = crate::vcov::invsym(&gxx, k, crate::vcov::INVSYM_TOL);
+            let msize = k + usize::from(c.has_const);
+            let mut meat = vec![0.0f64; msize * msize];
+            let cw2 = cw * cw;
+            for a in 0..k {
+                let xa = if c.has_const { xbar[a] } else { 0.0 };
+                for b in a..k {
+                    let xb = if c.has_const { xbar[b] } else { 0.0 };
+                    meat[a * msize + b] = cw2 * (raw.meat0_zz[a * k + b] + xa * raw.meat0_z[b] + xb * raw.meat0_z[a] + xa * xb * raw.meat0_1);
                 }
                 if c.has_const {
-                    meat[k * msize + k] = cw2 * raw.meat0_1;
+                    meat[a * msize + k] = cw2 * (raw.meat0_z[a] + xa * raw.meat0_1);
                 }
-                crate::vcov::mirror_upper(&mut meat, msize);
+            }
+            if c.has_const {
+                meat[k * msize + k] = cw2 * raw.meat0_1;
+            }
+            crate::vcov::mirror_upper(&mut meat, msize);
+            let mut meat_net = raw.meat0_zz;
+            crate::vcov::mirror_upper(&mut meat_net, k);
+            let floored = par::sum_chunks(pool, n, CHUNK, 1, |range, acc| acc[0] += mu_cand.0[range].iter().filter(|&&m| m <= family::MU_MIN).count() as f64);
+            // Nearly collinear regressors take a basis, which needs their rows.
+            let rounded = || {
+                let bread = if c.has_const { crate::vcov::inv_ext(&inv, k, &xbar, big_n) } else { inv.clone() };
+                crate::vcov::sandwich_rounding(&bread, &meat, msize) > super::check::SE_REL
+            };
+            let nearly_collinear = crate::vcov::inflation(&gxx, &inv, k, &xbar, big_n) > crate::vcov::INFLATED && rounded();
+            let check_needs_rows = nearly_collinear || super::check::needs_rows(&inv, &meat_net, &raw.drift, floored[0] as usize, &beta_cur, cw, &d.x, pool);
+            if !dropped.iter().any(|&dr| dr) && !check_needs_rows {
                 let ln_sd = c.sd_y.ln();
                 let ll0_c = ll0mu * c.sd_y;
                 let ll0_ycoef = c.sd_y * (ll0mu.ln() + ln_sd);
@@ -1108,10 +1126,8 @@ pub(crate) fn solve_poisson(
                 par::recycle_f64(crhs.g_r);
                 par::recycle_f64(crhs.s_xr);
                 par::recycle_f64(x_fe);
-                if !used_fused_final_robust {
-                    std::mem::swap(eta, &mut eta_cand.0);
-                    std::mem::swap(mu, &mut mu_cand.0);
-                }
+                std::mem::swap(eta, &mut eta_cand.0);
+                std::mem::swap(mu, &mut mu_cand.0);
                 drop(eta_cand);
                 drop(mu_cand);
                 drop(w_cur);
@@ -1136,12 +1152,21 @@ pub(crate) fn solve_poisson(
                         rss: cw * raw.rss0,
                         ll: raw.ll,
                         ll_0,
+                        meat_net,
+                        score: raw.score,
+                        drift: raw.drift,
                     }),
                     separated: sep,
                     n_sep: 0,
                     tol_in,
                     converged: true,
                     excluded: vec![false; k],
+                    sep_candidates: Vec::new(),
+                    sep_verdict: None,
+                    sep_certified,
+                    fell,
+                    unsettled,
+                    eps,
                 }));
             }
             let mut x_res = PooledF64::copy_from_slice(&d.x, pool)?;
@@ -1193,125 +1218,86 @@ pub(crate) fn solve_poisson(
     let x_res_slice: &[f64] = x_res_guard.as_ref().map_or(&[], |x| x.0.as_slice());
     let mu_old: &[f64] = if no_tw { fe.weights().expect("fe owns mu_old") } else { mu.as_slice() };
 
-    if c.lean_poisson_robust && no_tw && k <= 32 {
+    if c.lean_poisson_robust && no_tw && k == 0 {
         let off = d.off.as_deref();
         let mu_min_ln = family::MU_MIN.ln();
-        let g_len = k * k;
-        let p1_width = 4 + k + g_len;
-        let p1 = par::sum_chunks(pool, n, CHUNK, p1_width, |range, acc| {
-            let (head, g_acc) = acc.split_at_mut(4 + k);
+        let head = par::sum_chunks(pool, n, CHUNK, 4, |range, acc| {
             for i in range {
                 let mi = mu_old[i];
-                head[0] += mi;
+                acc[0] += mi;
                 if c.has_const {
-                    let lm_i = if mu_cand.0[i] > family::MU_MIN { eta_cand.0[i] } else { mu_min_ln };
-                    head[1] += mi * lm_i;
-                    if let Some(o) = off {
-                        head[2] += mi * o[i];
-                    }
-                    let dx = &d.x[i * k..(i + 1) * k];
-                    for j in 0..k {
-                        head[4 + j] += mi * dx[j];
-                    }
+                    acc[1] += mi * if mu_cand.0[i] > family::MU_MIN { eta_cand.0[i] } else { mu_min_ln };
+                    acc[2] += off.map_or(0.0, |o| mi * o[i]);
                 }
-                head[3] += d.y[i];
-                if k > 0 {
-                    crate::vcov::add_outer_upper(g_acc, &x_res_slice[i * k..(i + 1) * k], mi, k);
-                }
+                acc[3] += d.y[i];
             }
         });
         let big_n = n as f64;
-        let sumw = p1[0];
+        let sumw = head[0];
         let cw = big_n / sumw;
-        let (xbar, lin_mean) = if c.has_const {
-            let xbar: Vec<f64> = (0..k).map(|j| p1[4 + j] / sumw).collect();
-            let lin_mean = p1[1] / sumw - if off.is_some() { p1[2] / sumw } else { 0.0 };
-            (xbar, lin_mean)
-        } else {
-            (Vec::new(), 0.0)
-        };
-        let ll0mu = p1[3] / big_n;
-        let mut gxx = p1[4 + k..].to_vec();
-        crate::vcov::mirror_upper(&mut gxx, k);
-        gxx.iter_mut().for_each(|v| *v *= cw);
-        let (_, dropped) = crate::vcov::invsym(&gxx, k, crate::vcov::INVSYM_TOL);
-        if !dropped.iter().any(|&dr| dr) {
-            let msize = k + usize::from(c.has_const);
-            let m_len = msize * msize;
-            let ln_sd = c.sd_y.ln();
-            let ll0_c = ll0mu * c.sd_y;
-            let ll0_ycoef = c.sd_y * (ll0mu.ln() + ln_sd);
-            let p2 = par::sum_chunks(pool, n, CHUNK, m_len + 3, |range, acc| {
-                let (m_acc, tail) = acc.split_at_mut(m_len);
-                let mut row_a = [0.0f64; 33];
-                for i in range {
-                    let yi = d.y[i];
-                    let mi = mu_old[i];
-                    let res_i = (yi - mi) / mi - (eta_cand.0[i] - eta[i]);
-                    if k > 0 {
-                        let xr = &x_res_slice[i * k..(i + 1) * k];
-                        for j in 0..k {
-                            row_a[j] = if c.has_const { xr[j] + xbar[j] } else { xr[j] };
-                        }
-                    }
-                    if c.has_const {
-                        row_a[k] = 1.0;
-                    }
-                    let wv_i = mi * cw;
-                    let sc = res_i * wv_i;
-                    crate::vcov::add_outer_upper(m_acc, &row_a[..msize], sc * sc, msize);
-                    tail[0] += wv_i * res_i * res_i;
-
-                    let m_sd = mu_cand.0[i] * c.sd_y;
-                    if yi == 0.0 {
-                        tail[1] -= m_sd;
-                        tail[2] -= ll0_c;
-                    } else {
-                        let ys = yi * c.sd_y;
-                        let lg = family::ln_gamma_plus1(ys);
-                        tail[1] += ys * (eta_cand.0[i] + ln_sd) - m_sd - lg;
-                        tail[2] += yi * ll0_ycoef - ll0_c - lg;
-                    }
+        let ll0mu = head[3] / big_n;
+        let ln_sd = c.sd_y.ln();
+        let ll0_c = ll0mu * c.sd_y;
+        let ll0_ycoef = c.sd_y * (ll0mu.ln() + ln_sd);
+        // Meat of the constant, residual sum of squares, and the two log-likelihoods.
+        let tail = par::sum_chunks(pool, n, CHUNK, 4, |range, acc| {
+            for i in range {
+                let (yi, mi) = (d.y[i], mu_old[i]);
+                let res_i = (yi - mi) / mi - (eta_cand.0[i] - eta[i]);
+                let wv_i = mi * cw;
+                let sc = res_i * wv_i;
+                acc[0] += sc * sc;
+                acc[1] += wv_i * res_i * res_i;
+                let m_sd = mu_cand.0[i] * c.sd_y;
+                if yi == 0.0 {
+                    acc[2] -= m_sd;
+                    acc[3] -= ll0_c;
+                } else {
+                    let ys = yi * c.sd_y;
+                    let lg = family::ln_gamma_plus1(ys);
+                    acc[2] += ys * (eta_cand.0[i] + ln_sd) - m_sd - lg;
+                    acc[3] += yi * ll0_ycoef - ll0_c - lg;
                 }
-            });
-            let mut meat = p2[..m_len].to_vec();
-            crate::vcov::mirror_upper(&mut meat, msize);
-            std::mem::swap(eta, &mut eta_cand.0);
-            std::mem::swap(mu, &mut mu_cand.0);
-            drop(x_res_guard);
-            drop(x_coefs);
-            drop(eta_cand);
-            drop(mu_cand);
-            drop(w_cur);
-            drop(w_cand);
-            return Ok(Some(IrlsOut {
-                iter,
-                subiter,
-                deviance: dev,
-                dev_trace,
-                block: Vec::new(),
-                w: Vec::new(),
-                beta: beta_cur,
-                resid: Vec::new(),
-                coefs: None,
-                robust_stats: Some(RobustStats {
-                    sumw,
-                    xbar,
-                    lin_mean,
-                    ll0mu,
-                    gxx,
-                    meat,
-                    rss: p2[m_len],
-                    ll: p2[m_len + 1],
-                    ll_0: p2[m_len + 2],
-                }),
-                separated: sep,
-                n_sep: 0,
-                tol_in,
-                converged: true,
-                excluded: vec![false; k],
-            }));
-        }
+            }
+        });
+        std::mem::swap(eta, &mut eta_cand.0);
+        std::mem::swap(mu, &mut mu_cand.0);
+        return Ok(Some(IrlsOut {
+            iter,
+            subiter,
+            deviance: dev,
+            dev_trace,
+            block: Vec::new(),
+            w: Vec::new(),
+            beta: beta_cur,
+            resid: Vec::new(),
+            coefs: None,
+            robust_stats: Some(RobustStats {
+                sumw,
+                xbar: Vec::new(),
+                lin_mean: if c.has_const { (head[1] - head[2]) / sumw } else { 0.0 },
+                ll0mu,
+                gxx: Vec::new(),
+                meat: if c.has_const { vec![tail[0]] } else { Vec::new() },
+                rss: tail[1],
+                ll: tail[2],
+                ll_0: tail[3],
+                meat_net: Vec::new(),
+                score: Vec::new(),
+                drift: Vec::new(),
+            }),
+            separated: sep,
+            n_sep: 0,
+            tol_in,
+            converged: true,
+            excluded: Vec::new(),
+            sep_candidates: Vec::new(),
+            sep_verdict: None,
+            sep_certified,
+            fell,
+            unsettled,
+            eps,
+        }));
     }
 
     let mut resid_u = par::take_f64_uninit(n)?;
@@ -1423,6 +1409,12 @@ pub(crate) fn solve_poisson(
         tol_in,
         converged: true,
         excluded: vec![false; k],
+        sep_candidates: Vec::new(),
+        sep_verdict: None,
+        sep_certified,
+        fell,
+        unsettled,
+        eps,
     }))
 }
 
@@ -1482,7 +1474,6 @@ mod tests {
             off: None,
             tw: None,
             pre_const_lny: None,
-            pre_sum_lg: None,
         };
         (terms, d)
     }
@@ -1499,6 +1490,7 @@ mod tests {
             sd_y: 1.0,
             check_sep: false,
             fixest: false,
+            last_step: Some(separation::LAST_STEP),
             collinear: GlmCollinear::Ppmlhdfe,
             partial_out: true,
             ml_ltol: None,
@@ -1507,6 +1499,10 @@ mod tests {
             has_const: true,
             want_coefs: false,
             lean_poisson_robust,
+            step_sep: None,
+            resume: None,
+            from_eta: false,
+            low_means: false,
         }
     }
 

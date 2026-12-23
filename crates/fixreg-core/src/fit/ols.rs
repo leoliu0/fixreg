@@ -478,7 +478,8 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, coef_only
     extra2.fe_hat = fe_hat.as_deref();
     extra2.jackknife = jk_fn.as_ref().map(|f| f as &Jackknife);
     extra2.bootstrap = boot_fn.as_ref().map(|f| f as &BootstrapFn);
-    let (vcov, notes) = vcov::compute(&model, spec.vcov, &spec.ssc, &fe_info, &cl_info, &extra2, &refs, pool)?;
+    let (vcov, mut notes) = vcov::compute(&model, spec.vcov, &spec.ssc, &fe_info, &cl_info, &extra2, &refs, pool)?;
+    notes.extend(dropped.separation_note());
     crate::solve::log_phase(ctx, &mut t, "fit: vcov");
 
     // IV statistics.

@@ -179,7 +179,8 @@ input double y byte(x1 x2 x3)
 2.6114680 4 2 1
 end
 savedata problem3, vars(y x1 x2 x3)
-ppmlhdfe y x1 x2 x3, noa tol(1e-12) sep(fe relu)
+* (at tol(1e-12) ppmlhdfe stops one step early here: its V is off by 3e-6)
+ppmlhdfe y x1 x2 x3, noa tol(1e-14) sep(fe relu)
 savefix p_problem3
 
 * --- problem4.do -----------------------------------------------------------------------------
@@ -288,9 +289,10 @@ input byte(y x1 x2 x3 x4 x5)
 5  1  1  1  1 0
 end
 savedata hard5, vars(y x1 x2 x3 x4 x5)
-ppmlhdfe y x1 x2 x3 x4, noa tol(1e-10) sep(fe relu)
+* (at tol(1e-10) ppmlhdfe stops one step early here: its V is off by 4e-6)
+ppmlhdfe y x1 x2 x3 x4, noa tol(1e-12) sep(fe relu)
 savefix p_hard5
-ppmlhdfe y x2 x3 x4, noa tol(1e-10) sep(fe relu)
+ppmlhdfe y x2 x3 x4, noa tol(1e-14) sep(fe relu)
 savefix p_hard5b
 * hard4 is hard5 without its first two observations
 ppmlhdfe y x2 x3 x4 if _n > 2, noa tol(1e-10) sep(fe relu)
@@ -384,7 +386,8 @@ ppmlhdfe price weight gear length, offset(mpg) tol(1e-12) noa sep(fe relu)
 savefix p_offset_noa
 ppmlhdfe price weight gear length [fw=W], offset(mpg) tol(1e-10) sep(fe relu)
 savefix p_offset_fw
-ppmlhdfe price weight gear length, absorb(turn) offset(mpg) tol(1e-10) keepsingletons sep(fe relu)
+* (at tol(1e-10) ppmlhdfe stops one step early here: its _cons is off by 4e-7)
+ppmlhdfe price weight gear length, absorb(turn) offset(mpg) tol(1e-14) keepsingletons sep(fe relu)
 savefix p_offset_absorb
 
 ppmlhdfe price, noabsorb tol(1e-10) sep(fe relu)

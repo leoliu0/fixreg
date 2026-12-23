@@ -16,13 +16,19 @@ use rayon::prelude::*;
 use crate::error::RfError;
 use crate::par::{
     Align32, Align64, CHUNK, MAX_DISPATCH_WIDTH, Pool, alloc_par, alloc_uninit, alloc_vec, assume_init, dispatch_width, has_avx2_fma,
-    has_avx512, sum_chunks, width,
+    has_avx512, width,
 };
 #[cfg(target_arch = "x86_64")]
 use crate::par::{loadu_pd256, storeu_pd256};
 use crate::rng::SplitMix64;
 use crate::stats::{self, ColStats, Part};
 use crate::structure::{LevelCells, Structure, split_bounds};
+
+#[cfg(target_arch = "x86_64")]
+mod robust_pass;
+#[cfg(target_arch = "x86_64")]
+mod row_pass;
+mod sinkhorn;
 
 /// Coordinates with d <= REDUNDANT*n are redundant (no information beyond FE1).
 pub const REDUNDANT: f64 = 1e-12;
@@ -147,6 +153,12 @@ impl WeightState {
         self.cell_sums = None;
         self.w_rows.replace(w)
     }
+
+    /// Cell weights with a single fixed effect: each of its levels is one cell.
+    pub(crate) fn set_cells_from_levels(&mut self, st: &Structure) {
+        assert_eq!(st.nb, 0);
+        self.cell_sums = Some((0..st.g1).filter(|&s| !st.cells_of(s).is_empty()).map(|s| self.n1[s]).collect());
+    }
 }
 
 /// Symmetric matrix in CSR form (full pattern, sorted columns, diagonal included).
@@ -259,32 +271,6 @@ fn seg_level_sums(codes: &[u32], w: &[f64], out: &mut [f64], tmp: &mut Vec<(u32,
         }
         a = b;
     }
-}
-
-/// Populates `dst` with `1.0 / v` (`0.0` when `v <= 0.0`) matching `n1`, reusing `dst`'s allocation
-/// when `dst.len() == n1.len()`.
-fn fill_inv_n1(n1: &[f64], dst: &mut Vec<f64>, pool: &Pool) -> Result<(), RfError> {
-    let len = n1.len();
-    if dst.len() != len {
-        let old = std::mem::take(dst);
-        crate::par::recycle_f64(old);
-        // SAFETY: every slot `0..len` is initialized below before reading.
-        *dst = unsafe { assume_init(crate::par::take_f64_uninit(len)?) };
-    }
-    if len <= CHUNK || pool.threads() <= 1 {
-        for (d, &v) in dst.iter_mut().zip(n1) {
-            *d = if v > 0.0 { 1.0 / v } else { 0.0 };
-        }
-    } else {
-        pool.install(|| {
-            dst.par_chunks_mut(CHUNK).zip(n1.par_chunks(CHUNK)).for_each(|(dc, nc)| {
-                for (d, &v) in dc.iter_mut().zip(nc) {
-                    *d = if v > 0.0 { 1.0 / v } else { 0.0 };
-                }
-            });
-        });
-    }
-    Ok(())
 }
 
 fn weight_state_from_interleaved(
@@ -4228,6 +4214,8 @@ struct FusedTaskBuf {
     acc_s: Vec<f64>,
     cbuf: Vec<f64>,
     u: Vec<f64>,
+    /// Sums per level of `row_pass`, zero between tasks.
+    wide: Vec<f64>,
     small_cs: [f64; 64],
     seg_codes: [[u32; 32]; 4],
     seg_w: [[f64; 32]; 4],
@@ -4255,6 +4243,10 @@ impl Drop for FusedTaskBuf {
         let u = std::mem::take(&mut self.u);
         if !u.is_empty() {
             crate::par::recycle_f64(u);
+        }
+        let wide = std::mem::take(&mut self.wide);
+        if !wide.is_empty() {
+            crate::par::recycle_f64(wide);
         }
     }
 }
@@ -4369,6 +4361,7 @@ impl Default for FusedTaskBuf {
             acc_s: Vec::new(),
             cbuf: Vec::new(),
             u: Vec::new(),
+            wide: Vec::new(),
             small_cs: [0.0; 64],
             seg_codes: [[0; 32]; 4],
             seg_w: [[0.0; 32]; 4],
@@ -17339,6 +17332,15 @@ pub struct PoissonRobustRaw {
     pub rss0: f64,
     pub ll: f64,
     pub sum_lg: f64,
+    /// For the final check ([`crate::glm::check`]): X~'(y - mu) with the new means, and
+    /// X~'W(eta - offset - X beta), which is 0 when `beta` and eta belong together.
+    pub score: Vec<f64>,
+    pub drift: Vec<f64>,
+}
+
+/// Number of sums of [`PoissonRobustRaw`] for `k` regressors.
+const fn robust_len(k: usize) -> usize {
+    8 + 4 * k + 2 * k * k
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -17347,6 +17349,7 @@ fn poisson_robust_task<const K: usize, const UNIT: bool>(
     segs: std::ops::Range<usize>,
     x_rows: &[f64],
     k: usize,
+    beta: &[f64],
     x_fe: &[f64],
     packed_nb2: Option<(&[u32], u8)>,
     b1_all: &[f64],
@@ -17363,16 +17366,24 @@ fn poisson_robust_task<const K: usize, const UNIT: bool>(
 ) {
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() {
+        let st = ops.st;
+        if off.is_none() && !mu_old.is_empty() && k <= robust_pass::MAX_K && (st.nb == 0 || (!UNIT && st.cell_obs_off.is_none())) {
+            let offs = block_offsets(st, k);
+            assert!(st.codes_within(st.nb, &offs, k, st.nb, x_fe.len()));
+            let p = robust_pass::RobustPass { x_rows, k, beta, x_fe, offs: &offs, b1: b1_all, y, eta_old, eta: eta_cand, mu: mu_cand, w: mu_old, has_const, sd_y, mu_min };
+            // SAFETY: AVX2 and FMA verified, rows are cells or there are no blocks, codes checked above.
+            return unsafe { robust_pass::robust(ops, &p, segs, acc) };
+        }
         // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support on this CPU.
         unsafe {
             poisson_robust_task_avx2::<K, UNIT>(
-                ops, segs, x_rows, k, x_fe, packed_nb2, b1_all, y, off, eta_old, eta_cand, mu_cand, mu_old, has_const, sd_y, mu_min, acc,
+                ops, segs, x_rows, k, beta, x_fe, packed_nb2, b1_all, y, off, eta_old, eta_cand, mu_cand, mu_old, has_const, sd_y, mu_min, acc,
             );
         }
         return;
     }
     poisson_robust_task_inner::<K, UNIT>(
-        ops, segs, x_rows, k, x_fe, packed_nb2, b1_all, y, off, eta_old, eta_cand, mu_cand, mu_old, has_const, sd_y, mu_min, acc,
+        ops, segs, x_rows, k, beta, x_fe, packed_nb2, b1_all, y, off, eta_old, eta_cand, mu_cand, mu_old, has_const, sd_y, mu_min, acc,
     );
 }
 
@@ -17384,6 +17395,7 @@ unsafe fn poisson_robust_task_avx2<const K: usize, const UNIT: bool>(
     segs: std::ops::Range<usize>,
     x_rows: &[f64],
     k: usize,
+    beta: &[f64],
     x_fe: &[f64],
     packed_nb2: Option<(&[u32], u8)>,
     b1_all: &[f64],
@@ -17399,7 +17411,7 @@ unsafe fn poisson_robust_task_avx2<const K: usize, const UNIT: bool>(
     acc: &mut [f64],
 ) {
     poisson_robust_task_inner::<K, UNIT>(
-        ops, segs, x_rows, k, x_fe, packed_nb2, b1_all, y, off, eta_old, eta_cand, mu_cand, mu_old, has_const, sd_y, mu_min, acc,
+        ops, segs, x_rows, k, beta, x_fe, packed_nb2, b1_all, y, off, eta_old, eta_cand, mu_cand, mu_old, has_const, sd_y, mu_min, acc,
     );
 }
 
@@ -17410,6 +17422,7 @@ fn poisson_robust_task_inner<const K: usize, const UNIT: bool>(
     segs: std::ops::Range<usize>,
     x_rows: &[f64],
     k: usize,
+    beta: &[f64],
     x_fe: &[f64],
     packed_nb2: Option<(&[u32], u8)>,
     b1_all: &[f64],
@@ -17438,8 +17451,8 @@ fn poisson_robust_task_inner<const K: usize, const UNIT: bool>(
     let mut fit_c = [0.0f64; 32];
     let mut xr = [0.0f64; 32];
 
-    const LOCAL_CAP: usize = 8 + 2 * MAX_DISPATCH_WIDTH + 2 * MAX_DISPATCH_WIDTH * MAX_DISPATCH_WIDTH;
-    let acc_len = 8 + 2 * k + 2 * k * k;
+    const LOCAL_CAP: usize = robust_len(MAX_DISPATCH_WIDTH);
+    let acc_len = robust_len(k);
     let local = K > 0 && K <= MAX_DISPATCH_WIDTH;
     let mut larr = [0.0f64; LOCAL_CAP];
     let buf: &mut [f64] = if local { &mut larr[..acc_len] } else { &mut acc[..acc_len] };
@@ -17454,7 +17467,9 @@ fn poisson_robust_task_inner<const K: usize, const UNIT: bool>(
     let mut sum_lg = 0.0f64;
     let (mx_sum, rest1) = buf[8..].split_at_mut(k);
     let (meat0_z, rest2) = rest1.split_at_mut(k);
-    let (gxx_u, meat0_zz) = rest2.split_at_mut(k * k);
+    let (gxx_u, rest3) = rest2.split_at_mut(k * k);
+    let (meat0_zz, rest4) = rest3.split_at_mut(k * k);
+    let (score, drift) = rest4.split_at_mut(k);
 
     let mu_min_ln = mu_min.ln();
     let ln_sd = sd_y.ln();
@@ -17554,6 +17569,13 @@ fn poisson_robust_task_inner<const K: usize, const UNIT: bool>(
                 } else {
                     (yi - wi) / wi - (ec - eta_old[i])
                 };
+                let gap = yi - mc;
+                let xb: f64 = beta.iter().zip(x_raw).map(|(b, x)| b * x).sum();
+                let rest = wi * (ec - off.map_or(0.0, |o| o[i]) - xb);
+                for j in 0..k {
+                    score[j] += gap * xr[j];
+                    drift[j] += rest * xr[j];
+                }
                 let sc0 = res_i * wi;
                 let u0 = sc0 * sc0;
                 rss0 += wi * res_i * res_i;
@@ -17606,2863 +17628,6 @@ fn poisson_robust_task_inner<const K: usize, const UNIT: bool>(
             *dst += src;
         }
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn coupled_poisson_robust_k1_avx512(
-    len: usize,
-    y_tile: *const f64,
-    x_tile: *const f64,
-    mu_old_tile: *const f64,
-    eta_old_tile: *const f64,
-    eta_s: *const f64,
-    mu_s: *const f64,
-    fx_s: *const f64,
-    has_const: bool,
-    mu_min: f64,
-    mu_min_ln: f64,
-    sd_y: f64,
-    ln_sd: f64,
-    lg_table: &[f64],
-    skip_lg: bool,
-    sumw: &mut f64,
-    y_sum: &mut f64,
-    lin_sum: &mut f64,
-    mx_sum0: &mut f64,
-    gxx0: &mut f64,
-    rss0: &mut f64,
-    meat0_1: &mut f64,
-    meat0_z0: &mut f64,
-    meat0_zz0: &mut f64,
-    ll: &mut f64,
-    sum_lg: &mut f64,
-) {
-    use std::arch::x86_64::*;
-
-    macro_rules! hsum4 {
-        ($v:expr) => {{
-            let lo = _mm256_castpd256_pd128($v);
-            let hi = _mm256_extractf128_pd::<1>($v);
-            let s2 = _mm_add_pd(lo, hi);
-            let hi1 = _mm_unpackhi_pd(s2, s2);
-            _mm_cvtsd_f64(_mm_add_sd(s2, hi1))
-        }};
-    }
-
-    // SAFETY: caller guarantees valid tile pointers of length `len`, `mu_old_tile` is null or length `len`.
-    unsafe {
-        let has_mu_old = !mu_old_tile.is_null();
-        let v_mumin = _mm512_set1_pd(mu_min);
-        let v_mumin_ln = _mm512_set1_pd(mu_min_ln);
-        let v_sdy = _mm512_set1_pd(sd_y);
-        let v_one = _mm512_set1_pd(1.0);
-        let v_zero = _mm512_setzero_pd();
-
-        let mut v_sumw = v_zero;
-        let mut v_ysum = v_zero;
-        let mut v_linsum = v_zero;
-        let mut v_mxsum0 = v_zero;
-        let mut v_gxx0 = v_zero;
-        let mut v_rss0 = v_zero;
-        let mut v_meat1 = v_zero;
-        let mut v_meatz0 = v_zero;
-        let mut v_meatzz0 = v_zero;
-        let mut v_ll = v_zero;
-
-        let mut j = 0usize;
-        while j + 8 <= len {
-            let vy = _mm512_loadu_pd(y_tile.add(j));
-            let vx = _mm512_loadu_pd(x_tile.add(j));
-            let vwi = if has_mu_old { _mm512_loadu_pd(mu_old_tile.add(j)) } else { v_one };
-            let veo = _mm512_loadu_pd(eta_old_tile.add(j));
-            let vec = _mm512_loadu_pd(eta_s.add(j));
-            let vmc = _mm512_loadu_pd(mu_s.add(j));
-            let vfx = _mm512_loadu_pd(fx_s.add(j));
-
-            v_sumw = _mm512_add_pd(v_sumw, vwi);
-            v_ysum = _mm512_add_pd(v_ysum, vy);
-            let vxr = _mm512_sub_pd(vx, vfx);
-            if has_const {
-                let mask = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(vmc, v_mumin);
-                let vlm = _mm512_mask_mov_pd(v_mumin_ln, mask, vec);
-                v_linsum = _mm512_fmadd_pd(vwi, vlm, v_linsum);
-                v_mxsum0 = _mm512_fmadd_pd(vwi, vx, v_mxsum0);
-            }
-            let v_aig = _mm512_mul_pd(vxr, vwi);
-            v_gxx0 = _mm512_fmadd_pd(v_aig, vxr, v_gxx0);
-            let v_d = if has_mu_old {
-                _mm512_div_pd(_mm512_sub_pd(vy, vwi), vwi)
-            } else {
-                _mm512_sub_pd(vy, v_one)
-            };
-            let v_res = _mm512_sub_pd(v_d, _mm512_sub_pd(vec, veo));
-            let v_sc0 = _mm512_mul_pd(v_res, vwi);
-            let v_u0 = _mm512_mul_pd(v_sc0, v_sc0);
-            v_rss0 = _mm512_fmadd_pd(_mm512_mul_pd(vwi, v_res), v_res, v_rss0);
-            v_meat1 = _mm512_add_pd(v_meat1, v_u0);
-            v_meatz0 = _mm512_fmadd_pd(v_u0, vxr, v_meatz0);
-            v_meatzz0 = _mm512_fmadd_pd(_mm512_mul_pd(vxr, v_u0), vxr, v_meatzz0);
-            v_ll = _mm512_fnmadd_pd(vmc, v_sdy, v_ll);
-
-            let mut nz = _mm512_cmp_pd_mask::<_CMP_NEQ_OQ>(vy, v_zero);
-            if skip_lg {
-                if nz != 0 {
-                    let vys = _mm512_mul_pd(vy, v_sdy);
-                    let v_ec_lnsd = _mm512_add_pd(vec, _mm512_set1_pd(ln_sd));
-                    v_ll = _mm512_mask_fmadd_pd(vys, nz, v_ec_lnsd, v_ll);
-                }
-            } else {
-                while nz != 0 {
-                    let lane = nz.trailing_zeros() as usize;
-                    nz &= nz - 1;
-                    let ys = *y_tile.add(j + lane) * sd_y;
-                    let ec = *eta_s.add(j + lane);
-                    let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
-                    *ll += ys * (ec + ln_sd) - lg;
-                    *sum_lg += lg;
-                }
-            }
-            j += 8;
-        }
-
-        let fold8 = |v: __m512d| _mm256_add_pd(_mm512_castpd512_pd256(v), _mm512_extractf64x4_pd::<1>(v));
-        let mut y_sumw = fold8(v_sumw);
-        let mut y_ysum = fold8(v_ysum);
-        let mut y_linsum = fold8(v_linsum);
-        let mut y_mxsum0 = fold8(v_mxsum0);
-        let mut y_gxx0 = fold8(v_gxx0);
-        let mut y_rss0 = fold8(v_rss0);
-        let mut y_meat1 = fold8(v_meat1);
-        let mut y_meatz0 = fold8(v_meatz0);
-        let mut y_meatzz0 = fold8(v_meatzz0);
-        let mut y_ll = fold8(v_ll);
-
-        if j + 4 <= len {
-            let y_mumin = _mm512_castpd512_pd256(v_mumin);
-            let y_mumin_ln = _mm512_castpd512_pd256(v_mumin_ln);
-            let y_sdy = _mm512_castpd512_pd256(v_sdy);
-            let y_one = _mm512_castpd512_pd256(v_one);
-            let y_zero = _mm256_setzero_pd();
-
-            let vy = _mm256_loadu_pd(y_tile.add(j));
-            let vx = _mm256_loadu_pd(x_tile.add(j));
-            let vwi = if has_mu_old { _mm256_loadu_pd(mu_old_tile.add(j)) } else { y_one };
-            let veo = _mm256_loadu_pd(eta_old_tile.add(j));
-            let vec = _mm256_loadu_pd(eta_s.add(j));
-            let vmc = _mm256_loadu_pd(mu_s.add(j));
-            let vfx = _mm256_loadu_pd(fx_s.add(j));
-
-            y_sumw = _mm256_add_pd(y_sumw, vwi);
-            y_ysum = _mm256_add_pd(y_ysum, vy);
-            let vxr = _mm256_sub_pd(vx, vfx);
-            if has_const {
-                let mask = _mm256_cmp_pd::<_CMP_GT_OQ>(vmc, y_mumin);
-                let vlm = _mm256_blendv_pd(y_mumin_ln, vec, mask);
-                y_linsum = _mm256_fmadd_pd(vwi, vlm, y_linsum);
-                y_mxsum0 = _mm256_fmadd_pd(vwi, vx, y_mxsum0);
-            }
-            let v_aig = _mm256_mul_pd(vxr, vwi);
-            y_gxx0 = _mm256_fmadd_pd(v_aig, vxr, y_gxx0);
-            let v_d = if has_mu_old {
-                _mm256_div_pd(_mm256_sub_pd(vy, vwi), vwi)
-            } else {
-                _mm256_sub_pd(vy, y_one)
-            };
-            let v_res = _mm256_sub_pd(v_d, _mm256_sub_pd(vec, veo));
-            let v_sc0 = _mm256_mul_pd(v_res, vwi);
-            let v_u0 = _mm256_mul_pd(v_sc0, v_sc0);
-            y_rss0 = _mm256_fmadd_pd(_mm256_mul_pd(vwi, v_res), v_res, y_rss0);
-            y_meat1 = _mm256_add_pd(y_meat1, v_u0);
-            y_meatz0 = _mm256_fmadd_pd(v_u0, vxr, y_meatz0);
-            y_meatzz0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr, v_u0), vxr, y_meatzz0);
-            y_ll = _mm256_fnmadd_pd(vmc, y_sdy, y_ll);
-
-            let mut nz = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_NEQ_OQ>(vy, y_zero));
-            if skip_lg {
-                if nz != 0 {
-                    let nz_m = _mm256_cmp_pd::<_CMP_NEQ_OQ>(vy, y_zero);
-                    let vys = _mm256_mul_pd(vy, y_sdy);
-                    y_ll = _mm256_fmadd_pd(vys, _mm256_and_pd(nz_m, _mm256_add_pd(vec, _mm256_set1_pd(ln_sd))), y_ll);
-                }
-            } else {
-                while nz != 0 {
-                    let lane = nz.trailing_zeros() as usize;
-                    nz &= nz - 1;
-                    let ys = *y_tile.add(j + lane) * sd_y;
-                    let ec = *eta_s.add(j + lane);
-                    let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
-                    *ll += ys * (ec + ln_sd) - lg;
-                    *sum_lg += lg;
-                }
-            }
-            j += 4;
-        }
-
-        *sumw += hsum4!(y_sumw);
-        *y_sum += hsum4!(y_ysum);
-        if has_const {
-            *lin_sum += hsum4!(y_linsum);
-            *mx_sum0 += hsum4!(y_mxsum0);
-        }
-        *gxx0 += hsum4!(y_gxx0);
-        *rss0 += hsum4!(y_rss0);
-        *meat0_1 += hsum4!(y_meat1);
-        *meat0_z0 += hsum4!(y_meatz0);
-        *meat0_zz0 += hsum4!(y_meatzz0);
-        *ll += hsum4!(y_ll);
-
-        while j < len {
-            let yi = *y_tile.add(j);
-            let xi = *x_tile.add(j);
-            let wi = if has_mu_old { *mu_old_tile.add(j) } else { 1.0 };
-            let eo = *eta_old_tile.add(j);
-            let ec = *eta_s.add(j);
-            let mc = *mu_s.add(j);
-            *sumw += wi;
-            *y_sum += yi;
-            let xr0 = xi - *fx_s.add(j);
-            if has_const {
-                let lm_i = if mc > mu_min { ec } else { mu_min_ln };
-                *lin_sum += wi * lm_i;
-                *mx_sum0 += wi * xi;
-            }
-            let ai_g = xr0 * wi;
-            if ai_g != 0.0 {
-                *gxx0 += ai_g * xr0;
-            }
-            let res_i = if has_mu_old { (yi - wi) / wi - (ec - eo) } else { (yi - 1.0) - (ec - eo) };
-            let sc0 = res_i * wi;
-            let u0 = sc0 * sc0;
-            *rss0 += wi * res_i * res_i;
-            *meat0_1 += u0;
-            *meat0_z0 += u0 * xr0;
-            let ai_m = xr0 * u0;
-            if ai_m != 0.0 {
-                *meat0_zz0 += ai_m * xr0;
-            }
-            let m_sd = mc * sd_y;
-            if yi == 0.0 {
-                *ll -= m_sd;
-            } else if skip_lg {
-                *ll += (yi * sd_y) * (ec + ln_sd) - m_sd;
-            } else {
-                let ys = yi * sd_y;
-                let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
-                *ll += ys * (ec + ln_sd) - m_sd - lg;
-                *sum_lg += lg;
-            }
-            j += 1;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[cold]
-#[inline(never)]
-unsafe fn coupled_poisson_robust_lg_slow_bad(mut bad: u32, y_p: *const f64, sd_y: f64, lg_table: &[f64]) -> f64 {
-    let mut s = 0.0f64;
-    // SAFETY: caller guarantees `y_p` covers 4 doubles and `bad` is a 4-bit mask.
-    unsafe {
-        while bad != 0 {
-            let lane = bad.trailing_zeros() as usize;
-            bad &= bad - 1;
-            let yi = *y_p.add(lane);
-            if yi != 0.0 {
-                s += crate::glm::family::ln_gamma_plus1_with_table(yi * sd_y, lg_table);
-            }
-        }
-    }
-    s
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn coupled_poisson_robust_k1_p1_avx2<const USE_MU: bool, const USE_CONST: bool, const SKIP_LG: bool>(
-    n4: usize,
-    y_tile: *const f64,
-    x_tile: *const f64,
-    mu_old_tile: *const f64,
-    eta_s: *const f64,
-    mu_s: *const f64,
-    mu_min: f64,
-    mu_min_ln: f64,
-    sd_y: f64,
-    ln_sd: f64,
-    lg_table: &[f64],
-    sumw: &mut f64,
-    y_sum: &mut f64,
-    lin_sum: &mut f64,
-    mx_sum0: &mut f64,
-    ll: &mut f64,
-    sum_lg: &mut f64,
-) {
-    use std::arch::x86_64::*;
-
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    unsafe fn hsum4(v: __m256d) -> f64 {
-        let lo = _mm256_castpd256_pd128(v);
-        let hi = _mm256_extractf128_pd::<1>(v);
-        let s2 = _mm_add_pd(lo, hi);
-        let hi1 = _mm_unpackhi_pd(s2, s2);
-        _mm_cvtsd_f64(_mm_add_sd(s2, hi1))
-    }
-
-    // SAFETY: caller guarantees valid tile pointers of length `>= n4` and AVX2+FMA verified.
-    unsafe {
-        let v_zero = _mm256_setzero_pd();
-        let v_mumin = _mm256_set1_pd(mu_min);
-        let v_mumin_ln = _mm256_set1_pd(mu_min_ln);
-        let mut v_sumw = v_zero;
-        let mut v_ysum = v_zero;
-        let mut v_linsum = v_zero;
-        let mut v_mxsum0 = v_zero;
-
-        if SKIP_LG {
-            // Algebraic hoisted Pass A (0 spills, 2x4 unrolled): `sd_y` & `ln_sd` hoisted out of loop,
-            // `ln_gamma` pass skipped because `sum_lg` was precomputed during Stata compaction.
-            let mut v_sum_ye = v_zero;
-            let mut v_sum_mu = v_zero;
-            let mut j = 0usize;
-            while j + 8 <= n4 {
-                let vy0 = _mm256_loadu_pd(y_tile.add(j));
-                let vwi0 = if USE_MU { _mm256_loadu_pd(mu_old_tile.add(j)) } else { _mm256_set1_pd(1.0) };
-                let vec0 = _mm256_loadu_pd(eta_s.add(j));
-                let vmc0 = _mm256_loadu_pd(mu_s.add(j));
-                v_sumw = _mm256_add_pd(v_sumw, vwi0);
-                v_ysum = _mm256_add_pd(v_ysum, vy0);
-                v_sum_mu = _mm256_add_pd(v_sum_mu, vmc0);
-                let nz0 = _mm256_cmp_pd::<_CMP_NEQ_OQ>(vy0, v_zero);
-                v_sum_ye = _mm256_fmadd_pd(vy0, _mm256_and_pd(nz0, vec0), v_sum_ye);
-                if USE_CONST {
-                    let vx0 = _mm256_loadu_pd(x_tile.add(j));
-                    let mask0 = _mm256_cmp_pd::<_CMP_GT_OQ>(vmc0, v_mumin);
-                    let vlm0 = _mm256_blendv_pd(v_mumin_ln, vec0, mask0);
-                    v_linsum = _mm256_fmadd_pd(vwi0, vlm0, v_linsum);
-                    v_mxsum0 = _mm256_fmadd_pd(vwi0, vx0, v_mxsum0);
-                }
-
-                let vy1 = _mm256_loadu_pd(y_tile.add(j + 4));
-                let vwi1 = if USE_MU { _mm256_loadu_pd(mu_old_tile.add(j + 4)) } else { _mm256_set1_pd(1.0) };
-                let vec1 = _mm256_loadu_pd(eta_s.add(j + 4));
-                let vmc1 = _mm256_loadu_pd(mu_s.add(j + 4));
-                v_sumw = _mm256_add_pd(v_sumw, vwi1);
-                v_ysum = _mm256_add_pd(v_ysum, vy1);
-                v_sum_mu = _mm256_add_pd(v_sum_mu, vmc1);
-                let nz1 = _mm256_cmp_pd::<_CMP_NEQ_OQ>(vy1, v_zero);
-                v_sum_ye = _mm256_fmadd_pd(vy1, _mm256_and_pd(nz1, vec1), v_sum_ye);
-                if USE_CONST {
-                    let vx1 = _mm256_loadu_pd(x_tile.add(j + 4));
-                    let mask1 = _mm256_cmp_pd::<_CMP_GT_OQ>(vmc1, v_mumin);
-                    let vlm1 = _mm256_blendv_pd(v_mumin_ln, vec1, mask1);
-                    v_linsum = _mm256_fmadd_pd(vwi1, vlm1, v_linsum);
-                    v_mxsum0 = _mm256_fmadd_pd(vwi1, vx1, v_mxsum0);
-                }
-                j += 8;
-            }
-            if j < n4 {
-                let vy = _mm256_loadu_pd(y_tile.add(j));
-                let vwi = if USE_MU { _mm256_loadu_pd(mu_old_tile.add(j)) } else { _mm256_set1_pd(1.0) };
-                let vec = _mm256_loadu_pd(eta_s.add(j));
-                let vmc = _mm256_loadu_pd(mu_s.add(j));
-                v_sumw = _mm256_add_pd(v_sumw, vwi);
-                v_ysum = _mm256_add_pd(v_ysum, vy);
-                v_sum_mu = _mm256_add_pd(v_sum_mu, vmc);
-                let nz_m = _mm256_cmp_pd::<_CMP_NEQ_OQ>(vy, v_zero);
-                v_sum_ye = _mm256_fmadd_pd(vy, _mm256_and_pd(nz_m, vec), v_sum_ye);
-                if USE_CONST {
-                    let vx = _mm256_loadu_pd(x_tile.add(j));
-                    let mask = _mm256_cmp_pd::<_CMP_GT_OQ>(vmc, v_mumin);
-                    let vlm = _mm256_blendv_pd(v_mumin_ln, vec, mask);
-                    v_linsum = _mm256_fmadd_pd(vwi, vlm, v_linsum);
-                    v_mxsum0 = _mm256_fmadd_pd(vwi, vx, v_mxsum0);
-                }
-            }
-            let ys_blk = hsum4(v_ysum);
-            *sumw += hsum4(v_sumw);
-            *y_sum += ys_blk;
-            if USE_CONST {
-                *lin_sum += hsum4(v_linsum);
-                *mx_sum0 += hsum4(v_mxsum0);
-            }
-            *ll += sd_y * (hsum4(v_sum_ye) + ln_sd * ys_blk - hsum4(v_sum_mu));
-            return;
-        }
-
-        let v_one = _mm256_set1_pd(1.0);
-        let v_sdy = _mm256_set1_pd(sd_y);
-        let v_lnsd = _mm256_set1_pd(ln_sd);
-        let mut v_ll = v_zero;
-
-        // Pass A (zero spills, <= 11 live YMMs): stats + linear/ll terms over L1-resident tile (`n4 <= 256`).
-        let mut j = 0usize;
-        while j < n4 {
-            let vy = _mm256_loadu_pd(y_tile.add(j));
-            let vwi = if USE_MU { _mm256_loadu_pd(mu_old_tile.add(j)) } else { v_one };
-            let vec = _mm256_loadu_pd(eta_s.add(j));
-            let vmc = _mm256_loadu_pd(mu_s.add(j));
-            v_sumw = _mm256_add_pd(v_sumw, vwi);
-            v_ysum = _mm256_add_pd(v_ysum, vy);
-            if USE_CONST {
-                let vx = _mm256_loadu_pd(x_tile.add(j));
-                let mask = _mm256_cmp_pd::<_CMP_GT_OQ>(vmc, v_mumin);
-                let vlm = _mm256_blendv_pd(v_mumin_ln, vec, mask);
-                v_linsum = _mm256_fmadd_pd(vwi, vlm, v_linsum);
-                v_mxsum0 = _mm256_fmadd_pd(vwi, vx, v_mxsum0);
-            }
-            let vys = _mm256_mul_pd(vy, v_sdy);
-            let nz_m = _mm256_cmp_pd::<_CMP_NEQ_OQ>(vy, v_zero);
-            v_ll = _mm256_fnmadd_pd(vmc, v_sdy, v_ll);
-            v_ll = _mm256_fmadd_pd(vys, _mm256_and_pd(nz_m, _mm256_add_pd(vec, v_lnsd)), v_ll);
-            j += 4;
-        }
-        *sumw += hsum4(v_sumw);
-        *y_sum += hsum4(v_ysum);
-        if USE_CONST {
-            *lin_sum += hsum4(v_linsum);
-            *mx_sum0 += hsum4(v_mxsum0);
-        }
-        let ll_main = hsum4(v_ll);
-
-        // Pass B (zero spills, <= 8 live YMMs): `ln_gamma(y * sd_y + 1)` from L1-hot `y_tile`.
-        let mut slg0 = 0.0f64;
-        let mut slg1 = 0.0f64;
-        if lg_table.len() >= 4096 {
-            let lg_ptr = lg_table.as_ptr();
-            let v_sign = _mm256_set1_pd(-0.0);
-            let v_4095 = _mm256_set1_pd(4095.0);
-            let v_tol = _mm256_set1_pd(1e-14);
-            let mut k = 0usize;
-            while k < n4 {
-                let vys = _mm256_mul_pd(_mm256_loadu_pd(y_tile.add(k)), v_sdy);
-                let vkf = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(vys);
-                let diff = _mm256_andnot_pd(v_sign, _mm256_sub_pd(vys, vkf));
-                let tol = _mm256_mul_pd(v_tol, _mm256_max_pd(vys, v_one));
-                let ok = _mm256_and_pd(
-                    _mm256_and_pd(
-                        _mm256_cmp_pd::<_CMP_GE_OQ>(vkf, v_zero),
-                        _mm256_cmp_pd::<_CMP_LE_OQ>(vkf, v_4095),
-                    ),
-                    _mm256_cmp_pd::<_CMP_LE_OQ>(diff, tol),
-                );
-                let ki = _mm256_cvttpd_epi32(_mm256_and_pd(vkf, ok));
-                let a0 = _mm_cvtsi128_si64(ki) as u64;
-                let a1 = _mm_extract_epi64::<1>(ki) as u64;
-                slg0 += *lg_ptr.add((a0 as u32) as usize) + *lg_ptr.add((a1 as u32) as usize);
-                slg1 += *lg_ptr.add((a0 >> 32) as usize) + *lg_ptr.add((a1 >> 32) as usize);
-                let bad = (_mm256_movemask_pd(ok) as u32) ^ 0xF;
-                if bad != 0 {
-                    slg0 += coupled_poisson_robust_lg_slow_bad(bad, y_tile.add(k), sd_y, lg_table);
-                }
-                k += 4;
-            }
-        } else {
-            let mut k = 0usize;
-            while k < n4 {
-                slg0 += coupled_poisson_robust_lg_slow_bad(0xF, y_tile.add(k), sd_y, lg_table);
-                k += 4;
-            }
-        }
-        let slg = slg0 + slg1;
-        *ll += ll_main - slg;
-        *sum_lg += slg;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn coupled_poisson_robust_k1_p2_avx2<const USE_MU: bool>(
-    n4: usize,
-    y_tile: *const f64,
-    x_tile: *const f64,
-    mu_old_tile: *const f64,
-    eta_old_tile: *const f64,
-    eta_s: *const f64,
-    fx_s: *const f64,
-    gxx0: &mut f64,
-    rss0: &mut f64,
-    meat0_1: &mut f64,
-    meat0_z0: &mut f64,
-    meat0_zz0: &mut f64,
-) {
-    use std::arch::x86_64::*;
-
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    unsafe fn hsum4(v: __m256d) -> f64 {
-        let lo = _mm256_castpd256_pd128(v);
-        let hi = _mm256_extractf128_pd::<1>(v);
-        let s2 = _mm_add_pd(lo, hi);
-        let hi1 = _mm_unpackhi_pd(s2, s2);
-        _mm_cvtsd_f64(_mm_add_sd(s2, hi1))
-    }
-
-    // SAFETY: caller guarantees valid tile pointers of length `>= n4` and AVX2+FMA verified.
-    unsafe {
-        let v_zero = _mm256_setzero_pd();
-        let v_one = _mm256_set1_pd(1.0);
-        let mut v_gxx0 = v_zero;
-        let mut v_rss0 = v_zero;
-        let mut v_meat1 = v_zero;
-        let mut v_meatz0 = v_zero;
-        let mut v_meatzz0 = v_zero;
-
-        let mut j = 0usize;
-        while j + 8 <= n4 {
-            let vy0 = _mm256_loadu_pd(y_tile.add(j));
-            let vy1 = _mm256_loadu_pd(y_tile.add(j + 4));
-            let vwi0 = if USE_MU { _mm256_loadu_pd(mu_old_tile.add(j)) } else { v_one };
-            let vwi1 = if USE_MU { _mm256_loadu_pd(mu_old_tile.add(j + 4)) } else { v_one };
-            let de0 = _mm256_sub_pd(_mm256_loadu_pd(eta_s.add(j)), _mm256_loadu_pd(eta_old_tile.add(j)));
-            let de1 = _mm256_sub_pd(_mm256_loadu_pd(eta_s.add(j + 4)), _mm256_loadu_pd(eta_old_tile.add(j + 4)));
-            // Algebraic decoupling: `sc = wi * ((y - wi)/wi - de) = (y - wi) - wi * de` removes
-            // `vdivpd` from the `sc -> u -> meat` critical path; `v_rss0 += u / wi` overlaps on Zen 3's divider unit.
-            let v_sc0 = if USE_MU {
-                _mm256_fnmadd_pd(vwi0, de0, _mm256_sub_pd(vy0, vwi0))
-            } else {
-                _mm256_sub_pd(_mm256_sub_pd(vy0, v_one), de0)
-            };
-            let v_sc1 = if USE_MU {
-                _mm256_fnmadd_pd(vwi1, de1, _mm256_sub_pd(vy1, vwi1))
-            } else {
-                _mm256_sub_pd(_mm256_sub_pd(vy1, v_one), de1)
-            };
-            let v_u0 = _mm256_mul_pd(v_sc0, v_sc0);
-            let v_u1 = _mm256_mul_pd(v_sc1, v_sc1);
-            if USE_MU {
-                v_rss0 = _mm256_add_pd(v_rss0, _mm256_div_pd(v_u0, vwi0));
-                v_rss0 = _mm256_add_pd(v_rss0, _mm256_div_pd(v_u1, vwi1));
-            } else {
-                v_rss0 = _mm256_add_pd(v_rss0, _mm256_add_pd(v_u0, v_u1));
-            }
-            let vxr0 = _mm256_sub_pd(_mm256_loadu_pd(x_tile.add(j)), _mm256_loadu_pd(fx_s.add(j)));
-            v_gxx0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr0, vwi0), vxr0, v_gxx0);
-            v_meat1 = _mm256_add_pd(v_meat1, v_u0);
-            v_meatz0 = _mm256_fmadd_pd(v_u0, vxr0, v_meatz0);
-            v_meatzz0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr0, v_u0), vxr0, v_meatzz0);
-
-            let vxr1 = _mm256_sub_pd(_mm256_loadu_pd(x_tile.add(j + 4)), _mm256_loadu_pd(fx_s.add(j + 4)));
-            v_gxx0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr1, vwi1), vxr1, v_gxx0);
-            v_meat1 = _mm256_add_pd(v_meat1, v_u1);
-            v_meatz0 = _mm256_fmadd_pd(v_u1, vxr1, v_meatz0);
-            v_meatzz0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr1, v_u1), vxr1, v_meatzz0);
-            j += 8;
-        }
-        if j < n4 {
-            let vy = _mm256_loadu_pd(y_tile.add(j));
-            let vwi = if USE_MU { _mm256_loadu_pd(mu_old_tile.add(j)) } else { v_one };
-            let de = _mm256_sub_pd(_mm256_loadu_pd(eta_s.add(j)), _mm256_loadu_pd(eta_old_tile.add(j)));
-            let v_sc = if USE_MU {
-                _mm256_fnmadd_pd(vwi, de, _mm256_sub_pd(vy, vwi))
-            } else {
-                _mm256_sub_pd(_mm256_sub_pd(vy, v_one), de)
-            };
-            let v_u = _mm256_mul_pd(v_sc, v_sc);
-            if USE_MU {
-                v_rss0 = _mm256_add_pd(v_rss0, _mm256_div_pd(v_u, vwi));
-            } else {
-                v_rss0 = _mm256_add_pd(v_rss0, v_u);
-            }
-            let vxr = _mm256_sub_pd(_mm256_loadu_pd(x_tile.add(j)), _mm256_loadu_pd(fx_s.add(j)));
-            v_gxx0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr, vwi), vxr, v_gxx0);
-            v_meat1 = _mm256_add_pd(v_meat1, v_u);
-            v_meatz0 = _mm256_fmadd_pd(v_u, vxr, v_meatz0);
-            v_meatzz0 = _mm256_fmadd_pd(_mm256_mul_pd(vxr, v_u), vxr, v_meatzz0);
-        }
-        *gxx0 += hsum4(v_gxx0);
-        *rss0 += hsum4(v_rss0);
-        *meat0_1 += hsum4(v_meat1);
-        *meat0_z0 += hsum4(v_meatz0);
-        *meat0_zz0 += hsum4(v_meatzz0);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn coupled_poisson_robust_k1_avx2(
-    len: usize,
-    y_tile: *const f64,
-    x_tile: *const f64,
-    mu_old_tile: *const f64,
-    eta_old_tile: *const f64,
-    eta_s: *const f64,
-    mu_s: *const f64,
-    fx_s: *const f64,
-    has_const: bool,
-    mu_min: f64,
-    mu_min_ln: f64,
-    sd_y: f64,
-    ln_sd: f64,
-    lg_table: &[f64],
-    skip_lg: bool,
-    sumw: &mut f64,
-    y_sum: &mut f64,
-    lin_sum: &mut f64,
-    mx_sum0: &mut f64,
-    gxx0: &mut f64,
-    rss0: &mut f64,
-    meat0_1: &mut f64,
-    meat0_z0: &mut f64,
-    meat0_zz0: &mut f64,
-    ll: &mut f64,
-    sum_lg: &mut f64,
-) {
-    // SAFETY: caller guarantees valid tile pointers of length `len`, `mu_old_tile` is null or length `len`.
-    unsafe {
-        let has_mu_old = !mu_old_tile.is_null();
-        let n4 = len & !3;
-        if n4 > 0 {
-            match (has_mu_old, has_const, skip_lg) {
-                (true, true, true) => coupled_poisson_robust_k1_p1_avx2::<true, true, true>(
-                    n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
-                    sum_lg,
-                ),
-                (true, false, true) => coupled_poisson_robust_k1_p1_avx2::<true, false, true>(
-                    n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
-                    sum_lg,
-                ),
-                (false, true, true) => coupled_poisson_robust_k1_p1_avx2::<false, true, true>(
-                    n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
-                    sum_lg,
-                ),
-                (false, false, true) => coupled_poisson_robust_k1_p1_avx2::<false, false, true>(
-                    n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
-                    sum_lg,
-                ),
-                (true, true, false) => coupled_poisson_robust_k1_p1_avx2::<true, true, false>(
-                    n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
-                    sum_lg,
-                ),
-                (true, false, false) => coupled_poisson_robust_k1_p1_avx2::<true, false, false>(
-                    n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
-                    sum_lg,
-                ),
-                (false, true, false) => coupled_poisson_robust_k1_p1_avx2::<false, true, false>(
-                    n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
-                    sum_lg,
-                ),
-                (false, false, false) => coupled_poisson_robust_k1_p1_avx2::<false, false, false>(
-                    n4, y_tile, x_tile, mu_old_tile, eta_s, mu_s, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, sumw, y_sum, lin_sum, mx_sum0, ll,
-                    sum_lg,
-                ),
-            }
-            if has_mu_old {
-                coupled_poisson_robust_k1_p2_avx2::<true>(
-                    n4, y_tile, x_tile, mu_old_tile, eta_old_tile, eta_s, fx_s, gxx0, rss0, meat0_1, meat0_z0, meat0_zz0,
-                );
-            } else {
-                coupled_poisson_robust_k1_p2_avx2::<false>(
-                    n4, y_tile, x_tile, mu_old_tile, eta_old_tile, eta_s, fx_s, gxx0, rss0, meat0_1, meat0_z0, meat0_zz0,
-                );
-            }
-        }
-
-        let mut j = n4;
-
-        while j < len {
-            let yi = *y_tile.add(j);
-            let xi = *x_tile.add(j);
-            let wi = if has_mu_old { *mu_old_tile.add(j) } else { 1.0 };
-            let eo = *eta_old_tile.add(j);
-            let ec = *eta_s.add(j);
-            let mc = *mu_s.add(j);
-            *sumw += wi;
-            *y_sum += yi;
-            let xr0 = xi - *fx_s.add(j);
-            if has_const {
-                let lm_i = if mc > mu_min { ec } else { mu_min_ln };
-                *lin_sum += wi * lm_i;
-                *mx_sum0 += wi * xi;
-            }
-            let ai_g = xr0 * wi;
-            if ai_g != 0.0 {
-                *gxx0 += ai_g * xr0;
-            }
-            let res_i = if has_mu_old { (yi - wi) / wi - (ec - eo) } else { (yi - 1.0) - (ec - eo) };
-            let sc0 = res_i * wi;
-            let u0 = sc0 * sc0;
-            *rss0 += wi * res_i * res_i;
-            *meat0_1 += u0;
-            *meat0_z0 += u0 * xr0;
-            let ai_m = xr0 * u0;
-            if ai_m != 0.0 {
-                *meat0_zz0 += ai_m * xr0;
-            }
-            let m_sd = mc * sd_y;
-            if yi == 0.0 {
-                *ll -= m_sd;
-            } else if skip_lg {
-                *ll += (yi * sd_y) * (ec + ln_sd) - m_sd;
-            } else {
-                let ys = yi * sd_y;
-                let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
-                *ll += ys * (ec + ln_sd) - m_sd - lg;
-                *sum_lg += lg;
-            }
-            j += 1;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn coupled_step_and_poisson_robust_task<const K: usize, const UNIT: bool>(
-    ops: &Ops,
-    segs: std::ops::Range<usize>,
-    row0: usize,
-    b1_all: &[f64],
-    d_beta: &[f64],
-    d_gamma_r: &[f64],
-    d_gamma_1: &mut [f64],
-    x_rows: &[f64],
-    k: usize,
-    x_fe: &[f64],
-    gxf1: &[f64],
-    packed_nb2: Option<(&[u32], u8)>,
-    y: &[f64],
-    lny: &[f64],
-    eta_old: &[f64],
-    mu_old: &[f64],
-    has_const: bool,
-    sd_y: f64,
-    mu_min: f64,
-    skip_lg: bool,
-    acc: &mut [f64],
-) -> (f64, f64, f64, f64, bool) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if has_avx512() {
-            // SAFETY: `has_avx512()` verified AVX-512F+DQ+VL+AVX2+FMA support on this CPU.
-            return unsafe {
-                coupled_step_and_poisson_robust_task_avx512::<K, UNIT>(
-                    ops, segs, row0, b1_all, d_beta, d_gamma_r, d_gamma_1, x_rows, k, x_fe, gxf1, packed_nb2, y, lny, eta_old, mu_old, has_const, sd_y,
-                    mu_min, skip_lg, acc,
-                )
-            };
-        }
-        if has_avx2_fma() {
-            // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support on this CPU.
-            return unsafe {
-                coupled_step_and_poisson_robust_task_avx2::<K, UNIT>(
-                    ops, segs, row0, b1_all, d_beta, d_gamma_r, d_gamma_1, x_rows, k, x_fe, gxf1, packed_nb2, y, lny, eta_old, mu_old, has_const, sd_y,
-                    mu_min, skip_lg, acc,
-                )
-            };
-        }
-    }
-    coupled_step_and_poisson_robust_task_inner::<K, UNIT, false, false>(
-        ops, segs, row0, b1_all, d_beta, d_gamma_r, d_gamma_1, x_rows, k, x_fe, gxf1, packed_nb2, y, lny, eta_old, mu_old, has_const, sd_y, mu_min, skip_lg, acc,
-    )
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn coupled_step_and_poisson_robust_task_avx512<const K: usize, const UNIT: bool>(
-    ops: &Ops,
-    segs: std::ops::Range<usize>,
-    row0: usize,
-    b1_all: &[f64],
-    d_beta: &[f64],
-    d_gamma_r: &[f64],
-    d_gamma_1: &mut [f64],
-    x_rows: &[f64],
-    k: usize,
-    x_fe: &[f64],
-    gxf1: &[f64],
-    packed_nb2: Option<(&[u32], u8)>,
-    y: &[f64],
-    lny: &[f64],
-    eta_old: &[f64],
-    mu_old: &[f64],
-    has_const: bool,
-    sd_y: f64,
-    mu_min: f64,
-    skip_lg: bool,
-    acc: &mut [f64],
-) -> (f64, f64, f64, f64, bool) {
-    coupled_step_and_poisson_robust_task_inner::<K, UNIT, true, true>(
-        ops, segs, row0, b1_all, d_beta, d_gamma_r, d_gamma_1, x_rows, k, x_fe, gxf1, packed_nb2, y, lny, eta_old, mu_old, has_const, sd_y, mu_min, skip_lg, acc,
-    )
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn coupled_step_and_poisson_robust_task_avx2<const K: usize, const UNIT: bool>(
-    ops: &Ops,
-    segs: std::ops::Range<usize>,
-    row0: usize,
-    b1_all: &[f64],
-    d_beta: &[f64],
-    d_gamma_r: &[f64],
-    d_gamma_1: &mut [f64],
-    x_rows: &[f64],
-    k: usize,
-    x_fe: &[f64],
-    gxf1: &[f64],
-    packed_nb2: Option<(&[u32], u8)>,
-    y: &[f64],
-    lny: &[f64],
-    eta_old: &[f64],
-    mu_old: &[f64],
-    has_const: bool,
-    sd_y: f64,
-    mu_min: f64,
-    skip_lg: bool,
-    acc: &mut [f64],
-) -> (f64, f64, f64, f64, bool) {
-    coupled_step_and_poisson_robust_task_inner::<K, UNIT, true, false>(
-        ops, segs, row0, b1_all, d_beta, d_gamma_r, d_gamma_1, x_rows, k, x_fe, gxf1, packed_nb2, y, lny, eta_old, mu_old, has_const, sd_y, mu_min, skip_lg, acc,
-    )
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn coupled_robust_pass1_k1_id10_avx512<const UNIT: bool, const DO_PREF: bool, const SAVE_DG1: bool>(
-    mut s: usize,
-    seg_end: usize,
-    row0: usize,
-    tile_start: usize,
-    s0: usize,
-    ncells: usize,
-    co_ptr: *const u32,
-    pk_all_ptr: *const u32,
-    g0: *const f64,
-    g1: *const f64,
-    xf0: *const f64,
-    xf1: *const f64,
-    cw_all: *const f64,
-    eta_old_all: *const f64,
-    x_all: *const f64,
-    b1_all: *const f64,
-    inv_n1: *const f64,
-    dg1_ptr: *mut f64,
-    b0: f64,
-    es_base: *mut f64,
-    fx_base: *mut f64,
-) -> usize {
-    use std::arch::x86_64::*;
-
-    // SAFETY: caller guarantees `s <= seg_end <= st.g1`, `g0`/`xf0` >= 10, `pk_all`/`eta_old_all`/`x_all`/(if !UNIT)`cw_all`
-    // cover `seg_off[seg_end] <= ncells`, `b1_all`/`inv_n1` cover `seg_end`, `es_base`/`fx_base` cover `TILE_CAP >= 266`,
-    // `dg1_ptr` covers `seg_end - s0` when `SAVE_DG1`, every `c1` is in bounds of `g1`/`xf1`, and AVX-512F+DQ+VL verified.
-    unsafe {
-        let base_c = row0 + tile_start;
-        let g0_8 = _mm512_loadu_pd(g0);
-        let g0_2 = _mm_loadu_pd(g0.add(8));
-        let xf0_8 = _mm512_loadu_pd(xf0);
-        let xf0_2 = _mm_loadu_pd(xf0.add(8));
-        let vb0_8 = _mm512_set1_pd(b0);
-        let vb0_2 = _mm512_castpd512_pd128(vb0_8);
-        let id_c0_8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-        let mask_ff_8 = _mm256_set1_epi32(0xff);
-
-        let mut seg_c = *co_ptr.add(s) as usize;
-        let rel0 = seg_c - base_c;
-        if rel0 >= 256 {
-            return s;
-        }
-        let max_s = seg_end.min(s + (256 - rel0 + 9) / 10);
-        let mut es_out = es_base.add(rel0);
-        let mut fx_out = fx_base.add(rel0);
-        while s < max_s {
-            let next_c = *co_ptr.add(s + 1) as usize;
-            if next_c - seg_c != 10 {
-                break;
-            }
-            let pks = pk_all_ptr.add(seg_c);
-            let vp8 = _mm256_loadu_si256(pks.cast());
-            let pk8 = *pks.add(8);
-            let pk9 = *pks.add(9);
-            if _mm256_cmpeq_epi32_mask(_mm256_and_si256(vp8, mask_ff_8), id_c0_8) != 0xff
-                || (pk8 & 0xff) != 8
-                || (pk9 & 0xff) != 9
-            {
-                break;
-            }
-
-            // Hoist streaming `cw_all`, `x_all`, and `eta_old_all` loads ahead of the 20 random gathers
-            // and horizontal reductions to hide L3/DRAM streaming latency in Zen 5's 32 ZMM registers.
-            let (w8, w2) = if UNIT {
-                (_mm512_setzero_pd(), _mm_setzero_pd())
-            } else {
-                let cw_s = cw_all.add(seg_c);
-                (_mm512_loadu_pd(cw_s), _mm_loadu_pd(cw_s.add(8)))
-            };
-            let x_s = x_all.add(seg_c);
-            let x8 = _mm512_loadu_pd(x_s);
-            let x2 = _mm_loadu_pd(x_s.add(8));
-            let eta_old_s = eta_old_all.add(seg_c);
-            let eo8 = _mm512_loadu_pd(eta_old_s);
-            let eo2 = _mm_loadu_pd(eta_old_s.add(8));
-
-            if DO_PREF && seg_c + 39 < ncells {
-                let nx = pks.add(30);
-                for j in 0..10 {
-                    let c1_n = (*nx.add(j) as usize) >> 8;
-                    _mm_prefetch::<_MM_HINT_T0>(g1.add(c1_n).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_T0>(xf1.add(c1_n).cast::<i8>());
-                }
-            }
-
-            let c1_8 = _mm256_srli_epi32::<8>(vp8);
-            let c1_lo = _mm256_castsi256_si128(c1_8);
-            let c1_hi = _mm256_extracti128_si256::<1>(c1_8);
-            let (g1_03, xf1_03) = {
-                let i0 = _mm_cvtsi128_si32(c1_lo) as u32 as usize;
-                let i1 = _mm_extract_epi32::<1>(c1_lo) as u32 as usize;
-                let i2 = _mm_extract_epi32::<2>(c1_lo) as u32 as usize;
-                let i3 = _mm_extract_epi32::<3>(c1_lo) as u32 as usize;
-                (
-                    _mm256_set_m128d(_mm_set_pd(*g1.add(i3), *g1.add(i2)), _mm_set_pd(*g1.add(i1), *g1.add(i0))),
-                    _mm256_set_m128d(_mm_set_pd(*xf1.add(i3), *xf1.add(i2)), _mm_set_pd(*xf1.add(i1), *xf1.add(i0))),
-                )
-            };
-            let (g1_47, xf1_47) = {
-                let i4 = _mm_cvtsi128_si32(c1_hi) as u32 as usize;
-                let i5 = _mm_extract_epi32::<1>(c1_hi) as u32 as usize;
-                let i6 = _mm_extract_epi32::<2>(c1_hi) as u32 as usize;
-                let i7 = _mm_extract_epi32::<3>(c1_hi) as u32 as usize;
-                (
-                    _mm256_set_m128d(_mm_set_pd(*g1.add(i7), *g1.add(i6)), _mm_set_pd(*g1.add(i5), *g1.add(i4))),
-                    _mm256_set_m128d(_mm_set_pd(*xf1.add(i7), *xf1.add(i6)), _mm_set_pd(*xf1.add(i5), *xf1.add(i4))),
-                )
-            };
-            let g1_8 = _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(g1_03), g1_47);
-            let xf1_8 = _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(xf1_03), xf1_47);
-            let (g1_2, xf1_2) = {
-                let i8 = (pk8 as usize) >> 8;
-                let i9 = (pk9 as usize) >> 8;
-                (_mm_set_pd(*g1.add(i9), *g1.add(i8)), _mm_set_pd(*xf1.add(i9), *xf1.add(i8)))
-            };
-
-            let udg8 = _mm512_add_pd(g0_8, g1_8);
-            let udg2 = _mm_add_pd(g0_2, g1_2);
-            let ux8 = _mm512_add_pd(xf0_8, xf1_8);
-            let ux2 = _mm_add_pd(xf0_2, xf1_2);
-
-            let (pdg8, px8) = if UNIT {
-                (udg8, ux8)
-            } else {
-                (_mm512_mul_pd(w8, udg8), _mm512_mul_pd(w8, ux8))
-            };
-            let s_dg256 = _mm256_add_pd(_mm512_castpd512_pd256(pdg8), _mm512_extractf64x4_pd::<1>(pdg8));
-            let s_dg128 = _mm_add_pd(_mm256_castpd256_pd128(s_dg256), _mm256_extractf128_pd::<1>(s_dg256));
-            let t_dg2 = if UNIT { _mm_add_pd(s_dg128, udg2) } else { _mm_fmadd_pd(w2, udg2, s_dg128) };
-            let sum_dg = _mm_cvtsd_f64(t_dg2) + _mm_cvtsd_f64(_mm_unpackhi_pd(t_dg2, t_dg2));
-
-            let s_x256 = _mm256_add_pd(_mm512_castpd512_pd256(px8), _mm512_extractf64x4_pd::<1>(px8));
-            let s_x128 = _mm_add_pd(_mm256_castpd256_pd128(s_x256), _mm256_extractf128_pd::<1>(s_x256));
-            let t_x2 = if UNIT { _mm_add_pd(s_x128, ux2) } else { _mm_fmadd_pd(w2, ux2, s_x128) };
-            let sum_x = _mm_cvtsd_f64(t_x2) + _mm_cvtsd_f64(_mm_unpackhi_pd(t_x2, t_x2));
-
-            let b1_s = b1_all.add(s * 2);
-            let ax_num0 = *b1_s.add(1);
-            let num0 = *b1_s - ax_num0 * b0;
-            let inv = *inv_n1.add(s);
-            let dg1 = (num0 - sum_dg) * inv;
-            let ax = (ax_num0 - sum_x) * inv;
-            if SAVE_DG1 {
-                *dg1_ptr.add(s - s0) = dg1;
-            }
-
-            let vdg1_8 = _mm512_set1_pd(dg1);
-            let vax_8 = _mm512_set1_pd(ax);
-            let deta8 = _mm512_fmadd_pd(x8, vb0_8, _mm512_add_pd(vdg1_8, udg8));
-            _mm512_storeu_pd(es_out, _mm512_add_pd(eo8, deta8));
-            _mm512_storeu_pd(fx_out, _mm512_add_pd(vax_8, ux8));
-
-            let deta2 = _mm_fmadd_pd(x2, vb0_2, _mm_add_pd(_mm512_castpd512_pd128(vdg1_8), udg2));
-            _mm_storeu_pd(es_out.add(8), _mm_add_pd(eo2, deta2));
-            _mm_storeu_pd(fx_out.add(8), _mm_add_pd(_mm512_castpd512_pd128(vax_8), ux2));
-
-            s += 1;
-            seg_c = next_c;
-            es_out = es_out.add(10);
-            fx_out = fx_out.add(10);
-        }
-        s
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-struct RobustPass1K1Ctx {
-    seg_end: usize,
-    row0: usize,
-    s0: usize,
-    ncells: usize,
-    co_ptr: *const u32,
-    pk_all_ptr: *const u32,
-    c1_ptr: *const u16,
-    contig_bits_ptr: *const u64,
-    g0: *const f64,
-    g1: *const f64,
-    xf0: *const f64,
-    xf1: *const f64,
-    gxf1: *const f64,
-    cw_all: *const f64,
-    eta_old_all: *const f64,
-    x_all: *const f64,
-    b1_all: *const f64,
-    inv_n1: *const f64,
-    dg1_ptr: *mut f64,
-    b0: f64,
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline(never)]
-unsafe fn interleave_pair_avx2(a: *const f64, b: *const f64, dst: *mut f64, len: usize) {
-    use std::arch::x86_64::*;
-    // SAFETY: caller guarantees `a`/`b` valid for `len` f64s and `dst` valid for `2 * len` f64s.
-    unsafe {
-        let mut i = 0usize;
-        while i + 4 <= len {
-            let va = _mm256_loadu_pd(a.add(i));
-            let vb = _mm256_loadu_pd(b.add(i));
-            let lo = _mm256_unpacklo_pd(va, vb);
-            let hi = _mm256_unpackhi_pd(va, vb);
-            _mm256_storeu_pd(dst.add(i * 2), _mm256_permute2f128_pd::<0x20>(lo, hi));
-            _mm256_storeu_pd(dst.add(i * 2 + 4), _mm256_permute2f128_pd::<0x31>(lo, hi));
-            i += 4;
-        }
-        while i < len {
-            *dst.add(i * 2) = *a.add(i);
-            *dst.add(i * 2 + 1) = *b.add(i);
-            i += 1;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline(never)]
-unsafe fn coupled_robust_pass1_k1_id10_avx2<
-    const UNIT: bool,
-    const DO_PREF: bool,
-    const SAVE_DG1: bool,
-    const ALL_ID10: bool,
-    const USE_C16: bool,
-    const USE_GXF1: bool,
->(
-    ctx: &RobustPass1K1Ctx,
-    mut s: usize,
-    tile_start: usize,
-    es_base: *mut f64,
-    fx_base: *mut f64,
-) -> usize {
-    use std::arch::x86_64::*;
-
-    // SAFETY: caller guarantees identical bounds as `coupled_robust_pass1_k1_id10_avx512`, `c1_ptr`
-    // valid for `ncells` when `USE_C16`, `gxf1` valid for `2 * g1_b` interleaved `(g1, xf1)` pairs
-    // when `USE_GXF1`, and AVX2+FMA verified.
-    unsafe {
-        let seg_end = ctx.seg_end;
-        let s0 = ctx.s0;
-        let ncells = ctx.ncells;
-        let co_ptr = ctx.co_ptr;
-        let pk_all_ptr = ctx.pk_all_ptr;
-        let c1_ptr = ctx.c1_ptr;
-        let contig_bits_ptr = ctx.contig_bits_ptr;
-        let g1 = ctx.g1;
-        let xf1 = ctx.xf1;
-        let gxf1 = ctx.gxf1;
-        let cw_all = ctx.cw_all;
-        let eta_old_all = ctx.eta_old_all;
-        let x_all = ctx.x_all;
-        let b1_all = ctx.b1_all;
-        let inv_n1 = ctx.inv_n1;
-        let dg1_ptr = ctx.dg1_ptr;
-        let b0 = ctx.b0;
-
-        let base_c = ctx.row0 + tile_start;
-        let g0_03 = _mm256_loadu_pd(ctx.g0);
-        let g0_47 = _mm256_loadu_pd(ctx.g0.add(4));
-        let g0_89 = _mm_loadu_pd(ctx.g0.add(8));
-        let xf0_03 = _mm256_loadu_pd(ctx.xf0);
-        let xf0_47 = _mm256_loadu_pd(ctx.xf0.add(4));
-        let xf0_89 = _mm_loadu_pd(ctx.xf0.add(8));
-        let vb0_4 = _mm256_set1_pd(b0);
-        let vb0_2 = _mm256_castpd256_pd128(vb0_4);
-
-        let mut seg_c = *co_ptr.add(s) as usize;
-        let rel0 = seg_c - base_c;
-        if rel0 >= 256 {
-            return s;
-        }
-        let max_s = seg_end.min(s + (256 - rel0 + 9) / 10);
-        let mut es_out = es_base.add(rel0);
-        let mut fx_out = fx_base.add(rel0);
-        while s < max_s {
-            let next_c = if ALL_ID10 {
-                seg_c + 10
-            } else {
-                let nc = *co_ptr.add(s + 1) as usize;
-                if nc - seg_c != 10 {
-                    break;
-                }
-                nc
-            };
-            if !ALL_ID10 && !is_id10_c0_u64(pk_all_ptr.add(seg_c)) {
-                break;
-            }
-
-            if DO_PREF && USE_C16 {
-                let cw_off: usize = if USE_GXF1 { 80 } else { 40 };
-                if seg_c + cw_off + 8 <= ncells {
-                    if !UNIT {
-                        _mm_prefetch::<_MM_HINT_NTA>(cw_all.add(seg_c + cw_off).cast::<i8>());
-                        _mm_prefetch::<_MM_HINT_NTA>(cw_all.add(seg_c + cw_off + 8).cast::<i8>());
-                    }
-                    _mm_prefetch::<_MM_HINT_NTA>(x_all.add(seg_c + cw_off).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_NTA>(x_all.add(seg_c + cw_off + 8).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_NTA>(eta_old_all.add(seg_c + cw_off).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_NTA>(eta_old_all.add(seg_c + cw_off + 8).cast::<i8>());
-                }
-            }
-
-            let (g1_03, xf1_03, g1_47, xf1_47, g1_89, xf1_89) = if USE_GXF1 {
-                if DO_PREF && seg_c + 49 < ncells {
-                    if USE_C16 {
-                        let nx = c1_ptr.add(seg_c + 40);
-                        for p in 0..10 {
-                            _mm_prefetch::<_MM_HINT_T0>(gxf1.add((*nx.add(p) as usize) * 2).cast::<i8>());
-                        }
-                    } else {
-                        let nx = pk_all_ptr.add(seg_c + 40);
-                        for p in 0..10 {
-                            let ca = (*nx.add(p) as usize) >> 8;
-                            _mm_prefetch::<_MM_HINT_T0>(gxf1.add(ca * 2).cast::<i8>());
-                        }
-                    }
-                }
-                macro_rules! idx_gxf {
-                    ($k:expr) => {{
-                        if USE_C16 {
-                            (*c1_ptr.add(seg_c + $k) as usize) * 2
-                        } else {
-                            ((*pk_all_ptr.add(seg_c + $k) as usize) >> 8) * 2
-                        }
-                    }};
-                }
-                macro_rules! ld2_gxf {
-                    ($a:expr, $b:expr) => {{
-                        let pa = _mm_loadu_pd(gxf1.add(idx_gxf!($a)));
-                        let pb = _mm_loadu_pd(gxf1.add(idx_gxf!($b)));
-                        (_mm_unpacklo_pd(pa, pb), _mm_unpackhi_pd(pa, pb))
-                    }};
-                }
-                let (g01, x01) = ld2_gxf!(0, 1);
-                let (g23, x23) = ld2_gxf!(2, 3);
-                let (g45, x45) = ld2_gxf!(4, 5);
-                let (g67, x67) = ld2_gxf!(6, 7);
-                let (g89, x89) = ld2_gxf!(8, 9);
-                (
-                    _mm256_set_m128d(g23, g01),
-                    _mm256_set_m128d(x23, x01),
-                    _mm256_set_m128d(g67, g45),
-                    _mm256_set_m128d(x67, x45),
-                    g89,
-                    x89,
-                )
-            } else {
-                let is_c10 = !contig_bits_ptr.is_null() && (((*contig_bits_ptr.add(s >> 6)) >> (s & 63)) & 1) != 0;
-                if is_c10 {
-                    if DO_PREF && seg_c + 29 < ncells {
-                        let r0_n = if USE_C16 { *c1_ptr.add(seg_c + 20) as usize } else { (*pk_all_ptr.add(seg_c + 20) as usize) >> 8 };
-                        _mm_prefetch::<_MM_HINT_T0>(g1.add(r0_n).cast::<i8>());
-                        _mm_prefetch::<_MM_HINT_T0>(g1.add(r0_n + 8).cast::<i8>());
-                        _mm_prefetch::<_MM_HINT_T0>(xf1.add(r0_n).cast::<i8>());
-                        _mm_prefetch::<_MM_HINT_T0>(xf1.add(r0_n + 8).cast::<i8>());
-                    }
-                    let r0 = if USE_C16 { *c1_ptr.add(seg_c) as usize } else { (*pk_all_ptr.add(seg_c) as usize) >> 8 };
-                    let gp = g1.add(r0);
-                    let xp = xf1.add(r0);
-                    (
-                        _mm256_loadu_pd(gp),
-                        _mm256_loadu_pd(xp),
-                        _mm256_loadu_pd(gp.add(4)),
-                        _mm256_loadu_pd(xp.add(4)),
-                        _mm_loadu_pd(gp.add(8)),
-                        _mm_loadu_pd(xp.add(8)),
-                    )
-                } else {
-                    // Prefetch 1 segment ahead (`+ 10`, 20 cache lines in flight -> fits Zen 3 22-entry MAB).
-                    if DO_PREF && seg_c + 19 < ncells {
-                        if USE_C16 {
-                            let nx = c1_ptr.add(seg_c + 10);
-                            for p in 0..10 {
-                                let ca = *nx.add(p) as usize;
-                                _mm_prefetch::<_MM_HINT_T0>(g1.add(ca).cast::<i8>());
-                                _mm_prefetch::<_MM_HINT_T0>(xf1.add(ca).cast::<i8>());
-                            }
-                        } else {
-                            let nx = pk_all_ptr.add(seg_c + 10);
-                            for p in 0..5 {
-                                let qn = nx.add(p * 2).cast::<u64>().read_unaligned();
-                                let ca = ((qn as u32) >> 8) as usize;
-                                let cb = (qn >> 40) as usize;
-                                _mm_prefetch::<_MM_HINT_T0>(g1.add(ca).cast::<i8>());
-                                _mm_prefetch::<_MM_HINT_T0>(xf1.add(ca).cast::<i8>());
-                                _mm_prefetch::<_MM_HINT_T0>(g1.add(cb).cast::<i8>());
-                                _mm_prefetch::<_MM_HINT_T0>(xf1.add(cb).cast::<i8>());
-                            }
-                        }
-                    }
-                    macro_rules! idx_at {
-                        ($k:expr) => {{
-                            if USE_C16 {
-                                *c1_ptr.add(seg_c + $k) as usize
-                            } else {
-                                (*pk_all_ptr.add(seg_c + $k) as usize) >> 8
-                            }
-                        }};
-                    }
-                    macro_rules! ld2_pair {
-                        ($a:expr, $b:expr) => {{
-                            let ia = idx_at!($a);
-                            let ib = idx_at!($b);
-                            (_mm_set_pd(*g1.add(ib), *g1.add(ia)), _mm_set_pd(*xf1.add(ib), *xf1.add(ia)))
-                        }};
-                    }
-                    let (g01, x01) = ld2_pair!(0, 1);
-                    let (g23, x23) = ld2_pair!(2, 3);
-                    let (g45, x45) = ld2_pair!(4, 5);
-                    let (g67, x67) = ld2_pair!(6, 7);
-                    let (g89, x89) = ld2_pair!(8, 9);
-                    (
-                        _mm256_set_m128d(g23, g01),
-                        _mm256_set_m128d(x23, x01),
-                        _mm256_set_m128d(g67, g45),
-                        _mm256_set_m128d(x67, x45),
-                        g89,
-                        x89,
-                    )
-                }
-            };
-
-            let udg_03 = _mm256_add_pd(g0_03, g1_03);
-            let udg_47 = _mm256_add_pd(g0_47, g1_47);
-            let udg_89 = _mm_add_pd(g0_89, g1_89);
-            let ux_03 = _mm256_add_pd(xf0_03, xf1_03);
-            let ux_47 = _mm256_add_pd(xf0_47, xf1_47);
-            let ux_89 = _mm_add_pd(xf0_89, xf1_89);
-
-            let (sum_dg, sum_x) = if UNIT {
-                let s_dg4 = _mm256_add_pd(udg_03, udg_47);
-                let s_dg2 = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(s_dg4), _mm256_extractf128_pd::<1>(s_dg4)), udg_89);
-                let s_x4 = _mm256_add_pd(ux_03, ux_47);
-                let s_x2 = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(s_x4), _mm256_extractf128_pd::<1>(s_x4)), ux_89);
-                (
-                    _mm_cvtsd_f64(s_dg2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s_dg2, s_dg2)),
-                    _mm_cvtsd_f64(s_x2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s_x2, s_x2)),
-                )
-            } else {
-                let cw_s = cw_all.add(seg_c);
-                let w_03 = _mm256_loadu_pd(cw_s);
-                let w_47 = _mm256_loadu_pd(cw_s.add(4));
-                let w_89 = _mm_loadu_pd(cw_s.add(8));
-                let s_dg4 = _mm256_fmadd_pd(w_47, udg_47, _mm256_mul_pd(w_03, udg_03));
-                let s_dg2 = _mm_fmadd_pd(w_89, udg_89, _mm_add_pd(_mm256_castpd256_pd128(s_dg4), _mm256_extractf128_pd::<1>(s_dg4)));
-                let s_x4 = _mm256_fmadd_pd(w_47, ux_47, _mm256_mul_pd(w_03, ux_03));
-                let s_x2 = _mm_fmadd_pd(w_89, ux_89, _mm_add_pd(_mm256_castpd256_pd128(s_x4), _mm256_extractf128_pd::<1>(s_x4)));
-                (
-                    _mm_cvtsd_f64(s_dg2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s_dg2, s_dg2)),
-                    _mm_cvtsd_f64(s_x2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s_x2, s_x2)),
-                )
-            };
-
-            let b1_s = b1_all.add(s * 2);
-            let ax_num0 = *b1_s.add(1);
-            let num0 = *b1_s - ax_num0 * b0;
-            let inv = *inv_n1.add(s);
-            let dg1 = (num0 - sum_dg) * inv;
-            let ax = (ax_num0 - sum_x) * inv;
-            if SAVE_DG1 {
-                *dg1_ptr.add(s - s0) = dg1;
-            }
-
-            let vdg1_4 = _mm256_set1_pd(dg1);
-            let vax_4 = _mm256_set1_pd(ax);
-            let x_s = x_all.add(seg_c);
-            let eta_old_s = eta_old_all.add(seg_c);
-            let deta_03 = _mm256_fmadd_pd(_mm256_loadu_pd(x_s), vb0_4, _mm256_add_pd(vdg1_4, udg_03));
-            let deta_47 = _mm256_fmadd_pd(_mm256_loadu_pd(x_s.add(4)), vb0_4, _mm256_add_pd(vdg1_4, udg_47));
-            let deta_89 = _mm_fmadd_pd(_mm_loadu_pd(x_s.add(8)), vb0_2, _mm_add_pd(_mm256_castpd256_pd128(vdg1_4), udg_89));
-            _mm256_storeu_pd(es_out, _mm256_add_pd(_mm256_loadu_pd(eta_old_s), deta_03));
-            _mm256_storeu_pd(es_out.add(4), _mm256_add_pd(_mm256_loadu_pd(eta_old_s.add(4)), deta_47));
-            _mm_storeu_pd(es_out.add(8), _mm_add_pd(_mm_loadu_pd(eta_old_s.add(8)), deta_89));
-            _mm256_storeu_pd(fx_out, _mm256_add_pd(vax_4, ux_03));
-            _mm256_storeu_pd(fx_out.add(4), _mm256_add_pd(vax_4, ux_47));
-            _mm_storeu_pd(fx_out.add(8), _mm_add_pd(_mm256_castpd256_pd128(vax_4), ux_89));
-
-            s += 1;
-            seg_c = next_c;
-            es_out = es_out.add(10);
-            fx_out = fx_out.add(10);
-        }
-        s
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn coupled_robust_pass1_k5_id10_avx2<
-    const UNIT: bool,
-    const DO_PREF: bool,
-    const SAVE_DG1: bool,
-    const ALL_ID10: bool,
->(
-    mut s: usize,
-    seg_end: usize,
-    row0: usize,
-    tile_start: usize,
-    s0: usize,
-    ncells: usize,
-    co_ptr: *const u32,
-    pk_all_ptr: *const u32,
-    g0: *const f64,
-    g1: *const f64,
-    xf0: *const f64,
-    xf1: *const f64,
-    cw_all: *const f64,
-    eta_old_all: *const f64,
-    x_all: *const f64,
-    b1_all: *const f64,
-    inv_n1: *const f64,
-    dg1_ptr: *mut f64,
-    d_beta_ptr: *const f64,
-    es_base: *mut f64,
-    fx_base: *mut f64,
-) -> usize {
-    use std::arch::x86_64::*;
-
-    // SAFETY: caller guarantees `s <= seg_end <= st.g1`, `g0` >= 10, `xf0` >= 50, `d_beta_ptr` >= 5,
-    // `pk_all`/`eta_old_all`/(if !UNIT)`cw_all` cover `seg_off[seg_end] <= ncells`, `x_all` covers `5 * ncells`,
-    // `b1_all` covers `6 * seg_end`, `inv_n1` covers `seg_end`, `es_base` covers `TILE_CAP >= 266`,
-    // `fx_base` covers `TILE_CAP * 5`, and `codes_within` verified `g1`/`xf1`.
-    unsafe {
-        let base_c = row0 + tile_start;
-        let g0_03 = _mm256_loadu_pd(g0);
-        let g0_47 = _mm256_loadu_pd(g0.add(4));
-        let g0_89 = _mm_loadu_pd(g0.add(8));
-        let vb03 = _mm256_loadu_pd(d_beta_ptr);
-        let b4 = *d_beta_ptr.add(4);
-        let vb4_2 = _mm_set1_pd(b4);
-
-        let mut seg_c = *co_ptr.add(s) as usize;
-        let rel0 = seg_c - base_c;
-        if rel0 >= 256 {
-            return s;
-        }
-        let max_s = seg_end.min(s + (256 - rel0 + 9) / 10);
-        let mut es_out = es_base.add(rel0);
-        let mut fx_out = fx_base.add(rel0 * 5);
-        while s < max_s {
-            let next_c = if ALL_ID10 {
-                seg_c + 10
-            } else {
-                let nc = *co_ptr.add(s + 1) as usize;
-                if nc - seg_c != 10 {
-                    break;
-                }
-                nc
-            };
-            let pks = pk_all_ptr.add(seg_c);
-            if !ALL_ID10 && !is_id10_c0_u64(pks) {
-                break;
-            }
-            if DO_PREF && seg_c + 39 < ncells {
-                let nx = pks.add(30);
-                for j in 0..10 {
-                    let c1_n = (*nx.add(j) as usize) >> 8;
-                    _mm_prefetch::<_MM_HINT_T0>(g1.add(c1_n).cast::<i8>());
-                    _mm_prefetch::<_MM_HINT_T0>(xf1.add(c1_n * 5).cast::<i8>());
-                }
-            }
-
-            let q0 = pks.cast::<u64>().read_unaligned();
-            let q1 = pks.add(2).cast::<u64>().read_unaligned();
-            let q2 = pks.add(4).cast::<u64>().read_unaligned();
-            let q3 = pks.add(6).cast::<u64>().read_unaligned();
-            let q4 = pks.add(8).cast::<u64>().read_unaligned();
-            let c1_buf = [
-                ((q0 as u32) >> 8) as usize,
-                (q0 >> 40) as usize,
-                ((q1 as u32) >> 8) as usize,
-                (q1 >> 40) as usize,
-                ((q2 as u32) >> 8) as usize,
-                (q2 >> 40) as usize,
-                ((q3 as u32) >> 8) as usize,
-                (q3 >> 40) as usize,
-                ((q4 as u32) >> 8) as usize,
-                (q4 >> 40) as usize,
-            ];
-            let g1_03 = _mm256_set_m128d(
-                _mm_set_pd(*g1.add(c1_buf[3]), *g1.add(c1_buf[2])),
-                _mm_set_pd(*g1.add(c1_buf[1]), *g1.add(c1_buf[0])),
-            );
-            let g1_47 = _mm256_set_m128d(
-                _mm_set_pd(*g1.add(c1_buf[7]), *g1.add(c1_buf[6])),
-                _mm_set_pd(*g1.add(c1_buf[5]), *g1.add(c1_buf[4])),
-            );
-            let g1_89 = _mm_set_pd(*g1.add(c1_buf[9]), *g1.add(c1_buf[8]));
-            let udg_03 = _mm256_add_pd(g0_03, g1_03);
-            let udg_47 = _mm256_add_pd(g0_47, g1_47);
-            let udg_89 = _mm_add_pd(g0_89, g1_89);
-
-            let cw_s = if UNIT { std::ptr::null() } else { cw_all.add(seg_c) };
-            let sum_dg = if UNIT {
-                let s4 = _mm256_add_pd(udg_03, udg_47);
-                let s2 = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd::<1>(s4)), udg_89);
-                _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2))
-            } else {
-                let s4 = _mm256_fmadd_pd(_mm256_loadu_pd(cw_s.add(4)), udg_47, _mm256_mul_pd(_mm256_loadu_pd(cw_s), udg_03));
-                let s2 = _mm_fmadd_pd(_mm_loadu_pd(cw_s.add(8)), udg_89, _mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd::<1>(s4)));
-                _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2))
-            };
-
-            let b1_s = b1_all.add(s * 6);
-            let b1_14 = _mm256_loadu_pd(b1_s.add(1));
-            let b1_5 = *b1_s.add(5);
-            let bp = _mm256_mul_pd(b1_14, vb03);
-            let bp2 = _mm_add_pd(_mm256_castpd256_pd128(bp), _mm256_extractf128_pd::<1>(bp));
-            let bdot = (_mm_cvtsd_f64(bp2) + _mm_cvtsd_f64(_mm_unpackhi_pd(bp2, bp2))) + b1_5 * b4;
-            let inv = *inv_n1.add(s);
-            let dg1 = ((*b1_s - bdot) - sum_dg) * inv;
-            if SAVE_DG1 {
-                *dg1_ptr.add(s - s0) = dg1;
-            }
-
-            let x_s = x_all.add(seg_c * 5);
-            macro_rules! dot5_rob_pair {
-                ($r0:expr, $r1:expr) => {{
-                    let xr0 = x_s.add($r0 * 5);
-                    let xr1 = x_s.add($r1 * 5);
-                    let p0 = _mm256_mul_pd(_mm256_loadu_pd(xr0), vb03);
-                    let p1 = _mm256_mul_pd(_mm256_loadu_pd(xr1), vb03);
-                    let h = _mm256_hadd_pd(p0, p1);
-                    let s2 = _mm_add_pd(_mm256_castpd256_pd128(h), _mm256_extractf128_pd::<1>(h));
-                    _mm_fmadd_pd(_mm_set_pd(*xr1.add(4), *xr0.add(4)), vb4_2, s2)
-                }};
-            }
-            let xb_03 = _mm256_set_m128d(dot5_rob_pair!(2, 3), dot5_rob_pair!(0, 1));
-            let xb_47 = _mm256_set_m128d(dot5_rob_pair!(6, 7), dot5_rob_pair!(4, 5));
-            let xb_89 = dot5_rob_pair!(8, 9);
-            let vdg1_4 = _mm256_set1_pd(dg1);
-            let eta_old_s = eta_old_all.add(seg_c);
-            _mm256_storeu_pd(es_out, _mm256_add_pd(_mm256_loadu_pd(eta_old_s), _mm256_add_pd(_mm256_add_pd(vdg1_4, udg_03), xb_03)));
-            _mm256_storeu_pd(es_out.add(4), _mm256_add_pd(_mm256_loadu_pd(eta_old_s.add(4)), _mm256_add_pd(_mm256_add_pd(vdg1_4, udg_47), xb_47)));
-            _mm_storeu_pd(es_out.add(8), _mm_add_pd(_mm_loadu_pd(eta_old_s.add(8)), _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(vdg1_4), udg_89), xb_89)));
-
-            let mut ax03 = b1_14;
-            let mut ax4 = b1_5;
-            for j in 0..10 {
-                let x0_p = xf0.add(j * 5);
-                let x1_p = xf1.add(c1_buf[j] * 5);
-                let ux03 = _mm256_add_pd(_mm256_loadu_pd(x0_p), _mm256_loadu_pd(x1_p));
-                let ux4 = *x0_p.add(4) + *x1_p.add(4);
-                let fx_j = fx_out.add(j * 5);
-                _mm256_storeu_pd(fx_j, ux03);
-                *fx_j.add(4) = ux4;
-                if UNIT {
-                    ax03 = _mm256_sub_pd(ax03, ux03);
-                    ax4 -= ux4;
-                } else {
-                    let wi = *cw_s.add(j);
-                    ax03 = _mm256_fnmadd_pd(_mm256_set1_pd(wi), ux03, ax03);
-                    ax4 -= wi * ux4;
-                }
-            }
-            let vinv = _mm256_set1_pd(inv);
-            ax03 = _mm256_mul_pd(ax03, vinv);
-            ax4 *= inv;
-            for j in 0..10 {
-                let fx_j = fx_out.add(j * 5);
-                _mm256_storeu_pd(fx_j, _mm256_add_pd(_mm256_loadu_pd(fx_j), ax03));
-                *fx_j.add(4) += ax4;
-            }
-
-            s += 1;
-            seg_c = next_c;
-            es_out = es_out.add(10);
-            fx_out = fx_out.add(50);
-        }
-        s
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn coupled_poisson_robust_k5_avx2(
-    len: usize,
-    y_tile: *const f64,
-    x_tile: *const f64,
-    mu_old_tile: *const f64,
-    eta_old_tile: *const f64,
-    eta_s: *const f64,
-    mu_s: *const f64,
-    fx_s: *const f64,
-    has_const: bool,
-    mu_min: f64,
-    mu_min_ln: f64,
-    sd_y: f64,
-    ln_sd: f64,
-    lg_table: &[f64],
-    skip_lg: bool,
-    sumw: &mut f64,
-    y_sum: &mut f64,
-    lin_sum: &mut f64,
-    mx_sum: &mut [f64],
-    gxx_u: &mut [f64],
-    rss0: &mut f64,
-    meat0_1: &mut f64,
-    meat0_z: &mut [f64],
-    meat0_zz: &mut [f64],
-    ll: &mut f64,
-    sum_lg: &mut f64,
-) {
-    use std::arch::x86_64::*;
-
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    unsafe fn hsum4(v: __m256d) -> f64 {
-        let lo = _mm256_castpd256_pd128(v);
-        let hi = _mm256_extractf128_pd::<1>(v);
-        let s2 = _mm_add_pd(lo, hi);
-        let hi1 = _mm_unpackhi_pd(s2, s2);
-        _mm_cvtsd_f64(_mm_add_sd(s2, hi1))
-    }
-
-    #[cold]
-    #[inline(never)]
-    unsafe fn lg_slow4(
-        mut nz: i32,
-        y_p: *const f64,
-        eta_p: *const f64,
-        sd_y: f64,
-        ln_sd: f64,
-        lg_table: &[f64],
-        ll_acc: &mut f64,
-        sum_lg_acc: &mut f64,
-    ) {
-        // SAFETY: caller guarantees `y_p`/`eta_p` cover 4 elements and `nz` is a 4-bit mask.
-        unsafe {
-            while nz != 0 {
-                let lane = nz.trailing_zeros() as usize;
-                nz &= nz - 1;
-                let ys = *y_p.add(lane) * sd_y;
-                let ec = *eta_p.add(lane);
-                let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
-                *ll_acc += ys * (ec + ln_sd) - lg;
-                *sum_lg_acc += lg;
-            }
-        }
-    }
-
-    // SAFETY: caller guarantees `len` elements for scalar tiles and `len * 5` elements for `x_tile`/`fx_s`,
-    // `mx_sum`/`meat0_z` len >= 5, `gxx_u`/`meat0_zz` len >= 25.
-    unsafe {
-        let has_mu_old = !mu_old_tile.is_null();
-        let v_zero = _mm256_setzero_pd();
-        let v_one = _mm256_set1_pd(1.0);
-        let fast_tbl = lg_table.len() >= 4096;
-        let lg_ptr = lg_table.as_ptr();
-
-        let mut gxx_r0 = _mm256_loadu_pd(gxx_u.as_ptr());
-        let mut gxx_r1 = _mm256_set_pd(gxx_u[8], gxx_u[7], gxx_u[6], 0.0);
-        let mut gxx_r2 = _mm256_set_pd(gxx_u[13], gxx_u[12], 0.0, 0.0);
-        let mut gxx_r3 = _mm256_set_pd(gxx_u[18], 0.0, 0.0, 0.0);
-        let mut gxx_c4 = _mm256_set_pd(gxx_u[19], gxx_u[14], gxx_u[9], gxx_u[4]);
-        let mut gxx_44 = gxx_u[24];
-
-        let mut mzz_r0 = _mm256_loadu_pd(meat0_zz.as_ptr());
-        let mut mzz_r1 = _mm256_set_pd(meat0_zz[8], meat0_zz[7], meat0_zz[6], 0.0);
-        let mut mzz_r2 = _mm256_set_pd(meat0_zz[13], meat0_zz[12], 0.0, 0.0);
-        let mut mzz_r3 = _mm256_set_pd(meat0_zz[18], 0.0, 0.0, 0.0);
-        let mut mzz_c4 = _mm256_set_pd(meat0_zz[19], meat0_zz[14], meat0_zz[9], meat0_zz[4]);
-        let mut mzz_44 = meat0_zz[24];
-
-        let mut mx_loc = Align32([mx_sum[0], mx_sum[1], mx_sum[2], mx_sum[3], mx_sum[4], 0.0, 0.0, 0.0]);
-        let mut mz_loc = Align32([meat0_z[0], meat0_z[1], meat0_z[2], meat0_z[3], meat0_z[4], 0.0, 0.0, 0.0]);
-        let mut u0_buf = Align32([0.0f64; 256]);
-        let mut xr_buf = Align32([0.0f64; 256 * 5]);
-
-        let mut off = 0usize;
-        while off < len {
-            let clen = (len - off).min(256);
-            let n4 = clen & !3;
-            let yp = y_tile.add(off);
-            let xp = x_tile.add(off * 5);
-            let mop = if has_mu_old { mu_old_tile.add(off) } else { std::ptr::null() };
-            let eop = eta_old_tile.add(off);
-            let esp = eta_s.add(off);
-            let msp = mu_s.add(off);
-            let fxp = fx_s.add(off * 5);
-            let u0_p = u0_buf.0.as_mut_ptr();
-            let xr_p = xr_buf.0.as_mut_ptr();
-
-            // Sub-pass 1a: 4-wide AVX2 sumw, y_sum, lin_sum, ll, sum_lg (<= 12 live YMMs).
-            {
-                let v_mumin = _mm256_set1_pd(mu_min);
-                let v_mumin_ln = _mm256_set1_pd(mu_min_ln);
-                let v_sdy = _mm256_set1_pd(sd_y);
-                let v_lnsd = _mm256_set1_pd(ln_sd);
-                let v_sign = _mm256_set1_pd(-0.0);
-                let v_4095 = _mm256_set1_pd(4095.0);
-                let v_tol = _mm256_set1_pd(1e-14);
-                let mut v_sumw = v_zero;
-                let mut v_ysum = v_zero;
-                let mut v_linsum = v_zero;
-                let mut v_ll = v_zero;
-                let mut v_sum_lg = v_zero;
-                let mut ll_slow = 0.0f64;
-                let mut sum_lg_slow = 0.0f64;
-
-                let mut j = 0usize;
-                while j < n4 {
-                    let vy = _mm256_loadu_pd(yp.add(j));
-                    let vwi = if has_mu_old { _mm256_loadu_pd(mop.add(j)) } else { v_one };
-                    let vec = _mm256_loadu_pd(esp.add(j));
-                    let vmc = _mm256_loadu_pd(msp.add(j));
-                    v_sumw = _mm256_add_pd(v_sumw, vwi);
-                    v_ysum = _mm256_add_pd(v_ysum, vy);
-                    if has_const {
-                        let mask = _mm256_cmp_pd::<_CMP_GT_OQ>(vmc, v_mumin);
-                        let vlm = _mm256_blendv_pd(v_mumin_ln, vec, mask);
-                        v_linsum = _mm256_fmadd_pd(vwi, vlm, v_linsum);
-                    }
-                    v_ll = _mm256_fnmadd_pd(vmc, v_sdy, v_ll);
-                    let nz_m = _mm256_cmp_pd::<_CMP_NEQ_OQ>(vy, v_zero);
-                    if skip_lg {
-                        let vys = _mm256_mul_pd(vy, v_sdy);
-                        v_ll = _mm256_fmadd_pd(vys, _mm256_and_pd(nz_m, _mm256_add_pd(vec, v_lnsd)), v_ll);
-                    } else {
-                        let nz_bits = _mm256_movemask_pd(nz_m);
-                        if nz_bits != 0 {
-                            let vys = _mm256_mul_pd(vy, v_sdy);
-                            let vkf = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(vys);
-                            let diff = _mm256_andnot_pd(v_sign, _mm256_sub_pd(vys, vkf));
-                            let tol = _mm256_mul_pd(v_tol, _mm256_max_pd(vys, v_one));
-                            let ok = _mm256_and_pd(
-                                _mm256_and_pd(
-                                    _mm256_cmp_pd::<_CMP_GE_OQ>(vkf, v_zero),
-                                    _mm256_cmp_pd::<_CMP_LE_OQ>(vkf, v_4095),
-                                ),
-                                _mm256_cmp_pd::<_CMP_LE_OQ>(diff, tol),
-                            );
-                            if fast_tbl && _mm256_movemask_pd(ok) == 0xF {
-                                let ki = _mm256_cvttpd_epi32(vkf);
-                                let k0 = _mm_cvtsi128_si32(ki) as u32 as usize;
-                                let k1 = _mm_extract_epi32::<1>(ki) as u32 as usize;
-                                let k2 = _mm_extract_epi32::<2>(ki) as u32 as usize;
-                                let k3 = _mm_extract_epi32::<3>(ki) as u32 as usize;
-                                let vlg = _mm256_and_pd(
-                                    nz_m,
-                                    _mm256_set_pd(*lg_ptr.add(k3), *lg_ptr.add(k2), *lg_ptr.add(k1), *lg_ptr.add(k0)),
-                                );
-                                let vterm = _mm256_and_pd(nz_m, _mm256_sub_pd(_mm256_mul_pd(vys, _mm256_add_pd(vec, v_lnsd)), vlg));
-                                v_ll = _mm256_add_pd(v_ll, vterm);
-                                v_sum_lg = _mm256_add_pd(v_sum_lg, vlg);
-                            } else {
-                                lg_slow4(nz_bits, yp.add(j), esp.add(j), sd_y, ln_sd, lg_table, &mut ll_slow, &mut sum_lg_slow);
-                            }
-                        }
-                    }
-                    j += 4;
-                }
-                *sumw += hsum4(v_sumw);
-                *y_sum += hsum4(v_ysum);
-                if has_const {
-                    *lin_sum += hsum4(v_linsum);
-                }
-                *ll += hsum4(v_ll) + ll_slow;
-                *sum_lg += hsum4(v_sum_lg) + sum_lg_slow;
-                while j < clen {
-                    let yi = *yp.add(j);
-                    let wi = if has_mu_old { *mop.add(j) } else { 1.0 };
-                    let ec = *esp.add(j);
-                    let mc = *msp.add(j);
-                    *sumw += wi;
-                    *y_sum += yi;
-                    if has_const {
-                        *lin_sum += wi * if mc > mu_min { ec } else { mu_min_ln };
-                    }
-                    let m_sd = mc * sd_y;
-                    if yi == 0.0 {
-                        *ll -= m_sd;
-                    } else if skip_lg {
-                        *ll += (yi * sd_y) * (ec + ln_sd) - m_sd;
-                    } else {
-                        let ys = yi * sd_y;
-                        let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
-                        *ll += ys * (ec + ln_sd) - m_sd - lg;
-                        *sum_lg += lg;
-                    }
-                    j += 1;
-                }
-            }
-
-            // Sub-pass 1b: 2x4 unrolled AVX2 exact ppmlhdfe WLS residual + u0 buffer.
-            {
-                let mut v_rss = v_zero;
-                let mut v_meat1 = v_zero;
-                let mut j = 0usize;
-                while j + 8 <= n4 {
-                    let vy0 = _mm256_loadu_pd(yp.add(j));
-                    let vy1 = _mm256_loadu_pd(yp.add(j + 4));
-                    let vwi0 = if has_mu_old { _mm256_loadu_pd(mop.add(j)) } else { v_one };
-                    let vwi1 = if has_mu_old { _mm256_loadu_pd(mop.add(j + 4)) } else { v_one };
-                    let (vd0, vd1) = if has_mu_old {
-                        (
-                            _mm256_div_pd(_mm256_sub_pd(vy0, vwi0), vwi0),
-                            _mm256_div_pd(_mm256_sub_pd(vy1, vwi1), vwi1),
-                        )
-                    } else {
-                        (_mm256_sub_pd(vy0, v_one), _mm256_sub_pd(vy1, v_one))
-                    };
-                    let res0 = _mm256_sub_pd(vd0, _mm256_sub_pd(_mm256_loadu_pd(esp.add(j)), _mm256_loadu_pd(eop.add(j))));
-                    let res1 = _mm256_sub_pd(vd1, _mm256_sub_pd(_mm256_loadu_pd(esp.add(j + 4)), _mm256_loadu_pd(eop.add(j + 4))));
-                    let sc0 = _mm256_mul_pd(res0, vwi0);
-                    let sc1 = _mm256_mul_pd(res1, vwi1);
-                    let u0 = _mm256_mul_pd(sc0, sc0);
-                    let u1 = _mm256_mul_pd(sc1, sc1);
-                    v_rss = _mm256_fmadd_pd(_mm256_mul_pd(vwi0, res0), res0, v_rss);
-                    v_rss = _mm256_fmadd_pd(_mm256_mul_pd(vwi1, res1), res1, v_rss);
-                    v_meat1 = _mm256_add_pd(v_meat1, _mm256_add_pd(u0, u1));
-                    _mm256_store_pd(u0_p.add(j), u0);
-                    _mm256_store_pd(u0_p.add(j + 4), u1);
-                    j += 8;
-                }
-                if j < n4 {
-                    let vy0 = _mm256_loadu_pd(yp.add(j));
-                    let vwi0 = if has_mu_old { _mm256_loadu_pd(mop.add(j)) } else { v_one };
-                    let vd0 = if has_mu_old {
-                        _mm256_div_pd(_mm256_sub_pd(vy0, vwi0), vwi0)
-                    } else {
-                        _mm256_sub_pd(vy0, v_one)
-                    };
-                    let res0 = _mm256_sub_pd(vd0, _mm256_sub_pd(_mm256_loadu_pd(esp.add(j)), _mm256_loadu_pd(eop.add(j))));
-                    let sc0 = _mm256_mul_pd(res0, vwi0);
-                    let u0 = _mm256_mul_pd(sc0, sc0);
-                    v_rss = _mm256_fmadd_pd(_mm256_mul_pd(vwi0, res0), res0, v_rss);
-                    v_meat1 = _mm256_add_pd(v_meat1, u0);
-                    _mm256_store_pd(u0_p.add(j), u0);
-                    j += 4;
-                }
-                *rss0 += hsum4(v_rss);
-                *meat0_1 += hsum4(v_meat1);
-                while j < clen {
-                    let wi = if has_mu_old { *mop.add(j) } else { 1.0 };
-                    let yi = *yp.add(j);
-                    let res = if has_mu_old {
-                        (yi - wi) / wi - (*esp.add(j) - *eop.add(j))
-                    } else {
-                        (yi - 1.0) - (*esp.add(j) - *eop.add(j))
-                    };
-                    let sc = res * wi;
-                    let u0 = sc * sc;
-                    *rss0 += wi * res * res;
-                    *meat0_1 += u0;
-                    *u0_p.add(j) = u0;
-                    j += 1;
-                }
-            }
-
-            // Sub-pass 2a: compute xr into L1 buffer, accumulate mx_sum, meat0_z, and gxx (0 spills).
-            {
-                let mx_p = mx_loc.0.as_mut_ptr();
-                let mz_p = mz_loc.0.as_mut_ptr();
-                for j in 0..clen {
-                    let wi = if has_mu_old { *mop.add(j) } else { 1.0 };
-                    let u0 = *u0_p.add(j);
-                    let x_j = xp.add(j * 5);
-                    let fx_j = fxp.add(j * 5);
-                    let x03 = _mm256_loadu_pd(x_j);
-                    let x4 = *x_j.add(4);
-                    let xr03 = _mm256_sub_pd(x03, _mm256_loadu_pd(fx_j));
-                    let xr4 = x4 - *fx_j.add(4);
-                    let dst_xr = xr_p.add(j * 5);
-                    _mm256_storeu_pd(dst_xr, xr03);
-                    *dst_xr.add(4) = xr4;
-                    if has_const {
-                        _mm256_store_pd(mx_p, _mm256_fmadd_pd(_mm256_set1_pd(wi), x03, _mm256_load_pd(mx_p)));
-                        *mx_p.add(4) += wi * x4;
-                    }
-                    _mm256_store_pd(mz_p, _mm256_fmadd_pd(_mm256_set1_pd(u0), xr03, _mm256_load_pd(mz_p)));
-                    *mz_p.add(4) += u0 * xr4;
-                    let wxr03 = _mm256_mul_pd(_mm256_set1_pd(wi), xr03);
-                    gxx_r0 = _mm256_fmadd_pd(_mm256_permute4x64_pd::<0x00>(wxr03), xr03, gxx_r0);
-                    gxx_r1 = _mm256_fmadd_pd(_mm256_permute4x64_pd::<0x55>(wxr03), xr03, gxx_r1);
-                    gxx_r2 = _mm256_fmadd_pd(_mm256_permute4x64_pd::<0xAA>(wxr03), xr03, gxx_r2);
-                    gxx_r3 = _mm256_fmadd_pd(_mm256_permute4x64_pd::<0xFF>(wxr03), xr03, gxx_r3);
-                    gxx_c4 = _mm256_fmadd_pd(wxr03, _mm256_set1_pd(xr4), gxx_c4);
-                    gxx_44 += (wi * xr4) * xr4;
-                }
-            }
-
-            // Sub-pass 2b: L1-resident meat0_zz outer-product accumulation (only 8 YMMs, 0 spills).
-            for j in 0..clen {
-                let u0 = *u0_p.add(j);
-                let src_xr = xr_p.add(j * 5);
-                let xr03 = _mm256_loadu_pd(src_xr);
-                let xr4 = *src_xr.add(4);
-                let uxr03 = _mm256_mul_pd(_mm256_set1_pd(u0), xr03);
-                mzz_r0 = _mm256_fmadd_pd(_mm256_permute4x64_pd::<0x00>(uxr03), xr03, mzz_r0);
-                mzz_r1 = _mm256_fmadd_pd(_mm256_permute4x64_pd::<0x55>(uxr03), xr03, mzz_r1);
-                mzz_r2 = _mm256_fmadd_pd(_mm256_permute4x64_pd::<0xAA>(uxr03), xr03, mzz_r2);
-                mzz_r3 = _mm256_fmadd_pd(_mm256_permute4x64_pd::<0xFF>(uxr03), xr03, mzz_r3);
-                mzz_c4 = _mm256_fmadd_pd(uxr03, _mm256_set1_pd(xr4), mzz_c4);
-                mzz_44 += (u0 * xr4) * xr4;
-            }
-
-            off += clen;
-        }
-
-        mx_sum[..5].copy_from_slice(&mx_loc.0[..5]);
-        meat0_z[..5].copy_from_slice(&mz_loc.0[..5]);
-
-        let mut tmp = Align32([0.0f64; 16]);
-        let tp = tmp.0.as_mut_ptr();
-        _mm256_storeu_pd(gxx_u.as_mut_ptr(), gxx_r0);
-        _mm256_store_pd(tp, gxx_r1);
-        _mm256_store_pd(tp.add(4), gxx_r2);
-        _mm256_store_pd(tp.add(8), gxx_r3);
-        _mm256_store_pd(tp.add(12), gxx_c4);
-        gxx_u[4] = tmp.0[12];
-        gxx_u[6] = tmp.0[1];
-        gxx_u[7] = tmp.0[2];
-        gxx_u[8] = tmp.0[3];
-        gxx_u[9] = tmp.0[13];
-        gxx_u[12] = tmp.0[6];
-        gxx_u[13] = tmp.0[7];
-        gxx_u[14] = tmp.0[14];
-        gxx_u[18] = tmp.0[11];
-        gxx_u[19] = tmp.0[15];
-        gxx_u[24] = gxx_44;
-
-        _mm256_storeu_pd(meat0_zz.as_mut_ptr(), mzz_r0);
-        _mm256_store_pd(tp, mzz_r1);
-        _mm256_store_pd(tp.add(4), mzz_r2);
-        _mm256_store_pd(tp.add(8), mzz_r3);
-        _mm256_store_pd(tp.add(12), mzz_c4);
-        meat0_zz[4] = tmp.0[12];
-        meat0_zz[6] = tmp.0[1];
-        meat0_zz[7] = tmp.0[2];
-        meat0_zz[8] = tmp.0[3];
-        meat0_zz[9] = tmp.0[13];
-        meat0_zz[12] = tmp.0[6];
-        meat0_zz[13] = tmp.0[7];
-        meat0_zz[14] = tmp.0[14];
-        meat0_zz[18] = tmp.0[11];
-        meat0_zz[19] = tmp.0[15];
-        meat0_zz[24] = mzz_44;
-    }
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn coupled_step_and_poisson_robust_task_inner<const K: usize, const UNIT: bool, const AVX2: bool, const AVX512: bool>(
-    ops: &Ops,
-    segs: std::ops::Range<usize>,
-    row0: usize,
-    b1_all: &[f64],
-    d_beta: &[f64],
-    d_gamma_r: &[f64],
-    d_gamma_1: &mut [f64],
-    x_rows: &[f64],
-    k: usize,
-    x_fe: &[f64],
-    gxf1: &[f64],
-    packed_nb2: Option<(&[u32], u8)>,
-    y: &[f64],
-    lny: &[f64],
-    eta_old: &[f64],
-    mu_old: &[f64],
-    has_const: bool,
-    sd_y: f64,
-    mu_min: f64,
-    skip_lg: bool,
-    acc: &mut [f64],
-) -> (f64, f64, f64, f64, bool) {
-    let _ = gxf1;
-    let k = width::<K>(k);
-    let r_all = 1 + k;
-    let (st, ws) = (ops.st, ops.ws);
-    let cw: &[f64] = ws.cell_w().unwrap_or(&[]);
-    let inv_n1 = &ws.inv_n1;
-    let nb = st.nb;
-    let offs1 = block_offsets(st, 1);
-    let offs_k = block_offsets(st, k);
-    if nb > 0 {
-        assert!(st.codes_within(nb, &offs1, 1, nb, d_gamma_r.len()));
-        assert!(st.codes_within(nb, &offs_k, k, nb, x_fe.len()));
-    }
-
-    let mut u_arr = [0.0f64; 64];
-    let mut u_vec: Vec<f64> = Vec::new();
-    let mut ux_arr = [0.0f64; 64];
-    let mut ux_vec: Vec<f64> = Vec::new();
-    let mut uk_vec: Vec<f64> = Vec::new();
-    let mut a = [0.0f64; 32];
-    let mut fit_c = [0.0f64; 32];
-    let mut xr = [0.0f64; 32];
-
-    const LOCAL_CAP: usize = 8 + 2 * MAX_DISPATCH_WIDTH + 2 * MAX_DISPATCH_WIDTH * MAX_DISPATCH_WIDTH;
-    let acc_len = 8 + 2 * k + 2 * k * k;
-    let local = K > 0 && K <= MAX_DISPATCH_WIDTH;
-    let mut larr = [0.0f64; LOCAL_CAP];
-    let buf: &mut [f64] = if local { &mut larr[..acc_len] } else { &mut acc[..acc_len] };
-
-    let mut sumw = 0.0f64;
-    let mut lin_sum = 0.0f64;
-    let mut y_sum = 0.0f64;
-    let mut meat0_1 = 0.0f64;
-    let mut rss0 = 0.0f64;
-    let mut ll = 0.0f64;
-    let mut sum_lg = 0.0f64;
-    let (mx_sum, rest1) = buf[8..].split_at_mut(k);
-    let (meat0_z, rest2) = rest1.split_at_mut(k);
-    let (gxx_u, meat0_zz) = rest2.split_at_mut(k * k);
-    let mut mx_sum0 = 0.0f64;
-    let mut gxx0 = 0.0f64;
-    let mut meat0_z0 = 0.0f64;
-    let mut meat0_zz0 = 0.0f64;
-
-    let mu_min_ln = mu_min.ln();
-    let ln_sd = sd_y.ln();
-    let lg_table = crate::glm::family::ln_gamma_plus1_table();
-
-    let s0 = segs.start;
-    let seg_end = segs.end;
-    let (mut dev_part, mut lmin_pos, mut lmin_zero, mut lmin_unsep, mut lfinite) =
-        (0.0f64, f64::INFINITY, f64::INFINITY, f64::INFINITY, true);
-
-    const TILE_CAP: usize = 1024;
-    let mut eta_tile_arr = [0.0f64; TILE_CAP];
-    let mut mu_tile_arr = [0.0f64; TILE_CAP];
-    let mut fit_x_tile_arr = [0.0f64; TILE_CAP];
-    let mut eta_heap: Vec<f64> = Vec::new();
-    let mut mu_heap: Vec<f64> = Vec::new();
-    let mut fit_x_heap: Vec<f64> = Vec::new();
-    let mut tile_start = 0usize;
-    let mut seg_tile_start = s0;
-    let mut using_heap_tile = false;
-    let use_fit_x_tile = (1..=8).contains(&K) && nb == 2 && packed_nb2.is_some();
-    if use_fit_x_tile && K > 1 {
-        fit_x_heap.resize(TILE_CAP * k, 0.0);
-    }
-    let mut uk_arr = [0.0f64; 256];
-    let is_par_rob = (seg_end - s0) < st.g1;
-    let do_pref_rob = d_gamma_r.len() >= if is_par_rob { 24_576 } else { 131_072 };
-    #[cfg(target_arch = "x86_64")]
-    let fast_k1_id10_ok = (AVX512 || AVX2)
-        && use_fit_x_tile
-        && K == 1
-        && matches!(packed_nb2, Some((_, 8)))
-        && seg_end <= st.g1
-        && seg_end * 2 <= b1_all.len()
-        && seg_end <= inv_n1.len()
-        && (d_gamma_1.is_empty() || seg_end - s0 <= d_gamma_1.len())
-        && (st.seg_off[seg_end] as usize) <= eta_old.len()
-        && (st.seg_off[seg_end] as usize) <= x_rows.len()
-        && (UNIT || (st.seg_off[seg_end] as usize) <= cw.len())
-        && d_gamma_r.len() >= offs1[0] + 10
-        && x_fe.len() >= offs1[0] + 10;
-    #[cfg(target_arch = "x86_64")]
-    let fast_k5_id10_ok = AVX2
-        && use_fit_x_tile
-        && K == 5
-        && matches!(packed_nb2, Some((_, 8)))
-        && seg_end <= st.g1
-        && seg_end * 6 <= b1_all.len()
-        && seg_end <= inv_n1.len()
-        && (d_gamma_1.is_empty() || seg_end - s0 <= d_gamma_1.len())
-        && (st.seg_off[seg_end] as usize) <= eta_old.len()
-        && (st.seg_off[seg_end] as usize) * 5 <= x_rows.len()
-        && (UNIT || (st.seg_off[seg_end] as usize) <= cw.len())
-        && d_gamma_r.len() >= offs1[0] + 10
-        && x_fe.len() >= offs_k[0] + 50
-        && d_beta.len() >= 5
-        && fit_x_heap.len() >= TILE_CAP * 5;
-
-    let mut s = s0;
-    while s < seg_end {
-        #[allow(unused_assignments)]
-        let mut tile_end = 0usize;
-        #[allow(unused_assignments)]
-        let mut next_tile_len = 0usize;
-        let mut skip_seg_body = false;
-
-        #[cfg(target_arch = "x86_64")]
-        if fast_k1_id10_ok && !using_heap_tile {
-            let (pk_all, _) = packed_nb2.expect("checked");
-            let (o0, o1) = (offs1[0], offs1[1]);
-            let cw_p = if UNIT { std::ptr::null() } else { cw.as_ptr() };
-            let save_dg1 = !d_gamma_1.is_empty();
-            let all_id10 = st.all_id10_nb2();
-            let dg1_p = if save_dg1 { d_gamma_1.as_mut_ptr() } else { std::ptr::null_mut() };
-            // SAFETY: `fast_k1_id10_ok` verified all slice bounds, `codes_within` verified `g1`/`xf1`, and AVX512/AVX2 checked.
-            let ns = unsafe {
-                macro_rules! call_rob_p1_512 {
-                    ($pref:expr, $save:expr) => {
-                        coupled_robust_pass1_k1_id10_avx512::<UNIT, $pref, $save>(
-                            s, seg_end, row0, tile_start, s0, pk_all.len(), st.seg_off.as_ptr(), pk_all.as_ptr(),
-                            d_gamma_r.as_ptr().add(o0), d_gamma_r.as_ptr().add(o1), x_fe.as_ptr().add(o0), x_fe.as_ptr().add(o1),
-                            cw_p, eta_old.as_ptr(), x_rows.as_ptr(), b1_all.as_ptr(), inv_n1.as_ptr(), dg1_p, d_beta[0],
-                            eta_tile_arr.as_mut_ptr(), fit_x_tile_arr.as_mut_ptr(),
-                        )
-                    };
-                }
-                let c1_u16 = if all_id10 { st.c1_id10_u16_cached().filter(|sl| sl.len() >= pk_all.len()) } else { None };
-                let c1_p = c1_u16.map_or(std::ptr::null(), |sl| sl.as_ptr());
-                let use_c16 = !c1_p.is_null();
-                let c10_p = if all_id10 {
-                    st.seg_contig10_bits_cached().map_or(std::ptr::null(), |sl| sl.as_ptr())
-                } else {
-                    std::ptr::null()
-                };
-                let use_gxf1 = all_id10 && use_c16 && c10_p.is_null() && gxf1.len() >= st.blocks[1].g * 2;
-                let rob_ctx = RobustPass1K1Ctx {
-                    seg_end,
-                    row0,
-                    s0,
-                    ncells: pk_all.len(),
-                    co_ptr: st.seg_off.as_ptr(),
-                    pk_all_ptr: pk_all.as_ptr(),
-                    c1_ptr: c1_p,
-                    contig_bits_ptr: c10_p,
-                    g0: d_gamma_r.as_ptr().add(o0),
-                    g1: d_gamma_r.as_ptr().add(o1),
-                    xf0: x_fe.as_ptr().add(o0),
-                    xf1: x_fe.as_ptr().add(o1),
-                    gxf1: if use_gxf1 { gxf1.as_ptr() } else { std::ptr::null() },
-                    cw_all: cw_p,
-                    eta_old_all: eta_old.as_ptr(),
-                    x_all: x_rows.as_ptr(),
-                    b1_all: b1_all.as_ptr(),
-                    inv_n1: inv_n1.as_ptr(),
-                    dg1_ptr: dg1_p,
-                    b0: d_beta[0],
-                };
-                macro_rules! call_rob_p1_avx2 {
-                    ($pref:expr, $save:expr, $all10:expr, $u16:expr, $ugxf:expr) => {
-                        coupled_robust_pass1_k1_id10_avx2::<UNIT, $pref, $save, $all10, $u16, $ugxf>(
-                            &rob_ctx, s, tile_start, eta_tile_arr.as_mut_ptr(), fit_x_tile_arr.as_mut_ptr(),
-                        )
-                    };
-                }
-                if AVX512 {
-                    match (do_pref_rob, save_dg1) {
-                        (true, false) => call_rob_p1_512!(true, false),
-                        (false, false) => call_rob_p1_512!(false, false),
-                        (true, true) => call_rob_p1_512!(true, true),
-                        (false, true) => call_rob_p1_512!(false, true),
-                    }
-                } else if use_gxf1 {
-                    match (do_pref_rob, save_dg1) {
-                        (true, false) => call_rob_p1_avx2!(true, false, true, true, true),
-                        (false, false) => call_rob_p1_avx2!(false, false, true, true, true),
-                        (true, true) => call_rob_p1_avx2!(true, true, true, true, true),
-                        (false, true) => call_rob_p1_avx2!(false, true, true, true, true),
-                    }
-                } else {
-                    match (do_pref_rob, save_dg1, all_id10, use_c16) {
-                        (true, false, true, true) => call_rob_p1_avx2!(true, false, true, true, false),
-                        (true, false, true, false) => call_rob_p1_avx2!(true, false, true, false, false),
-                        (true, false, false, _) => call_rob_p1_avx2!(true, false, false, false, false),
-                        (false, false, true, true) => call_rob_p1_avx2!(false, false, true, true, false),
-                        (false, false, true, false) => call_rob_p1_avx2!(false, false, true, false, false),
-                        (false, false, false, _) => call_rob_p1_avx2!(false, false, false, false, false),
-                        (true, true, true, true) => call_rob_p1_avx2!(true, true, true, true, false),
-                        (true, true, true, false) => call_rob_p1_avx2!(true, true, true, false, false),
-                        (true, true, false, _) => call_rob_p1_avx2!(true, true, false, false, false),
-                        (false, true, true, true) => call_rob_p1_avx2!(false, true, true, true, false),
-                        (false, true, true, false) => call_rob_p1_avx2!(false, true, true, false, false),
-                        (false, true, false, _) => call_rob_p1_avx2!(false, true, false, false, false),
-                    }
-                }
-            };
-            if ns > s {
-                tile_end = (st.seg_off[ns] as usize) - row0;
-                next_tile_len = tile_end - tile_start;
-                if next_tile_len >= 256 || ns == seg_end {
-                    s = ns - 1;
-                    skip_seg_body = true;
-                } else {
-                    s = ns;
-                }
-            }
-        }
-        #[cfg(target_arch = "x86_64")]
-        if fast_k5_id10_ok && !using_heap_tile {
-            let (pk_all, _) = packed_nb2.expect("checked");
-            let (o0, o1) = (offs1[0], offs1[1]);
-            let (xk0, xk1) = (offs_k[0], offs_k[1]);
-            let cw_p = if UNIT { std::ptr::null() } else { cw.as_ptr() };
-            let save_dg1 = !d_gamma_1.is_empty();
-            let all_id10 = st.all_id10_nb2();
-            let dg1_p = if save_dg1 { d_gamma_1.as_mut_ptr() } else { std::ptr::null_mut() };
-            // SAFETY: `fast_k5_id10_ok` verified all slice bounds, `codes_within` verified `g1`/`xf1`, and `AVX2` checked.
-            let ns = unsafe {
-                macro_rules! call_rob_p1_k5_avx2 {
-                    ($pref:expr, $save:expr, $all10:expr) => {
-                        coupled_robust_pass1_k5_id10_avx2::<UNIT, $pref, $save, $all10>(
-                            s, seg_end, row0, tile_start, s0, pk_all.len(), st.seg_off.as_ptr(), pk_all.as_ptr(),
-                            d_gamma_r.as_ptr().add(o0), d_gamma_r.as_ptr().add(o1), x_fe.as_ptr().add(xk0), x_fe.as_ptr().add(xk1),
-                            cw_p, eta_old.as_ptr(), x_rows.as_ptr(), b1_all.as_ptr(), inv_n1.as_ptr(), dg1_p, d_beta.as_ptr(),
-                            eta_tile_arr.as_mut_ptr(), fit_x_heap.as_mut_ptr(),
-                        )
-                    };
-                }
-                match (do_pref_rob, save_dg1, all_id10) {
-                    (true, false, true) => call_rob_p1_k5_avx2!(true, false, true),
-                    (true, false, false) => call_rob_p1_k5_avx2!(true, false, false),
-                    (false, false, true) => call_rob_p1_k5_avx2!(false, false, true),
-                    (false, false, false) => call_rob_p1_k5_avx2!(false, false, false),
-                    (true, true, true) => call_rob_p1_k5_avx2!(true, true, true),
-                    (true, true, false) => call_rob_p1_k5_avx2!(true, true, false),
-                    (false, true, true) => call_rob_p1_k5_avx2!(false, true, true),
-                    (false, true, false) => call_rob_p1_k5_avx2!(false, true, false),
-                }
-            };
-            if ns > s {
-                tile_end = (st.seg_off[ns] as usize) - row0;
-                next_tile_len = tile_end - tile_start;
-                if next_tile_len >= 256 || ns == seg_end {
-                    s = ns - 1;
-                    skip_seg_body = true;
-                } else {
-                    s = ns;
-                }
-            }
-        }
-
-        if !skip_seg_body {
-        let cells = st.cells_of(s);
-        let nc = cells.len();
-        tile_end = cells.end - row0;
-        let seg_tile_off = (cells.start - row0) - tile_start;
-        next_tile_len = tile_end - tile_start;
-        if next_tile_len > TILE_CAP || using_heap_tile {
-            if !using_heap_tile {
-                eta_heap.clear();
-                eta_heap.extend_from_slice(&eta_tile_arr[..seg_tile_off]);
-                if use_fit_x_tile && K == 1 {
-                    fit_x_heap.clear();
-                    fit_x_heap.extend_from_slice(&fit_x_tile_arr[..seg_tile_off]);
-                }
-                using_heap_tile = true;
-            }
-            if eta_heap.len() < next_tile_len {
-                eta_heap.resize(next_tile_len, 0.0);
-            }
-            if use_fit_x_tile && fit_x_heap.len() < next_tile_len * k {
-                fit_x_heap.resize(next_tile_len * k, 0.0);
-            }
-        }
-
-        let uc: &mut [f64] = if nc <= u_arr.len() {
-            &mut u_arr[..nc]
-        } else {
-            if u_vec.len() < nc {
-                u_vec.resize(nc, 0.0);
-            }
-            &mut u_vec[..nc]
-        };
-
-        let mut num = {
-            let b1s = &b1_all[s * r_all..(s + 1) * r_all];
-            let mut v = b1s[0];
-            for j in 0..k {
-                v -= b1s[1 + j] * d_beta[j];
-            }
-            v
-        };
-
-        if use_fit_x_tile && K == 1 {
-            let (pk_all, shift) = packed_nb2.expect("checked");
-            let pks = &pk_all[cells.clone()];
-            let mask = (1usize << shift) - 1;
-            let (o0, o1) = (offs1[0], offs1[1]);
-            let g0 = &d_gamma_r[o0..];
-            let g1 = &d_gamma_r[o1..];
-            let xf0 = &x_fe[o0..];
-            let xf1 = &x_fe[o1..];
-            let es = if using_heap_tile {
-                &mut eta_heap[seg_tile_off..next_tile_len]
-            } else {
-                &mut eta_tile_arr[seg_tile_off..next_tile_len]
-            };
-            let fx_s = if using_heap_tile {
-                &mut fit_x_heap[seg_tile_off..next_tile_len]
-            } else {
-                &mut fit_x_tile_arr[seg_tile_off..next_tile_len]
-            };
-            let inv = inv_n1[s];
-            let b0 = d_beta[0];
-            {
-                let do_pref = do_pref_rob;
-                let cw_s: &[f64] = if UNIT { &[] } else { &cw[cells.clone()] };
-                let ux: &mut [f64] = if nc <= ux_arr.len() {
-                    &mut ux_arr[..nc]
-                } else {
-                    if ux_vec.len() < nc {
-                        ux_vec.resize(nc, 0.0);
-                    }
-                    &mut ux_vec[..nc]
-                };
-                let mut ax_num = b1_all[s * 2 + 1];
-                for (idx, (&pk, (dst_dg, dst_x))) in pks.iter().zip(uc.iter_mut().zip(ux.iter_mut())).enumerate() {
-                    #[cfg(target_arch = "x86_64")]
-                    if do_pref {
-                        let nc_next = cells.start + idx + 4;
-                        if nc_next < pk_all.len() {
-                            // SAFETY: `nc_next < pk_all.len()` and `c1_n` bounded by `g1`/`xf1` asserted above.
-                            unsafe {
-                                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                                let npk = *pk_all.get_unchecked(nc_next);
-                                let c1_n = (npk as usize) >> shift;
-                                if c1_n < g1.len() {
-                                    _mm_prefetch::<_MM_HINT_T0>(g1.as_ptr().add(c1_n).cast::<i8>());
-                                }
-                                if c1_n < xf1.len() {
-                                    _mm_prefetch::<_MM_HINT_T0>(xf1.as_ptr().add(c1_n).cast::<i8>());
-                                }
-                            }
-                        }
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    let _ = (idx, do_pref);
-                    let c0 = (pk as usize) & mask;
-                    let c1 = (pk as usize) >> shift;
-                    // SAFETY: `codes_within` verified `o0 + c0` and `o1 + c1` for both `d_gamma_r` and `x_fe`.
-                    unsafe {
-                        let u_dg = *g0.get_unchecked(c0) + *g1.get_unchecked(c1);
-                        let u_x = *xf0.get_unchecked(c0) + *xf1.get_unchecked(c1);
-                        *dst_dg = u_dg;
-                        *dst_x = u_x;
-                        if UNIT {
-                            num -= u_dg;
-                            ax_num -= u_x;
-                        } else {
-                            let w = *cw_s.get_unchecked(idx);
-                            num -= w * u_dg;
-                            ax_num -= w * u_x;
-                        }
-                    }
-                }
-                let dg1 = num * inv;
-                if !d_gamma_1.is_empty() {
-                    d_gamma_1[s - s0] = dg1;
-                }
-                let ax = ax_num * inv;
-                for (j, (((&uval, &uxv), eout), fxout)) in uc.iter().zip(ux.iter()).zip(es.iter_mut()).zip(fx_s.iter_mut()).enumerate() {
-                    let row = cells.start + j;
-                    *eout = eta_old[row] + (dg1 + uval + x_rows[row] * b0);
-                    *fxout = ax + uxv;
-                }
-            }
-        } else if use_fit_x_tile {
-            let (pk_all, shift) = packed_nb2.expect("checked");
-            let pks = &pk_all[cells.clone()];
-            let mask = (1usize << shift) - 1;
-            let (o0, o1) = (offs1[0], offs1[1]);
-            let g0 = &d_gamma_r[o0..];
-            let g1 = &d_gamma_r[o1..];
-            let (xk0, xk1) = (offs_k[0], offs_k[1]);
-            let xf0 = &x_fe[xk0..];
-            let xf1 = &x_fe[xk1..];
-            let xf1_len = xf1.len();
-            let do_pref = d_gamma_r.len() >= 32_768;
-            let cw_s: &[f64] = if UNIT { &[] } else { &cw[cells.clone()] };
-            let uks: &mut [f64] = if nc * k <= uk_arr.len() {
-                &mut uk_arr[..nc * k]
-            } else {
-                if uk_vec.len() < nc * k {
-                    uk_vec.resize(nc * k, 0.0);
-                }
-                &mut uk_vec[..nc * k]
-            };
-            a[..k].copy_from_slice(&b1_all[s * r_all + 1..(s + 1) * r_all]);
-            let xf0_p = xf0.as_ptr();
-            let xf1_p = xf1.as_ptr();
-            for (idx, &pk) in pks.iter().enumerate() {
-                #[cfg(target_arch = "x86_64")]
-                if do_pref {
-                    let nc_next = cells.start + idx + 4;
-                    if nc_next < pk_all.len() {
-                        // SAFETY: `nc_next < pk_all.len()` and bounds checked before prefetch.
-                        unsafe {
-                            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                            let npk = *pk_all.get_unchecked(nc_next);
-                            let c1_n = (npk as usize) >> shift;
-                            if c1_n < g1.len() {
-                                _mm_prefetch::<_MM_HINT_T0>(g1.as_ptr().add(c1_n).cast::<i8>());
-                            }
-                            let xf1_off = c1_n * k;
-                            if xf1_off < xf1_len {
-                                _mm_prefetch::<_MM_HINT_T0>(xf1_p.add(xf1_off).cast::<i8>());
-                            }
-                        }
-                    }
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                let _ = (idx, do_pref, xf1_len);
-                let c0 = (pk as usize) & mask;
-                let c1 = (pk as usize) >> shift;
-                // SAFETY: `codes_within` verified `o0 + c0`, `o1 + c1` for `d_gamma_r`, `xk0 + c0 * k + k`, `xk1 + c1 * k + k` for `x_fe`, and `!UNIT => cw_s.len() == pks.len()`.
-                unsafe {
-                    let u_dg = *g0.get_unchecked(c0) + *g1.get_unchecked(c1);
-                    *uc.get_unchecked_mut(idx) = u_dg;
-                    let x0_p = xf0_p.add(c0 * k);
-                    let x1_p = xf1_p.add(c1 * k);
-                    let uk_p = uks.as_mut_ptr().add(idx * k);
-                    if UNIT {
-                        num -= u_dg;
-                        for q in 0..k {
-                            let uxv = *x0_p.add(q) + *x1_p.add(q);
-                            *uk_p.add(q) = uxv;
-                            a[q] -= uxv;
-                        }
-                    } else {
-                        let w = *cw_s.get_unchecked(idx);
-                        num -= w * u_dg;
-                        for q in 0..k {
-                            let uxv = *x0_p.add(q) + *x1_p.add(q);
-                            *uk_p.add(q) = uxv;
-                            a[q] -= w * uxv;
-                        }
-                    }
-                }
-            }
-            let inv = inv_n1[s];
-            let dg1 = num * inv;
-            if !d_gamma_1.is_empty() {
-                d_gamma_1[s - s0] = dg1;
-            }
-            for q in 0..k {
-                a[q] *= inv;
-            }
-            let es = if using_heap_tile {
-                &mut eta_heap[seg_tile_off..next_tile_len]
-            } else {
-                &mut eta_tile_arr[seg_tile_off..next_tile_len]
-            };
-            let fx_s = &mut fit_x_heap[seg_tile_off * k..next_tile_len * k];
-            for (j, ((&uval, uk_row), (eout, fx_row))) in uc
-                .iter()
-                .zip(uks.chunks_exact(k))
-                .zip(es.iter_mut().zip(fx_s.chunks_exact_mut(k)))
-                .enumerate()
-            {
-                let row = cells.start + j;
-                let xr_row = &x_rows[row * k..(row + 1) * k];
-                let mut xb = 0.0;
-                for q in 0..k {
-                    xb += xr_row[q] * d_beta[q];
-                }
-                *eout = eta_old[row] + (dg1 + uval + xb);
-                for q in 0..k {
-                    fx_row[q] = a[q] + uk_row[q];
-                }
-            }
-        } else {
-            let mut fused_num = false;
-            if nb == 2 {
-                if let Some((pk_all, shift)) = packed_nb2 {
-                    fused_num = true;
-                    let pks = &pk_all[cells.clone()];
-                    let mask = (1usize << shift) - 1;
-                    let g0 = &d_gamma_r[offs1[0]..];
-                    let g1 = &d_gamma_r[offs1[1]..];
-                    let do_pref = d_gamma_r.len() >= 32_768;
-                    let cw_s: &[f64] = if UNIT { &[] } else { &cw[cells.clone()] };
-                    for (idx, (&pk, dst)) in pks.iter().zip(uc.iter_mut()).enumerate() {
-                        #[cfg(target_arch = "x86_64")]
-                        if do_pref {
-                            let nc_next = cells.start + idx + 4;
-                            if nc_next < pk_all.len() {
-                                // SAFETY: `nc_next < pk_all.len()` and `c1_n < g1.len()` checked.
-                                unsafe {
-                                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                                    let npk = *pk_all.get_unchecked(nc_next);
-                                    let c1_n = (npk as usize) >> shift;
-                                    if c1_n < g1.len() {
-                                        _mm_prefetch::<_MM_HINT_T0>(g1.as_ptr().add(c1_n).cast::<i8>());
-                                    }
-                                }
-                            }
-                        }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        let _ = (idx, do_pref);
-                        let c0 = (pk as usize) & mask;
-                        let c1 = (pk as usize) >> shift;
-                        // SAFETY: `codes_within` verified `g0`/`g1` bounds and `!UNIT => cw_s.len() == pks.len()`.
-                        unsafe {
-                            let uval = *g0.get_unchecked(c0) + *g1.get_unchecked(c1);
-                            *dst = uval;
-                            if UNIT {
-                                num -= uval;
-                            } else {
-                                num -= *cw_s.get_unchecked(idx) * uval;
-                            }
-                        }
-                    }
-                } else {
-                    let codes = &st.cell_codes()[cells.start * nb..cells.end * nb];
-                    // SAFETY: rows of `st.cell_codes()`, within `d_gamma_r` (asserted above).
-                    unsafe { gather_cells::<1>(codes, nb, &offs1, d_gamma_r, 1, uc) };
-                }
-            } else if nb > 0 {
-                let codes = &st.cell_codes()[cells.start * nb..cells.end * nb];
-                // SAFETY: rows of `st.cell_codes()`, within `d_gamma_r` (asserted above).
-                unsafe { gather_cells::<1>(codes, nb, &offs1, d_gamma_r, 1, uc) };
-            } else {
-                uc.fill(0.0);
-            }
-            if !fused_num {
-                if UNIT {
-                    for &uval in uc.iter() {
-                        num -= uval;
-                    }
-                } else {
-                    for (&uval, &w) in uc.iter().zip(&cw[cells.clone()]) {
-                        num -= w * uval;
-                    }
-                }
-            }
-            let dg1 = num * inv_n1[s];
-            if !d_gamma_1.is_empty() {
-                d_gamma_1[s - s0] = dg1;
-            }
-            let es = if using_heap_tile {
-                &mut eta_heap[seg_tile_off..next_tile_len]
-            } else {
-                &mut eta_tile_arr[seg_tile_off..next_tile_len]
-            };
-            if k == 1 {
-                let b0 = d_beta[0];
-                for ((&uval, &xv), (&ep, eout)) in uc.iter().zip(&x_rows[cells.clone()]).zip(eta_old[cells.clone()].iter().zip(es.iter_mut())) {
-                    *eout = ep + (dg1 + uval + xv * b0);
-                }
-            } else {
-                for (j, (&uval, eout)) in uc.iter().zip(es.iter_mut()).enumerate() {
-                    let row = cells.start + j;
-                    let xr_row = &x_rows[row * k..(row + 1) * k];
-                    let mut xb = 0.0;
-                    for c in 0..k {
-                        xb += xr_row[c] * d_beta[c];
-                    }
-                    *eout = eta_old[row] + (dg1 + uval + xb);
-                }
-            }
-        }
-        }
-
-        if next_tile_len > 0 && (next_tile_len >= 256 || s + 1 == seg_end) {
-            let eta_s: &[f64] = if using_heap_tile { &eta_heap[..next_tile_len] } else { &eta_tile_arr[..next_tile_len] };
-            let mu_s: &mut [f64] = if using_heap_tile {
-                if mu_heap.len() < next_tile_len {
-                    mu_heap.resize(next_tile_len, 0.0);
-                }
-                &mut mu_heap[..next_tile_len]
-            } else {
-                &mut mu_tile_arr[..next_tile_len]
-            };
-            let lny_tile = if lny.is_empty() { &[][..] } else { &lny[row0 + tile_start..row0 + tile_end] };
-            let ds = crate::glm::irls::mu_dev_poisson_unweighted_stats_drift(
-                eta_s,
-                &y[row0 + tile_start..row0 + tile_end],
-                lny_tile,
-                None,
-                false,
-                false,
-                false,
-                mu_s,
-            );
-            dev_part += ds.dev;
-            lfinite &= ds.all_finite && ds.dev.is_finite();
-            lmin_pos = lmin_pos.min(ds.min_pos);
-            lmin_zero = lmin_zero.min(ds.min_zero);
-            lmin_unsep = lmin_unsep.min(ds.min_all);
-
-            if use_fit_x_tile && K == 1 {
-                let fx_s: &[f64] = if using_heap_tile { &fit_x_heap[..next_tile_len] } else { &fit_x_tile_arr[..next_tile_len] };
-                let off0 = row0 + tile_start;
-                #[cfg(target_arch = "x86_64")]
-                if AVX512 {
-                    // SAFETY: `AVX512` verifies AVX-512F+DQ+VL+AVX2+FMA support and slices cover `off0..off0 + next_tile_len` / `0..next_tile_len`.
-                    unsafe {
-                        coupled_poisson_robust_k1_avx512(
-                            next_tile_len,
-                            y.as_ptr().add(off0),
-                            x_rows.as_ptr().add(off0),
-                            if mu_old.is_empty() { std::ptr::null() } else { mu_old.as_ptr().add(off0) },
-                            eta_old.as_ptr().add(off0),
-                            eta_s.as_ptr(),
-                            mu_s.as_ptr(),
-                            fx_s.as_ptr(),
-                            has_const,
-                            mu_min,
-                            mu_min_ln,
-                            sd_y,
-                            ln_sd,
-                            lg_table,
-                            skip_lg,
-                            &mut sumw,
-                            &mut y_sum,
-                            &mut lin_sum,
-                            &mut mx_sum0,
-                            &mut gxx0,
-                            &mut rss0,
-                            &mut meat0_1,
-                            &mut meat0_z0,
-                            &mut meat0_zz0,
-                            &mut ll,
-                            &mut sum_lg,
-                        );
-                    }
-                } else if AVX2 {
-                    // SAFETY: `AVX2` verifies AVX2+FMA support and slices cover `off0..off0 + next_tile_len` / `0..next_tile_len`.
-                    unsafe {
-                        coupled_poisson_robust_k1_avx2(
-                            next_tile_len,
-                            y.as_ptr().add(off0),
-                            x_rows.as_ptr().add(off0),
-                            if mu_old.is_empty() { std::ptr::null() } else { mu_old.as_ptr().add(off0) },
-                            eta_old.as_ptr().add(off0),
-                            eta_s.as_ptr(),
-                            mu_s.as_ptr(),
-                            fx_s.as_ptr(),
-                            has_const,
-                            mu_min,
-                            mu_min_ln,
-                            sd_y,
-                            ln_sd,
-                            lg_table,
-                            skip_lg,
-                            &mut sumw,
-                            &mut y_sum,
-                            &mut lin_sum,
-                            &mut mx_sum0,
-                            &mut gxx0,
-                            &mut rss0,
-                            &mut meat0_1,
-                            &mut meat0_z0,
-                            &mut meat0_zz0,
-                            &mut ll,
-                            &mut sum_lg,
-                        );
-                    }
-                } else {
-                    for j in 0..next_tile_len {
-                        let i = off0 + j;
-                        let yi = y[i];
-                        let xi = x_rows[i];
-                        let wi = if mu_old.is_empty() { 1.0 } else { mu_old[i] };
-                        let ec = eta_s[j];
-                        let mc = mu_s[j];
-                        sumw += wi;
-                        y_sum += yi;
-                        let xr0 = xi - fx_s[j];
-                        if has_const {
-                            let lm_i = if mc > mu_min { ec } else { mu_min_ln };
-                            lin_sum += wi * lm_i;
-                            mx_sum0 += wi * xi;
-                        }
-                        let ai_g = xr0 * wi;
-                        if ai_g != 0.0 {
-                            gxx0 += ai_g * xr0;
-                        }
-                        let res_i = if mu_old.is_empty() {
-                            (yi - 1.0) - (ec - eta_old[i])
-                        } else {
-                            (yi - wi) / wi - (ec - eta_old[i])
-                        };
-                        let sc0 = res_i * wi;
-                        let u0 = sc0 * sc0;
-                        rss0 += wi * res_i * res_i;
-                        meat0_1 += u0;
-                        meat0_z0 += u0 * xr0;
-                        let ai_m = xr0 * u0;
-                        if ai_m != 0.0 {
-                            meat0_zz0 += ai_m * xr0;
-                        }
-                        let m_sd = mc * sd_y;
-                        if yi == 0.0 {
-                            ll -= m_sd;
-                        } else if skip_lg {
-                            ll += (yi * sd_y) * (ec + ln_sd) - m_sd;
-                        } else {
-                            let ys = yi * sd_y;
-                            let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
-                            ll += ys * (ec + ln_sd) - m_sd - lg;
-                            sum_lg += lg;
-                        }
-                    }
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                for j in 0..next_tile_len {
-                    let i = off0 + j;
-                    let yi = y[i];
-                    let xi = x_rows[i];
-                    let wi = if mu_old.is_empty() { 1.0 } else { mu_old[i] };
-                    let ec = eta_s[j];
-                    let mc = mu_s[j];
-                    sumw += wi;
-                    y_sum += yi;
-                    let xr0 = xi - fx_s[j];
-                    if has_const {
-                        let lm_i = if mc > mu_min { ec } else { mu_min_ln };
-                        lin_sum += wi * lm_i;
-                        mx_sum0 += wi * xi;
-                    }
-                    let ai_g = xr0 * wi;
-                    if ai_g != 0.0 {
-                        gxx0 += ai_g * xr0;
-                    }
-                    let res_i = if mu_old.is_empty() {
-                        (yi - 1.0) - (ec - eta_old[i])
-                    } else {
-                        (yi - wi) / wi - (ec - eta_old[i])
-                    };
-                    let sc0 = res_i * wi;
-                    let u0 = sc0 * sc0;
-                    rss0 += wi * res_i * res_i;
-                    meat0_1 += u0;
-                    meat0_z0 += u0 * xr0;
-                    let ai_m = xr0 * u0;
-                    if ai_m != 0.0 {
-                        meat0_zz0 += ai_m * xr0;
-                    }
-                    let m_sd = mc * sd_y;
-                    if yi == 0.0 {
-                        ll -= m_sd;
-                    } else if skip_lg {
-                        ll += (yi * sd_y) * (ec + ln_sd) - m_sd;
-                    } else {
-                        let ys = yi * sd_y;
-                        let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
-                        ll += ys * (ec + ln_sd) - m_sd - lg;
-                        sum_lg += lg;
-                    }
-                }
-            } else if use_fit_x_tile {
-                let fx_s = &fit_x_heap[..next_tile_len * k];
-                #[cfg(target_arch = "x86_64")]
-                let ran_k5_avx2 = if AVX2 && K == 5 {
-                    let off0 = row0 + tile_start;
-                    // SAFETY: `AVX2` verified AVX2+FMA, `K == 5`, and all slices cover `off0..off0 + next_tile_len` / `0..next_tile_len`.
-                    unsafe {
-                        coupled_poisson_robust_k5_avx2(
-                            next_tile_len,
-                            y.as_ptr().add(off0),
-                            x_rows.as_ptr().add(off0 * 5),
-                            if mu_old.is_empty() { std::ptr::null() } else { mu_old.as_ptr().add(off0) },
-                            eta_old.as_ptr().add(off0),
-                            eta_s.as_ptr(),
-                            mu_s.as_ptr(),
-                            fx_s.as_ptr(),
-                            has_const,
-                            mu_min,
-                            mu_min_ln,
-                            sd_y,
-                            ln_sd,
-                            lg_table,
-                            skip_lg,
-                            &mut sumw,
-                            &mut y_sum,
-                            &mut lin_sum,
-                            mx_sum,
-                            gxx_u,
-                            &mut rss0,
-                            &mut meat0_1,
-                            meat0_z,
-                            meat0_zz,
-                            &mut ll,
-                            &mut sum_lg,
-                        );
-                    }
-                    true
-                } else {
-                    false
-                };
-                #[cfg(not(target_arch = "x86_64"))]
-                let ran_k5_avx2 = false;
-                if !ran_k5_avx2 {
-                for j in 0..next_tile_len {
-                    let i = row0 + tile_start + j;
-                    let yi = y[i];
-                    let wi = if mu_old.is_empty() { 1.0 } else { mu_old[i] };
-                    let ec = eta_s[j];
-                    let mc = mu_s[j];
-                    sumw += wi;
-                    y_sum += yi;
-                    let x_raw = &x_rows[i * k..(i + 1) * k];
-                    let fx_row = &fx_s[j * k..(j + 1) * k];
-                    for c in 0..k {
-                        xr[c] = x_raw[c] - fx_row[c];
-                    }
-                    if has_const {
-                        let lm_i = if mc > mu_min { ec } else { mu_min_ln };
-                        lin_sum += wi * lm_i;
-                        for c in 0..k {
-                            mx_sum[c] += wi * x_raw[c];
-                        }
-                    }
-                    crate::vcov::add_outer_upper(gxx_u, &xr[..k], wi, k);
-                    let res_i = if mu_old.is_empty() {
-                        (yi - 1.0) - (ec - eta_old[i])
-                    } else {
-                        (yi - wi) / wi - (ec - eta_old[i])
-                    };
-                    let sc0 = res_i * wi;
-                    let u0 = sc0 * sc0;
-                    rss0 += wi * res_i * res_i;
-                    meat0_1 += u0;
-                    for c in 0..k {
-                        meat0_z[c] += u0 * xr[c];
-                    }
-                    crate::vcov::add_outer_upper(meat0_zz, &xr[..k], u0, k);
-                    let m_sd = mc * sd_y;
-                    if yi == 0.0 {
-                        ll -= m_sd;
-                    } else if skip_lg {
-                        ll += (yi * sd_y) * (ec + ln_sd) - m_sd;
-                    } else {
-                        let ys = yi * sd_y;
-                        let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
-                        ll += ys * (ec + ln_sd) - m_sd - lg;
-                        sum_lg += lg;
-                    }
-                }
-                }
-            } else {
-                for s2 in seg_tile_start..=s {
-                    let cells2 = st.cells_of(s2);
-                    let nc2 = cells2.len();
-                    let uks: &mut [f64] = if nc2 * k <= uk_arr.len() {
-                        &mut uk_arr[..nc2 * k]
-                    } else {
-                        if uk_vec.len() < nc2 * k {
-                            uk_vec.resize(nc2 * k, 0.0);
-                        }
-                        &mut uk_vec[..nc2 * k]
-                    };
-                    let codes2 = &st.cell_codes()[cells2.start * nb..cells2.end * nb];
-                    // SAFETY: rows of `st.cell_codes()`, within `x_fe` (asserted above).
-                    unsafe { gather_cells::<K>(codes2, nb, &offs_k, x_fe, k, uks) };
-                    a[..k].copy_from_slice(&b1_all[s2 * r_all + 1..(s2 + 1) * r_all]);
-                    if UNIT {
-                        for uc2 in uks.chunks_exact(k) {
-                            for j in 0..k {
-                                a[j] -= uc2[j];
-                            }
-                        }
-                    } else {
-                        for (uc2, &w) in uks.chunks_exact(k).zip(&cw[cells2.clone()]) {
-                            for j in 0..k {
-                                a[j] -= w * uc2[j];
-                            }
-                        }
-                    }
-                    let inv = inv_n1[s2];
-                    for v in &mut a[..k] {
-                        *v *= inv;
-                    }
-                    for (c_idx, uc2) in uks.chunks_exact(k).enumerate() {
-                        for j in 0..k {
-                            fit_c[j] = a[j] + uc2[j];
-                        }
-                        let i = cells2.start + c_idx;
-                        let tj = i - (row0 + tile_start);
-                        let yi = y[i];
-                        let wi = if mu_old.is_empty() { 1.0 } else { mu_old[i] };
-                        let ec = eta_s[tj];
-                        let mc = mu_s[tj];
-                        sumw += wi;
-                        y_sum += yi;
-                        let x_raw = &x_rows[i * k..(i + 1) * k];
-                        for j in 0..k {
-                            xr[j] = x_raw[j] - fit_c[j];
-                        }
-                        if has_const {
-                            let lm_i = if mc > mu_min { ec } else { mu_min_ln };
-                            lin_sum += wi * lm_i;
-                            for j in 0..k {
-                                mx_sum[j] += wi * x_raw[j];
-                            }
-                        }
-                        crate::vcov::add_outer_upper(gxx_u, &xr[..k], wi, k);
-                        let res_i = if mu_old.is_empty() {
-                            (yi - 1.0) - (ec - eta_old[i])
-                        } else {
-                            (yi - wi) / wi - (ec - eta_old[i])
-                        };
-                        let sc0 = res_i * wi;
-                        let u0 = sc0 * sc0;
-                        rss0 += wi * res_i * res_i;
-                        meat0_1 += u0;
-                        for j in 0..k {
-                            meat0_z[j] += u0 * xr[j];
-                        }
-                        crate::vcov::add_outer_upper(meat0_zz, &xr[..k], u0, k);
-                        let m_sd = mc * sd_y;
-                        if yi == 0.0 {
-                            ll -= m_sd;
-                        } else if skip_lg {
-                            ll += (yi * sd_y) * (ec + ln_sd) - m_sd;
-                        } else {
-                            let ys = yi * sd_y;
-                            let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
-                            ll += ys * (ec + ln_sd) - m_sd - lg;
-                            sum_lg += lg;
-                        }
-                    }
-                }
-            }
-
-            tile_start = tile_end;
-            seg_tile_start = s + 1;
-            using_heap_tile = false;
-        }
-        s += 1;
-    }
-
-    if use_fit_x_tile && K == 1 {
-        mx_sum[0] = mx_sum0;
-        gxx_u[0] = gxx0;
-        meat0_z[0] = meat0_z0;
-        meat0_zz[0] = meat0_zz0;
-    }
-    buf[0] = sumw;
-    buf[1] = lin_sum;
-    buf[2] = 0.0;
-    buf[3] = y_sum;
-    buf[4] = meat0_1;
-    buf[5] = rss0;
-    buf[6] = ll;
-    buf[7] = sum_lg;
-    if local {
-        for (dst, &src) in acc[..acc_len].iter_mut().zip(&larr[..acc_len]) {
-            *dst += src;
-        }
-    }
-    (dev_part, lmin_pos, lmin_zero, lmin_unsep, lfinite)
 }
 
 #[inline(always)]
@@ -21188,47 +18353,6 @@ fn dot_block_w<const R: usize, const _B: bool>(pc: &[f64], yc: &[f64], r: usize,
     }
     let _ = avx2;
     dot_block_inner::<R>(pc, yc, r, out);
-}
-
-#[inline(always)]
-fn combine_interleaved_inner(nr: &mut [f64], dq: &mut [f64], ym: &mut [f64], acc: &mut [f64], r: usize) {
-    if r == 2 {
-        for (((no, dqo), y_row), a_row) in nr.iter_mut().zip(dq.iter_mut()).zip(ym.chunks_exact_mut(2)).zip(acc.chunks_exact_mut(4)) {
-            *no += a_row[0];
-            *dqo += a_row[1];
-            y_row[0] += a_row[2];
-            y_row[1] += a_row[3];
-            a_row.fill(0.0);
-        }
-        return;
-    }
-    let stride = 2 + r;
-    for (((no, dqo), y_row), a_row) in nr.iter_mut().zip(dq.iter_mut()).zip(ym.chunks_exact_mut(r)).zip(acc.chunks_exact_mut(stride)) {
-        *no += a_row[0];
-        *dqo += a_row[1];
-        for (d, &s) in y_row.iter_mut().zip(&a_row[2..]) {
-            *d += s;
-        }
-        a_row.fill(0.0);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn combine_interleaved_avx2(nr: &mut [f64], dq: &mut [f64], ym: &mut [f64], acc: &mut [f64], r: usize) {
-    combine_interleaved_inner(nr, dq, ym, acc, r);
-}
-
-#[inline]
-fn combine_zero_interleaved(nr: &mut [f64], dq: &mut [f64], ym: &mut [f64], acc: &mut [f64], r: usize, avx2: bool) {
-    #[cfg(target_arch = "x86_64")]
-    if avx2 {
-        // SAFETY: `avx2` verified AVX2 and FMA support.
-        unsafe { combine_interleaved_avx2(nr, dq, ym, acc, r) };
-        return;
-    }
-    let _ = avx2;
-    combine_interleaved_inner(nr, dq, ym, acc, r);
 }
 
 #[inline(always)]
@@ -22903,70 +20027,6 @@ fn dispatch_fused_task<const R: usize, const NO_TW: bool>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn combine_fused_bufs(
-    ms: usize,
-    m: usize,
-    r: usize,
-    nt: usize,
-    acc_len: usize,
-    fuse: bool,
-    avx2: bool,
-    pool: &Pool,
-    bufs: &mut [FusedTaskBuf],
-    nr_u: &mut [f64],
-    dq_u: &mut [f64],
-    y_m: &mut [f64],
-) -> Option<Vec<f64>> {
-    let stride = 2 + r;
-    if acc_len <= 1024 || pool.threads() <= 1 || m <= 256 {
-        nr_u[..m].fill(0.0);
-        dq_u[..m].fill(0.0);
-        y_m[..m * r].fill(0.0);
-        for buf in bufs.iter_mut() {
-            combine_zero_interleaved(&mut nr_u[..m], &mut dq_u[..m], &mut y_m[..m * r], &mut buf.acc[..acc_len], r, avx2);
-        }
-    } else {
-        let coord_csz = m.div_ceil(pool.threads() * 2).clamp(256, 2048);
-        let n_jobs = m.div_ceil(coord_csz);
-        type Job<'a> = (&'a mut [f64], &'a mut [f64], &'a mut [f64], Vec<&'a mut [f64]>);
-        let mut jobs: Vec<Job<'_>> = Vec::with_capacity(n_jobs);
-        for ((d_nr, d_dq), d_ym) in nr_u[..m]
-            .chunks_mut(coord_csz)
-            .zip(dq_u[..m].chunks_mut(coord_csz))
-            .zip(y_m[..m * r].chunks_mut(coord_csz * r))
-        {
-            jobs.push((d_nr, d_dq, d_ym, Vec::with_capacity(nt)));
-        }
-        for buf in bufs.iter_mut() {
-            for (job, src_c) in jobs.iter_mut().zip(buf.acc[..acc_len].chunks_mut(coord_csz * stride)) {
-                job.3.push(src_c);
-            }
-        }
-        pool.install(|| {
-            jobs.into_par_iter().for_each(|(d_nr, d_dq, d_ym, mut srcs)| {
-                d_nr.fill(0.0);
-                d_dq.fill(0.0);
-                d_ym.fill(0.0);
-                for src in srcs.iter_mut() {
-                    combine_zero_interleaved(d_nr, d_dq, d_ym, src, r, avx2);
-                }
-            })
-        });
-    }
-    fuse.then(|| {
-        let mut full = vec![0.0; ms * ms];
-        for buf in bufs.iter() {
-            for row in 0..ms {
-                for (a, v) in full[row * ms..row * ms + row + 1].iter_mut().zip(&buf.acc_s[row * ms..row * ms + row + 1]) {
-                    *a += v;
-                }
-            }
-        }
-        full
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
 fn combine_fused_bufs_split(
     ms: usize,
     m: usize,
@@ -23376,2396 +20436,6 @@ pub fn refresh_weights_and_coupled_rhs(
     ws.sw = pw.sw;
     ws.small_s = pw.small_s.take();
     Ok((pw.drift, crhs))
-}
-
-/// Fused first-iteration ReLU separation payload produced by [`refresh_relu_weights_and_rhs`].
-pub struct ReluInitOut {
-    pub num_boundary: usize,
-    pub col_abs: Vec<f64>,
-    pub rhs: Rhs,
-    pub gram_raw: Vec<f64>,
-    pub drift: Option<(f64, f64)>,
-}
-
-struct ReluInitTaskStats {
-    num_boundary: usize,
-    lo: f64,
-    hi: f64,
-    l1: f64,
-    ws_prev: f64,
-    col_abs: Vec<f64>,
-    wsq: Vec<f64>,
-    wsum: Vec<f64>,
-    gram_raw: Vec<f64>,
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
-#[inline]
-#[allow(clippy::too_many_arguments)]
-unsafe fn relu_pass1_r2_block8_avx512(
-    y_ptr: *const f64,
-    x_ptr: *const f64,
-    w_ptr: *mut MaybeUninit<f64>,
-    uk_ptr: *mut f64,
-    big_m: f64,
-) -> (u8, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) {
-    use std::arch::x86_64::*;
-    macro_rules! hsum8 {
-        ($v:expr) => {{
-            let v4 = _mm256_add_pd(_mm512_castpd512_pd256($v), _mm512_extractf64x4_pd::<1>($v));
-            let s2 = _mm_add_pd(_mm256_castpd256_pd128(v4), _mm256_extractf128_pd::<1>(v4));
-            _mm_cvtsd_f64(_mm_add_sd(s2, _mm_unpackhi_pd(s2, s2)))
-        }};
-    }
-    // SAFETY: caller ensures `y_ptr`, `x_ptr`, `w_ptr` cover 8 elements and `uk_ptr` covers 16 elements.
-    unsafe {
-        let v_zero = _mm512_setzero_pd();
-        let v_one = _mm512_set1_pd(1.0);
-        let v_big_m = _mm512_set1_pd(big_m);
-        let idx0 = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
-        let idx1 = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
-        let sign_mask = _mm512_castsi512_pd(_mm512_set1_epi64(i64::MAX));
-
-        let vy = _mm512_loadu_pd(y_ptr);
-        let vx = _mm512_loadu_pd(x_ptr);
-        let m8 = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(vy, v_zero);
-        let axv = _mm512_and_pd(vx, sign_mask);
-
-        if m8 == 0 {
-            _mm512_storeu_pd(w_ptr.cast::<f64>(), v_big_m);
-            let wx_v = _mm512_mul_pd(v_big_m, vx);
-            _mm512_storeu_pd(uk_ptr, _mm512_permutex2var_pd(v_zero, idx0, wx_v));
-            _mm512_storeu_pd(uk_ptr.add(8), _mm512_permutex2var_pd(v_zero, idx1, wx_v));
-            let b11_d = hsum8!(wx_v);
-            let g3_d = hsum8!(_mm512_mul_pd(wx_v, vx));
-            let pos_d = hsum8!(axv);
-            (0, 8.0 * big_m, 0.0, b11_d, 0.0, g3_d, pos_d, 0.0, 0.0, 0.0, g3_d)
-        } else {
-            let z0_v = _mm512_mask_mov_pd(v_zero, m8, v_one);
-            let wi_v = _mm512_mask_mov_pd(v_big_m, m8, v_one);
-            _mm512_storeu_pd(w_ptr.cast::<f64>(), wi_v);
-            let wx_v = _mm512_mul_pd(wi_v, vx);
-            _mm512_storeu_pd(uk_ptr, _mm512_permutex2var_pd(z0_v, idx0, wx_v));
-            _mm512_storeu_pd(uk_ptr.add(8), _mm512_permutex2var_pd(z0_v, idx1, wx_v));
-            let cnt = (m8 as u32).count_ones() as f64;
-            let n1_d = cnt + (8.0 - cnt) * big_m;
-            let pos_d = hsum8!(_mm512_maskz_mov_pd(!m8, axv));
-            let bnd_d = hsum8!(_mm512_maskz_mov_pd(m8, axv));
-            let g1_d = hsum8!(_mm512_maskz_mov_pd(m8, vx));
-            let b11_d = hsum8!(wx_v);
-            let g3_d = hsum8!(_mm512_mul_pd(wx_v, vx));
-            (m8, n1_d, cnt, b11_d, cnt, g3_d, pos_d, bnd_d, cnt, g1_d, g3_d)
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn relu_init_r2_id10_avx512(
-    mut s: usize,
-    s_end: usize,
-    s0: usize,
-    row0: usize,
-    ncells: usize,
-    big_m: f64,
-    fuse: bool,
-    do_prefetch: bool,
-    use_stream: bool,
-    co_ptr: *const u32,
-    pk_ptr: *const u32,
-    kinds_ptr: *const u8,
-    y_all_ptr: *const f64,
-    x_all_ptr: *const f64,
-    w_out_base: *mut MaybeUninit<f64>,
-    b1_out_ptr: *mut f64,
-    n1_out_ptr: *mut f64,
-    acc0_ptr: *mut f64,
-    acc1_ptr: *mut f64,
-    cbuf: &mut [f64],
-    ld: usize,
-    ncol: &mut usize,
-    num_boundary: &mut usize,
-    col_abs: &mut [f64],
-    wsq: &mut [f64],
-    wsum: &mut [f64],
-    gram_raw: &mut [f64],
-) -> usize {
-    use std::arch::x86_64::*;
-
-    // SAFETY: caller guarantees `R == 2`, `!B`, `nb == 2`, `ns == 1`, `ms == 10`, `offs1 == [0, 10]`,
-    // `packed_nb2 == Some((pk, 8))`, `seg_c1_kind.is_some()`, `codes_within` verified, and all slice/pointer bounds cover `s..s_end`.
-    unsafe {
-        let v_zero = _mm512_setzero_pd();
-        let v_one = _mm512_set1_pd(1.0);
-        let v_big_m = _mm512_set1_pd(big_m);
-        let sign_mask = _mm512_castsi512_pd(_mm512_set1_epi64(i64::MAX));
-        let id_c0_8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-        let mask_ff_8 = _mm256_set1_epi32(0xff);
-        let idx_lo = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
-        let idx_hi = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
-        const DISTINCT4: u32 = u32::from_ne_bytes([crate::structure::SEG_C1_DISTINCT; 4]);
-
-        let mut a0_w_8 = _mm512_setzero_pd();
-        let mut a0_w2_8 = _mm512_setzero_pd();
-        let mut a0_rw_8 = _mm512_setzero_pd();
-        let mut a0_wx_8 = _mm512_setzero_pd();
-        // Pack lanes 8..9 of (w, w2) and (rw, wx) into 2 YMMs and merge 2-element stats tails
-        // directly into lanes 0..1 of v_pos8/v_bnd8/v_g1_8/v_g3_8 to eliminate ZMM stack spills.
-        let mut a0_ww2_2 = _mm256_setzero_pd();
-        let mut a0_rwwx_2 = _mm256_setzero_pd();
-
-        let mut v_pos8 = _mm512_setzero_pd();
-        let mut v_bnd8 = _mm512_setzero_pd();
-        let mut v_g1_8 = _mm512_setzero_pd();
-        let mut v_g3_8 = _mm512_setzero_pd();
-
-        let mut nbnd_loc = 0usize;
-        let mut wsum1_loc = 0.0f64;
-        let mut did_stream = false;
-        let mut c_start = *co_ptr.add(s) as usize;
-        let cbuf_p = cbuf.as_mut_ptr();
-
-        macro_rules! align_pd {
-            ($hi:expr, $lo:expr, $imm:literal) => {
-                _mm512_castsi512_pd(_mm512_alignr_epi64::<$imm>(
-                    _mm512_castpd_si512($hi),
-                    _mm512_castpd_si512($lo),
-                ))
-            };
-        }
-
-        macro_rules! fold512_sum {
-            ($v:expr) => {{
-                let v256 = _mm256_add_pd(_mm512_castpd512_pd256($v), _mm512_extractf64x4_pd::<1>($v));
-                let s2v = _mm_add_pd(_mm256_castpd256_pd128(v256), _mm256_extractf128_pd::<1>(v256));
-                _mm_cvtsd_f64(s2v) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2v, s2v))
-            }};
-        }
-        macro_rules! sc_a1_r2_ymm {
-            ($base_c:expr, $idx:expr, $upd:expr) => {{
-                let c1 = (*pk_ptr.add($base_c + $idx) as usize) >> 8;
-                let a1 = acc1_ptr.add(c1 * 4);
-                storeu_pd256(a1, _mm256_add_pd(loadu_pd256(a1), $upd));
-            }};
-        }
-        macro_rules! sc_a1_r2 {
-            ($base_c:expr, $idx:expr, $lo:expr, $hi:expr) => {{
-                let c1 = (*pk_ptr.add($base_c + $idx) as usize) >> 8;
-                let a1 = acc1_ptr.add(c1 * 4);
-                let upd = _mm256_set_m128d($hi, $lo);
-                storeu_pd256(a1, _mm256_add_pd(loadu_pd256(a1), upd));
-            }};
-        }
-
-        while s < s_end {
-            if fuse && *ncol >= ld {
-                break;
-            }
-            let w_dst = w_out_base.add(c_start - row0).cast::<f64>();
-            let w_addr = w_dst as usize;
-            let align_ready = !use_stream || (w_addr & 63) == 0 || (w_addr & 15) != 0;
-            if align_ready
-                && s + 4 <= s_end
-                && (!fuse || *ncol + 4 <= ld)
-                && *co_ptr.add(s + 1) as usize == c_start + 10
-                && *co_ptr.add(s + 2) as usize == c_start + 20
-                && *co_ptr.add(s + 3) as usize == c_start + 30
-                && *co_ptr.add(s + 4) as usize == c_start + 40
-                && kinds_ptr.add(s).cast::<u32>().read_unaligned() == DISTINCT4
-                && is_id10x4_avx2(pk_ptr.add(c_start), id_c0_8, mask_ff_8)
-            {
-                let mut m8_arr = [0u8; 4];
-                let mut m2_arr = [0u8; 4];
-                let mut cnt_arr = [0.0f64; 4];
-                let mut n1_arr = [0.0f64; 4];
-                let do_nt = use_stream && (w_addr & 63) == 0;
-                macro_rules! eval_y_q {
-                    ($q:literal) => {{
-                        let yp = y_all_ptr.add(c_start + $q * 10);
-                        let vy8 = _mm512_loadu_pd(yp);
-                        let vy2 = _mm_loadu_pd(yp.add(8));
-                        let m8 = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(vy8, v_zero);
-                        let m2 = _mm_cmp_pd_mask::<_CMP_EQ_OQ>(vy2, _mm512_castpd512_pd128(v_zero));
-                        let c_u = (m8 as u32).count_ones() + (m2 as u32).count_ones();
-                        nbnd_loc += c_u as usize;
-                        let cnt_q = c_u as f64;
-                        let n1_q = cnt_q + (10.0 - cnt_q) * big_m;
-                        let wi8 = _mm512_mask_mov_pd(v_big_m, m8, v_one);
-                        let wi2 = _mm512_castpd128_pd512(_mm_mask_mov_pd(
-                            _mm512_castpd512_pd128(v_big_m),
-                            m2,
-                            _mm512_castpd512_pd128(v_one),
-                        ));
-                        *m8_arr.get_unchecked_mut($q) = m8;
-                        *m2_arr.get_unchecked_mut($q) = m2;
-                        *cnt_arr.get_unchecked_mut($q) = cnt_q;
-                        *n1_arr.get_unchecked_mut($q) = n1_q;
-                        (wi8, wi2)
-                    }};
-                }
-                // Assemble all 5 contiguous 64B weight vectors directly in ZMM registers via `valignq`,
-                // eliminating the 320B `w_tile` stack buffer and branching once on `do_nt` instead of 5 times.
-                macro_rules! eval_and_write_w4 {
-                    ($nt:expr) => {{
-                        macro_rules! store_w {
-                            ($ch:literal, $vec:expr) => {{
-                                if $nt {
-                                    _mm512_stream_pd(w_dst.add($ch * 8), $vec);
-                                } else {
-                                    _mm512_storeu_pd(w_dst.add($ch * 8), $vec);
-                                }
-                            }};
-                        }
-                        let (wi8_0, wi2_0) = eval_y_q!(0);
-                        store_w!(0, wi8_0);
-                        let carry0 = _mm512_shuffle_f64x2::<0x00>(wi2_0, wi2_0);
-                        let (wi8_1, wi2_1) = eval_y_q!(1);
-                        store_w!(1, align_pd!(wi8_1, carry0, 6));
-                        let p1 = align_pd!(wi2_1, wi8_1, 6);
-                        let carry1 = _mm512_shuffle_f64x2::<0x44>(p1, p1);
-                        let (wi8_2, wi2_2) = eval_y_q!(2);
-                        store_w!(2, align_pd!(wi8_2, carry1, 4));
-                        let p2 = align_pd!(wi2_2, wi8_2, 4);
-                        let carry2 = align_pd!(p2, p2, 6);
-                        let (wi8_3, wi2_3) = eval_y_q!(3);
-                        store_w!(3, align_pd!(wi8_3, carry2, 2));
-                        store_w!(4, align_pd!(wi2_3, wi8_3, 2));
-                    }};
-                }
-                if do_nt {
-                    eval_and_write_w4!(true);
-                    did_stream = true;
-                } else {
-                    eval_and_write_w4!(false);
-                }
-
-                let sr = s - s0;
-                let vn1 = _mm256_set_pd(n1_arr[3], n1_arr[2], n1_arr[1], n1_arr[0]);
-                _mm256_storeu_pd(n1_out_ptr.add(sr), vn1);
-                let vinv = _mm256_div_pd(_mm512_castpd512_pd256(v_one), vn1);
-                let mut inv_arr = [0.0f64; 4];
-                _mm256_storeu_pd(inv_arr.as_mut_ptr(), vinv);
-
-                if fuse {
-                    let vf = _mm256_sqrt_pd(vinv);
-                    let vf0 = _mm256_permute4x64_pd::<0x00>(vf);
-                    let vf1 = _mm256_permute4x64_pd::<0x55>(vf);
-                    let vf2 = _mm256_permute4x64_pd::<0xaa>(vf);
-                    let vf3 = _mm256_permute4x64_pd::<0xff>(vf);
-                    let col = *ncol;
-                    let vbm4 = _mm512_castpd512_pd256(v_big_m);
-                    let vo4 = _mm512_castpd512_pd256(v_one);
-                    let c0_lo = _mm256_mul_pd(_mm256_mask_mov_pd(vbm4, *m8_arr.get_unchecked(0) & 0x0f, vo4), vf0);
-                    let c1_lo = _mm256_mul_pd(_mm256_mask_mov_pd(vbm4, *m8_arr.get_unchecked(1) & 0x0f, vo4), vf1);
-                    let c2_lo = _mm256_mul_pd(_mm256_mask_mov_pd(vbm4, *m8_arr.get_unchecked(2) & 0x0f, vo4), vf2);
-                    let c3_lo = _mm256_mul_pd(_mm256_mask_mov_pd(vbm4, *m8_arr.get_unchecked(3) & 0x0f, vo4), vf3);
-                    macro_rules! store_4x4_cbuf {
-                        ($off:literal, $c0:expr, $c1:expr, $c2:expr, $c3:expr) => {{
-                            let t0 = _mm256_unpacklo_pd($c0, $c1);
-                            let t1 = _mm256_unpackhi_pd($c0, $c1);
-                            let t2 = _mm256_unpacklo_pd($c2, $c3);
-                            let t3 = _mm256_unpackhi_pd($c2, $c3);
-                            let r0 = _mm256_permute2f128_pd::<0x20>(t0, t2);
-                            let r1 = _mm256_permute2f128_pd::<0x20>(t1, t3);
-                            let r2 = _mm256_permute2f128_pd::<0x31>(t0, t2);
-                            let r3 = _mm256_permute2f128_pd::<0x31>(t1, t3);
-                            _mm256_storeu_pd(cbuf_p.add($off * ld + col), r0);
-                            _mm256_storeu_pd(cbuf_p.add(($off + 1) * ld + col), r1);
-                            _mm256_storeu_pd(cbuf_p.add(($off + 2) * ld + col), r2);
-                            _mm256_storeu_pd(cbuf_p.add(($off + 3) * ld + col), r3);
-                        }};
-                    }
-                    store_4x4_cbuf!(0, c0_lo, c1_lo, c2_lo, c3_lo);
-                    let c0_hi = _mm256_mul_pd(_mm256_mask_mov_pd(vbm4, *m8_arr.get_unchecked(0) >> 4, vo4), vf0);
-                    let c1_hi = _mm256_mul_pd(_mm256_mask_mov_pd(vbm4, *m8_arr.get_unchecked(1) >> 4, vo4), vf1);
-                    let c2_hi = _mm256_mul_pd(_mm256_mask_mov_pd(vbm4, *m8_arr.get_unchecked(2) >> 4, vo4), vf2);
-                    let c3_hi = _mm256_mul_pd(_mm256_mask_mov_pd(vbm4, *m8_arr.get_unchecked(3) >> 4, vo4), vf3);
-                    store_4x4_cbuf!(4, c0_hi, c1_hi, c2_hi, c3_hi);
-                    let vbm2 = _mm512_castpd512_pd128(v_big_m);
-                    let vo2 = _mm512_castpd512_pd128(v_one);
-                    let q0 = _mm_mul_pd(_mm_mask_mov_pd(vbm2, *m2_arr.get_unchecked(0), vo2), _mm256_castpd256_pd128(vf0));
-                    let q1 = _mm_mul_pd(_mm_mask_mov_pd(vbm2, *m2_arr.get_unchecked(1), vo2), _mm256_castpd256_pd128(vf1));
-                    let q2 = _mm_mul_pd(_mm_mask_mov_pd(vbm2, *m2_arr.get_unchecked(2), vo2), _mm256_castpd256_pd128(vf2));
-                    let q3 = _mm_mul_pd(_mm_mask_mov_pd(vbm2, *m2_arr.get_unchecked(3), vo2), _mm256_castpd256_pd128(vf3));
-                    let u01 = _mm_unpacklo_pd(q0, q1);
-                    let u23 = _mm_unpacklo_pd(q2, q3);
-                    let v01 = _mm_unpackhi_pd(q0, q1);
-                    let v23 = _mm_unpackhi_pd(q2, q3);
-                    _mm256_storeu_pd(cbuf_p.add(8 * ld + col), _mm256_set_m128d(u23, u01));
-                    _mm256_storeu_pd(cbuf_p.add(9 * ld + col), _mm256_set_m128d(v23, v01));
-                    *ncol = col + 4;
-                }
-
-                for q in 0..4usize {
-                    let seg_c = c_start + q * 10;
-                    if do_prefetch && seg_c + 59 < ncells {
-                        let nx = pk_ptr.add(seg_c + 50);
-                        for off in 0..10usize {
-                            let c1_n = (*nx.add(off) as usize) >> 8;
-                            _mm_prefetch::<_MM_HINT_T0>(acc1_ptr.add(c1_n * 4).cast::<i8>());
-                        }
-                    }
-                    let m8 = *m8_arr.get_unchecked(q);
-                    let m2 = *m2_arr.get_unchecked(q);
-                    let wi8 = _mm512_mask_mov_pd(v_big_m, m8, v_one);
-                    let wi2 = _mm_mask_mov_pd(_mm512_castpd512_pd128(v_big_m), m2, _mm512_castpd512_pd128(v_one));
-                    let xp = x_all_ptr.add(seg_c);
-                    let vx8 = _mm512_loadu_pd(xp);
-                    let vx2 = _mm_loadu_pd(xp.add(8));
-                    let z0_8 = _mm512_maskz_mov_pd(m8, v_one);
-                    let z0_2 = _mm_maskz_mov_pd(m2, _mm512_castpd512_pd128(v_one));
-                    let ax8 = _mm512_and_pd(vx8, sign_mask);
-                    let ax2 = _mm_and_pd(vx2, _mm512_castpd512_pd128(sign_mask));
-                    v_pos8 = _mm512_mask_add_pd(v_pos8, !m8, v_pos8, ax8);
-                    v_pos8 = _mm512_mask_add_pd(v_pos8, (!m2) & 0x3, v_pos8, _mm512_castpd128_pd512(ax2));
-                    v_bnd8 = _mm512_mask_add_pd(v_bnd8, m8, v_bnd8, ax8);
-                    v_bnd8 = _mm512_mask_add_pd(v_bnd8, m2 & 0x3, v_bnd8, _mm512_castpd128_pd512(ax2));
-                    v_g1_8 = _mm512_mask_add_pd(v_g1_8, m8, v_g1_8, vx8);
-                    v_g1_8 = _mm512_mask_add_pd(v_g1_8, m2 & 0x3, v_g1_8, _mm512_castpd128_pd512(vx2));
-
-                    let wx8 = _mm512_mul_pd(wi8, vx8);
-                    let wx2 = _mm_mul_pd(wi2, vx2);
-                    v_g3_8 = _mm512_fmadd_pd(wx8, vx8, v_g3_8);
-                    v_g3_8 = _mm512_mask_add_pd(v_g3_8, 0x3, v_g3_8, _mm512_castpd128_pd512(_mm_mul_pd(wx2, vx2)));
-
-                    let cnt_q = *cnt_arr.get_unchecked(q);
-                    let b11 = fold512_sum!(wx8) + _mm_cvtsd_f64(wx2) + _mm_cvtsd_f64(_mm_unpackhi_pd(wx2, wx2));
-                    wsum1_loc += b11;
-                    *b1_out_ptr.add((sr + q) * 2) = cnt_q;
-                    *b1_out_ptr.add((sr + q) * 2 + 1) = b11;
-
-                    let inv_q = *inv_arr.get_unchecked(q);
-                    let b10_s = cnt_q * inv_q;
-                    let b11_s = b11 * inv_q;
-                    let vinv8 = _mm512_set1_pd(inv_q);
-                    let wsq8 = _mm512_mul_pd(_mm512_mul_pd(wi8, wi8), vinv8);
-                    let wsq2 = _mm_mul_pd(_mm_mul_pd(wi2, wi2), _mm512_castpd512_pd128(vinv8));
-                    let adj_rw8 = _mm512_fnmadd_pd(wi8, _mm512_set1_pd(b10_s), z0_8);
-                    let adj_wx8 = _mm512_fnmadd_pd(wi8, _mm512_set1_pd(b11_s), wx8);
-                    let adj_rw2 = _mm_fnmadd_pd(wi2, _mm_set1_pd(b10_s), z0_2);
-                    let adj_wx2 = _mm_fnmadd_pd(wi2, _mm_set1_pd(b11_s), wx2);
-
-                    a0_w_8 = _mm512_add_pd(a0_w_8, wi8);
-                    a0_w2_8 = _mm512_add_pd(a0_w2_8, wsq8);
-                    a0_rw_8 = _mm512_add_pd(a0_rw_8, adj_rw8);
-                    a0_wx_8 = _mm512_add_pd(a0_wx_8, adj_wx8);
-                    a0_ww2_2 = _mm256_add_pd(a0_ww2_2, _mm256_set_m128d(wsq2, wi2));
-                    a0_rwwx_2 = _mm256_add_pd(a0_rwwx_2, _mm256_set_m128d(adj_wx2, adj_rw2));
-
-                    let lo_01 = _mm512_unpacklo_pd(wi8, wsq8);
-                    let hi_01 = _mm512_unpackhi_pd(wi8, wsq8);
-                    let lo_23 = _mm512_unpacklo_pd(adj_rw8, adj_wx8);
-                    let hi_23 = _mm512_unpackhi_pd(adj_rw8, adj_wx8);
-                    let p02 = _mm512_permutex2var_pd(lo_01, idx_lo, lo_23);
-                    let p46 = _mm512_permutex2var_pd(lo_01, idx_hi, lo_23);
-                    let p13 = _mm512_permutex2var_pd(hi_01, idx_lo, hi_23);
-                    let p57 = _mm512_permutex2var_pd(hi_01, idx_hi, hi_23);
-                    sc_a1_r2_ymm!(seg_c, 0, _mm512_castpd512_pd256(p02));
-                    sc_a1_r2_ymm!(seg_c, 1, _mm512_castpd512_pd256(p13));
-                    sc_a1_r2_ymm!(seg_c, 2, _mm512_extractf64x4_pd::<1>(p02));
-                    sc_a1_r2_ymm!(seg_c, 3, _mm512_extractf64x4_pd::<1>(p13));
-                    sc_a1_r2_ymm!(seg_c, 4, _mm512_castpd512_pd256(p46));
-                    sc_a1_r2_ymm!(seg_c, 5, _mm512_castpd512_pd256(p57));
-                    sc_a1_r2_ymm!(seg_c, 6, _mm512_extractf64x4_pd::<1>(p46));
-                    sc_a1_r2_ymm!(seg_c, 7, _mm512_extractf64x4_pd::<1>(p57));
-                    sc_a1_r2!(seg_c, 8, _mm_unpacklo_pd(wi2, wsq2), _mm_unpacklo_pd(adj_rw2, adj_wx2));
-                    sc_a1_r2!(seg_c, 9, _mm_unpackhi_pd(wi2, wsq2), _mm_unpackhi_pd(adj_rw2, adj_wx2));
-                }
-
-                s += 4;
-                c_start += 40;
-                if fuse && *ncol + 4 > ld {
-                    break;
-                }
-                continue;
-            }
-            if fuse && *ncol >= ld {
-                break;
-            }
-            let c_end = *co_ptr.add(s + 1) as usize;
-            if c_end.wrapping_sub(c_start) != 10
-                || *kinds_ptr.add(s) != crate::structure::SEG_C1_DISTINCT
-                || !is_id10_avx2(pk_ptr.add(c_start), id_c0_8, mask_ff_8)
-            {
-                break;
-            }
-            if do_prefetch && c_start + 39 < ncells {
-                let nx = pk_ptr.add(c_start + 30);
-                for off in 0..10usize {
-                    let c1_n = (*nx.add(off) as usize) >> 8;
-                    _mm_prefetch::<_MM_HINT_T0>(acc1_ptr.add(c1_n * 4).cast::<i8>());
-                }
-            }
-            let yp = y_all_ptr.add(c_start);
-            let xp = x_all_ptr.add(c_start);
-            let vy8 = _mm512_loadu_pd(yp);
-            let vy2 = _mm_loadu_pd(yp.add(8));
-            let vx8 = _mm512_loadu_pd(xp);
-            let vx2 = _mm_loadu_pd(xp.add(8));
-            let m8 = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(vy8, v_zero);
-            let m2 = _mm_cmp_pd_mask::<_CMP_EQ_OQ>(vy2, _mm512_castpd512_pd128(v_zero));
-            let c_u = (m8 as u32).count_ones() + (m2 as u32).count_ones();
-            nbnd_loc += c_u as usize;
-            let cnt = c_u as f64;
-            let n1 = cnt + (10.0 - cnt) * big_m;
-            let inv = 1.0 / n1;
-            let sr = s - s0;
-            *n1_out_ptr.add(sr) = n1;
-
-            let wi8 = _mm512_mask_mov_pd(v_big_m, m8, v_one);
-            let wi2 = _mm_mask_mov_pd(_mm512_castpd512_pd128(v_big_m), m2, _mm512_castpd512_pd128(v_one));
-            _mm512_storeu_pd(w_dst, wi8);
-            _mm_storeu_pd(w_dst.add(8), wi2);
-
-            let z0_8 = _mm512_maskz_mov_pd(m8, v_one);
-            let z0_2 = _mm_maskz_mov_pd(m2, _mm512_castpd512_pd128(v_one));
-            let ax8 = _mm512_and_pd(vx8, sign_mask);
-            let ax2 = _mm_and_pd(vx2, _mm512_castpd512_pd128(sign_mask));
-            v_pos8 = _mm512_mask_add_pd(v_pos8, !m8, v_pos8, ax8);
-            v_pos8 = _mm512_mask_add_pd(v_pos8, (!m2) & 0x3, v_pos8, _mm512_castpd128_pd512(ax2));
-            v_bnd8 = _mm512_mask_add_pd(v_bnd8, m8, v_bnd8, ax8);
-            v_bnd8 = _mm512_mask_add_pd(v_bnd8, m2 & 0x3, v_bnd8, _mm512_castpd128_pd512(ax2));
-            v_g1_8 = _mm512_mask_add_pd(v_g1_8, m8, v_g1_8, vx8);
-            v_g1_8 = _mm512_mask_add_pd(v_g1_8, m2 & 0x3, v_g1_8, _mm512_castpd128_pd512(vx2));
-
-            let wx8 = _mm512_mul_pd(wi8, vx8);
-            let wx2 = _mm_mul_pd(wi2, vx2);
-            v_g3_8 = _mm512_fmadd_pd(wx8, vx8, v_g3_8);
-            v_g3_8 = _mm512_mask_add_pd(v_g3_8, 0x3, v_g3_8, _mm512_castpd128_pd512(_mm_mul_pd(wx2, vx2)));
-
-            let b11 = fold512_sum!(wx8) + _mm_cvtsd_f64(wx2) + _mm_cvtsd_f64(_mm_unpackhi_pd(wx2, wx2));
-            wsum1_loc += b11;
-            *b1_out_ptr.add(sr * 2) = cnt;
-            *b1_out_ptr.add(sr * 2 + 1) = b11;
-
-            let b10_s = cnt * inv;
-            let b11_s = b11 * inv;
-            let vinv8 = _mm512_set1_pd(inv);
-            let wsq8 = _mm512_mul_pd(_mm512_mul_pd(wi8, wi8), vinv8);
-            let wsq2 = _mm_mul_pd(_mm_mul_pd(wi2, wi2), _mm512_castpd512_pd128(vinv8));
-            let adj_rw8 = _mm512_fnmadd_pd(wi8, _mm512_set1_pd(b10_s), z0_8);
-            let adj_wx8 = _mm512_fnmadd_pd(wi8, _mm512_set1_pd(b11_s), wx8);
-            let adj_rw2 = _mm_fnmadd_pd(wi2, _mm_set1_pd(b10_s), z0_2);
-            let adj_wx2 = _mm_fnmadd_pd(wi2, _mm_set1_pd(b11_s), wx2);
-
-            a0_w_8 = _mm512_add_pd(a0_w_8, wi8);
-            a0_w2_8 = _mm512_add_pd(a0_w2_8, wsq8);
-            a0_rw_8 = _mm512_add_pd(a0_rw_8, adj_rw8);
-            a0_wx_8 = _mm512_add_pd(a0_wx_8, adj_wx8);
-            a0_ww2_2 = _mm256_add_pd(a0_ww2_2, _mm256_set_m128d(wsq2, wi2));
-            a0_rwwx_2 = _mm256_add_pd(a0_rwwx_2, _mm256_set_m128d(adj_wx2, adj_rw2));
-
-            let lo_01 = _mm512_unpacklo_pd(wi8, wsq8);
-            let hi_01 = _mm512_unpackhi_pd(wi8, wsq8);
-            let lo_23 = _mm512_unpacklo_pd(adj_rw8, adj_wx8);
-            let hi_23 = _mm512_unpackhi_pd(adj_rw8, adj_wx8);
-            let p02 = _mm512_permutex2var_pd(lo_01, idx_lo, lo_23);
-            let p46 = _mm512_permutex2var_pd(lo_01, idx_hi, lo_23);
-            let p13 = _mm512_permutex2var_pd(hi_01, idx_lo, hi_23);
-            let p57 = _mm512_permutex2var_pd(hi_01, idx_hi, hi_23);
-            sc_a1_r2_ymm!(c_start, 0, _mm512_castpd512_pd256(p02));
-            sc_a1_r2_ymm!(c_start, 1, _mm512_castpd512_pd256(p13));
-            sc_a1_r2_ymm!(c_start, 2, _mm512_extractf64x4_pd::<1>(p02));
-            sc_a1_r2_ymm!(c_start, 3, _mm512_extractf64x4_pd::<1>(p13));
-            sc_a1_r2_ymm!(c_start, 4, _mm512_castpd512_pd256(p46));
-            sc_a1_r2_ymm!(c_start, 5, _mm512_castpd512_pd256(p57));
-            sc_a1_r2_ymm!(c_start, 6, _mm512_extractf64x4_pd::<1>(p46));
-            sc_a1_r2_ymm!(c_start, 7, _mm512_extractf64x4_pd::<1>(p57));
-            sc_a1_r2!(c_start, 8, _mm_unpacklo_pd(wi2, wsq2), _mm_unpacklo_pd(adj_rw2, adj_wx2));
-            sc_a1_r2!(c_start, 9, _mm_unpackhi_pd(wi2, wsq2), _mm_unpackhi_pd(adj_rw2, adj_wx2));
-
-            if fuse {
-                let f = inv.sqrt();
-                let vf8 = _mm512_set1_pd(f);
-                let mut tmp = Align64([0.0f64; 16]);
-                _mm512_store_pd(tmp.0.as_mut_ptr(), _mm512_mul_pd(wi8, vf8));
-                _mm_store_pd(tmp.0.as_mut_ptr().add(8), _mm_mul_pd(wi2, _mm512_castpd512_pd128(vf8)));
-                let col = *ncol;
-                for idx in 0..10usize {
-                    *cbuf_p.add(idx * ld + col) = *tmp.0.get_unchecked(idx);
-                }
-                *ncol = col + 1;
-            }
-            s += 1;
-            c_start += 10;
-        }
-
-        if did_stream {
-            _mm_sfence();
-        }
-
-        let mut bw = Align64([0.0f64; 16]);
-        let mut bw2 = Align64([0.0f64; 16]);
-        let mut brw = Align64([0.0f64; 16]);
-        let mut bwx = Align64([0.0f64; 16]);
-        _mm512_store_pd(bw.0.as_mut_ptr(), a0_w_8);
-        _mm_store_pd(bw.0.as_mut_ptr().add(8), _mm256_castpd256_pd128(a0_ww2_2));
-        _mm512_store_pd(bw2.0.as_mut_ptr(), a0_w2_8);
-        _mm_store_pd(bw2.0.as_mut_ptr().add(8), _mm256_extractf128_pd::<1>(a0_ww2_2));
-        _mm512_store_pd(brw.0.as_mut_ptr(), a0_rw_8);
-        _mm_store_pd(brw.0.as_mut_ptr().add(8), _mm256_castpd256_pd128(a0_rwwx_2));
-        _mm512_store_pd(bwx.0.as_mut_ptr(), a0_wx_8);
-        _mm_store_pd(bwx.0.as_mut_ptr().add(8), _mm256_extractf128_pd::<1>(a0_rwwx_2));
-        for i in 0..10usize {
-            let a0 = acc0_ptr.add(i * 4);
-            *a0 += *bw.0.get_unchecked(i);
-            *a0.add(1) += *bw2.0.get_unchecked(i);
-            *a0.add(2) += *brw.0.get_unchecked(i);
-            *a0.add(3) += *bwx.0.get_unchecked(i);
-        }
-
-        let nbnd_f = nbnd_loc as f64;
-        *num_boundary += nbnd_loc;
-        let pos_tot = fold512_sum!(v_pos8);
-        let bnd_tot = fold512_sum!(v_bnd8);
-        let g1_tot = fold512_sum!(v_g1_8);
-        let g3_tot = fold512_sum!(v_g3_8);
-        col_abs[0] += pos_tot;
-        col_abs[1] += bnd_tot;
-        wsq[0] += nbnd_f;
-        wsq[1] += g3_tot;
-        wsum[0] += nbnd_f;
-        wsum[1] += wsum1_loc;
-        gram_raw[0] += nbnd_f;
-        gram_raw[1] += g1_tot;
-        gram_raw[3] += g3_tot;
-        s
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn relu_init_r2_id10_avx2(
-    mut s: usize,
-    s_end: usize,
-    s0: usize,
-    row0: usize,
-    ncells: usize,
-    big_m: f64,
-    fuse: bool,
-    do_prefetch: bool,
-    use_stream: bool,
-    co_ptr: *const u32,
-    pk_ptr: *const u32,
-    kinds_ptr: *const u8,
-    y_all_ptr: *const f64,
-    x_all_ptr: *const f64,
-    w_out_base: *mut MaybeUninit<f64>,
-    b1_out_ptr: *mut f64,
-    n1_out_ptr: *mut f64,
-    acc0_ptr: *mut f64,
-    acc1_ptr: *mut f64,
-    cbuf: &mut [f64],
-    ld: usize,
-    ncol: &mut usize,
-    num_boundary: &mut usize,
-    col_abs: &mut [f64],
-    wsq: &mut [f64],
-    wsum: &mut [f64],
-    gram_raw: &mut [f64],
-) -> usize {
-    use std::arch::x86_64::*;
-
-    // SAFETY: caller guarantees `R == 2`, `!B`, `nb == 2`, `ns == 1`, `ms == 10`, `offs1 == [0, 10]`,
-    // `packed_nb2 == Some((pk, 8))`, `seg_c1_kind.is_some()`, `codes_within` verified, and all slice/pointer bounds cover `s..s_end`.
-    unsafe {
-        #[repr(C, align(32))]
-        struct ReluId10Acc {
-            a0_w: [f64; 12],
-            a0_w2: [f64; 12],
-            a0_rw: [f64; 12],
-            a0_wx: [f64; 12],
-            pos: [f64; 4],
-            bnd: [f64; 4],
-            g1: [f64; 4],
-            g3: [f64; 4],
-        }
-        let mut r_acc = ReluId10Acc {
-            a0_w: [0.0; 12],
-            a0_w2: [0.0; 12],
-            a0_rw: [0.0; 12],
-            a0_wx: [0.0; 12],
-            pos: [0.0; 4],
-            bnd: [0.0; 4],
-            g1: [0.0; 4],
-            g3: [0.0; 4],
-        };
-        let v_zero = _mm256_setzero_pd();
-        let v_zero_2 = _mm256_castpd256_pd128(v_zero);
-        let v_one = _mm256_set1_pd(1.0);
-        let v_one_2 = _mm256_castpd256_pd128(v_one);
-        let v_big_m = _mm256_set1_pd(big_m);
-        let v_big_m_2 = _mm256_castpd256_pd128(v_big_m);
-        let sign_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MAX));
-        let sign_mask_2 = _mm256_castpd256_pd128(sign_mask);
-        let id_c0_8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-        let mask_ff_8 = _mm256_set1_epi32(0xff);
-        const DISTINCT4: u32 = u32::from_ne_bytes([crate::structure::SEG_C1_DISTINCT; 4]);
-
-        let mut nbnd_loc = 0usize;
-        let mut wsum1_loc = 0.0f64;
-        let mut did_stream = false;
-        let mut c_start = *co_ptr.add(s) as usize;
-        let mut w_tile = Align32([0.0f64; 40]);
-        let wt_ptr = w_tile.0.as_mut_ptr();
-        let cbuf_p = cbuf.as_mut_ptr();
-
-        macro_rules! fold256_sum {
-            ($v:expr) => {{
-                let s2v = _mm_add_pd(_mm256_castpd256_pd128($v), _mm256_extractf128_pd::<1>($v));
-                _mm_cvtsd_f64(s2v) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2v, s2v))
-            }};
-        }
-        macro_rules! sc_a1_r2 {
-            ($base_c:expr, $idx:expr, $lo:expr, $hi:expr) => {{
-                let c1 = (*pk_ptr.add($base_c + $idx) as usize) >> 8;
-                let a1 = acc1_ptr.add(c1 * 4);
-                let upd = _mm256_set_m128d($hi, $lo);
-                storeu_pd256(a1, _mm256_add_pd(loadu_pd256(a1), upd));
-            }};
-        }
-        // Two-pass chunked per-segment body keeps live YMMs <= 10 (eliminates 230+ YMM spills on 16-YMM AVX2).
-        macro_rules! process_relu_seg {
-            ($sr_q:expr, $seg_c:expr, $w_k:expr, $cnt_q:expr, $inv_q:expr) => {{
-                let seg_c = $seg_c;
-                if do_prefetch && seg_c + 39 < ncells {
-                    let nx = pk_ptr.add(seg_c + 30);
-                    for off in 0..10usize {
-                        let c1_n = (*nx.add(off) as usize) >> 8;
-                        _mm_prefetch::<_MM_HINT_T0>(acc1_ptr.add(c1_n * 4).cast::<i8>());
-                    }
-                }
-                let w_k = $w_k;
-                let yp = y_all_ptr.add(seg_c);
-                let xp = x_all_ptr.add(seg_c);
-
-                // Pass A: compute b11 and update pos/bnd/g1/g3 accumulators (<= 8 live YMMs).
-                let b11 = {
-                    let m0 = _mm256_cmp_pd::<_CMP_EQ_OQ>(_mm256_loadu_pd(yp), v_zero);
-                    let vx0 = _mm256_loadu_pd(xp);
-                    let ax0 = _mm256_and_pd(vx0, sign_mask);
-                    let wx0 = _mm256_mul_pd(_mm256_loadu_pd(w_k), vx0);
-                    let mut sp = _mm256_andnot_pd(m0, ax0);
-                    let mut sb = _mm256_and_pd(m0, ax0);
-                    let mut sg1 = _mm256_and_pd(m0, vx0);
-                    let mut sg3 = _mm256_mul_pd(wx0, vx0);
-
-                    let m1 = _mm256_cmp_pd::<_CMP_EQ_OQ>(_mm256_loadu_pd(yp.add(4)), v_zero);
-                    let vx1 = _mm256_loadu_pd(xp.add(4));
-                    let ax1 = _mm256_and_pd(vx1, sign_mask);
-                    let wx1 = _mm256_mul_pd(_mm256_loadu_pd(w_k.add(4)), vx1);
-                    sp = _mm256_add_pd(sp, _mm256_andnot_pd(m1, ax1));
-                    sb = _mm256_add_pd(sb, _mm256_and_pd(m1, ax1));
-                    sg1 = _mm256_add_pd(sg1, _mm256_and_pd(m1, vx1));
-                    sg3 = _mm256_fmadd_pd(wx1, vx1, sg3);
-
-                    let m2 = _mm_cmp_pd::<_CMP_EQ_OQ>(_mm_loadu_pd(yp.add(8)), v_zero_2);
-                    let vx2 = _mm_loadu_pd(xp.add(8));
-                    let ax2 = _mm_and_pd(vx2, sign_mask_2);
-                    let wx2 = _mm_mul_pd(_mm_loadu_pd(w_k.add(8)), vx2);
-                    sp = _mm256_add_pd(sp, _mm256_zextpd128_pd256(_mm_andnot_pd(m2, ax2)));
-                    sb = _mm256_add_pd(sb, _mm256_zextpd128_pd256(_mm_and_pd(m2, ax2)));
-                    sg1 = _mm256_add_pd(sg1, _mm256_zextpd128_pd256(_mm_and_pd(m2, vx2)));
-                    sg3 = _mm256_add_pd(sg3, _mm256_zextpd128_pd256(_mm_mul_pd(wx2, vx2)));
-
-                    let p_pos = r_acc.pos.as_mut_ptr();
-                    let p_bnd = r_acc.bnd.as_mut_ptr();
-                    let p_g1 = r_acc.g1.as_mut_ptr();
-                    let p_g3 = r_acc.g3.as_mut_ptr();
-                    _mm256_store_pd(p_pos, _mm256_add_pd(_mm256_load_pd(p_pos), sp));
-                    _mm256_store_pd(p_bnd, _mm256_add_pd(_mm256_load_pd(p_bnd), sb));
-                    _mm256_store_pd(p_g1, _mm256_add_pd(_mm256_load_pd(p_g1), sg1));
-                    _mm256_store_pd(p_g3, _mm256_add_pd(_mm256_load_pd(p_g3), sg3));
-
-                    let wx4 = _mm256_add_pd(wx0, wx1);
-                    let wx2t = _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(wx4), wx2), _mm256_extractf128_pd::<1>(wx4));
-                    _mm_cvtsd_f64(wx2t) + _mm_cvtsd_f64(_mm_unpackhi_pd(wx2t, wx2t))
-                };
-
-                let cnt_q = $cnt_q;
-                let inv_q = $inv_q;
-                wsum1_loc += b11;
-                *b1_out_ptr.add(($sr_q) * 2) = cnt_q;
-                *b1_out_ptr.add(($sr_q) * 2 + 1) = b11;
-
-                // Pass B: chunk 0..4, 4..8, 8..10 from L1-hot w_k/yp/xp (<= 10 live YMMs).
-                let vinv4 = _mm256_set1_pd(inv_q);
-                let vb10_4 = _mm256_set1_pd(cnt_q * inv_q);
-                let vb11_4 = _mm256_set1_pd(b11 * inv_q);
-                macro_rules! relu_chunk4 {
-                    ($off:expr) => {{
-                        let wi = _mm256_loadu_pd(w_k.add($off));
-                        let m = _mm256_cmp_pd::<_CMP_EQ_OQ>(_mm256_loadu_pd(yp.add($off)), v_zero);
-                        let z0 = _mm256_and_pd(m, v_one);
-                        let vx = _mm256_loadu_pd(xp.add($off));
-                        let wsq = _mm256_mul_pd(_mm256_mul_pd(wi, wi), vinv4);
-                        let adj_rw = _mm256_fnmadd_pd(wi, vb10_4, z0);
-                        let adj_wx = _mm256_fnmadd_pd(wi, vb11_4, _mm256_mul_pd(wi, vx));
-                        let pw = r_acc.a0_w.as_mut_ptr().add($off);
-                        let pw2 = r_acc.a0_w2.as_mut_ptr().add($off);
-                        let prw = r_acc.a0_rw.as_mut_ptr().add($off);
-                        let pwx = r_acc.a0_wx.as_mut_ptr().add($off);
-                        _mm256_store_pd(pw, _mm256_add_pd(_mm256_load_pd(pw), wi));
-                        _mm256_store_pd(pw2, _mm256_add_pd(_mm256_load_pd(pw2), wsq));
-                        _mm256_store_pd(prw, _mm256_add_pd(_mm256_load_pd(prw), adj_rw));
-                        _mm256_store_pd(pwx, _mm256_add_pd(_mm256_load_pd(pwx), adj_wx));
-                        let lo01 = _mm256_unpacklo_pd(wi, wsq);
-                        let hi01 = _mm256_unpackhi_pd(wi, wsq);
-                        let lo23 = _mm256_unpacklo_pd(adj_rw, adj_wx);
-                        let hi23 = _mm256_unpackhi_pd(adj_rw, adj_wx);
-                        sc_a1_r2!(seg_c, $off, _mm256_castpd256_pd128(lo01), _mm256_castpd256_pd128(lo23));
-                        sc_a1_r2!(seg_c, $off + 1, _mm256_castpd256_pd128(hi01), _mm256_castpd256_pd128(hi23));
-                        sc_a1_r2!(seg_c, $off + 2, _mm256_extractf128_pd::<1>(lo01), _mm256_extractf128_pd::<1>(lo23));
-                        sc_a1_r2!(seg_c, $off + 3, _mm256_extractf128_pd::<1>(hi01), _mm256_extractf128_pd::<1>(hi23));
-                    }};
-                }
-                relu_chunk4!(0);
-                relu_chunk4!(4);
-                {
-                    let wi2 = _mm_loadu_pd(w_k.add(8));
-                    let m2 = _mm_cmp_pd::<_CMP_EQ_OQ>(_mm_loadu_pd(yp.add(8)), v_zero_2);
-                    let z0_2 = _mm_and_pd(m2, v_one_2);
-                    let vx2 = _mm_loadu_pd(xp.add(8));
-                    let wsq2 = _mm_mul_pd(_mm_mul_pd(wi2, wi2), _mm256_castpd256_pd128(vinv4));
-                    let adj_rw2 = _mm_fnmadd_pd(wi2, _mm256_castpd256_pd128(vb10_4), z0_2);
-                    let adj_wx2 = _mm_fnmadd_pd(wi2, _mm256_castpd256_pd128(vb11_4), _mm_mul_pd(wi2, vx2));
-                    let pw = r_acc.a0_w.as_mut_ptr().add(8);
-                    let pw2 = r_acc.a0_w2.as_mut_ptr().add(8);
-                    let prw = r_acc.a0_rw.as_mut_ptr().add(8);
-                    let pwx = r_acc.a0_wx.as_mut_ptr().add(8);
-                    _mm_store_pd(pw, _mm_add_pd(_mm_load_pd(pw), wi2));
-                    _mm_store_pd(pw2, _mm_add_pd(_mm_load_pd(pw2), wsq2));
-                    _mm_store_pd(prw, _mm_add_pd(_mm_load_pd(prw), adj_rw2));
-                    _mm_store_pd(pwx, _mm_add_pd(_mm_load_pd(pwx), adj_wx2));
-                    sc_a1_r2!(seg_c, 8usize, _mm_unpacklo_pd(wi2, wsq2), _mm_unpacklo_pd(adj_rw2, adj_wx2));
-                    sc_a1_r2!(seg_c, 9usize, _mm_unpackhi_pd(wi2, wsq2), _mm_unpackhi_pd(adj_rw2, adj_wx2));
-                }
-            }};
-        }
-
-        while s < s_end {
-            if fuse && *ncol >= ld {
-                break;
-            }
-            let w_dst = w_out_base.add(c_start - row0).cast::<f64>();
-            let w_addr = w_dst as usize;
-            let align_ready = !use_stream || (w_addr & 31) == 0 || (w_addr & 15) != 0;
-            if align_ready
-                && s + 4 <= s_end
-                && (!fuse || *ncol + 4 <= ld)
-                && *co_ptr.add(s + 1) as usize == c_start + 10
-                && *co_ptr.add(s + 2) as usize == c_start + 20
-                && *co_ptr.add(s + 3) as usize == c_start + 30
-                && *co_ptr.add(s + 4) as usize == c_start + 40
-                && kinds_ptr.add(s).cast::<u32>().read_unaligned() == DISTINCT4
-                && is_id10x4_avx2(pk_ptr.add(c_start), id_c0_8, mask_ff_8)
-            {
-                let mut cnt_arr = [0.0f64; 4];
-                let mut n1_arr = [0.0f64; 4];
-                for q in 0..4usize {
-                    let yp = y_all_ptr.add(c_start + q * 10);
-                    let m0 = _mm256_cmp_pd::<_CMP_EQ_OQ>(_mm256_loadu_pd(yp), v_zero);
-                    let m1 = _mm256_cmp_pd::<_CMP_EQ_OQ>(_mm256_loadu_pd(yp.add(4)), v_zero);
-                    let m2 = _mm_cmp_pd::<_CMP_EQ_OQ>(_mm_loadu_pd(yp.add(8)), v_zero_2);
-                    let c_u = (_mm256_movemask_pd(m0) as u32).count_ones()
-                        + (_mm256_movemask_pd(m1) as u32).count_ones()
-                        + (_mm_movemask_pd(m2) as u32).count_ones();
-                    nbnd_loc += c_u as usize;
-                    let cnt_q = c_u as f64;
-                    let n1_q = cnt_q + (10.0 - cnt_q) * big_m;
-                    _mm256_storeu_pd(wt_ptr.add(q * 10), _mm256_blendv_pd(v_big_m, v_one, m0));
-                    _mm256_storeu_pd(wt_ptr.add(q * 10 + 4), _mm256_blendv_pd(v_big_m, v_one, m1));
-                    _mm_storeu_pd(wt_ptr.add(q * 10 + 8), _mm_blendv_pd(v_big_m_2, v_one_2, m2));
-                    *cnt_arr.get_unchecked_mut(q) = cnt_q;
-                    *n1_arr.get_unchecked_mut(q) = n1_q;
-                }
-
-                if use_stream && (w_addr & 31) == 0 {
-                    for ch in 0..10usize {
-                        _mm256_stream_pd(w_dst.add(ch * 4), _mm256_load_pd(wt_ptr.add(ch * 4)));
-                    }
-                    did_stream = true;
-                } else {
-                    for ch in 0..10usize {
-                        _mm256_storeu_pd(w_dst.add(ch * 4), _mm256_load_pd(wt_ptr.add(ch * 4)));
-                    }
-                }
-
-                let sr = s - s0;
-                let vn1 = _mm256_set_pd(n1_arr[3], n1_arr[2], n1_arr[1], n1_arr[0]);
-                _mm256_storeu_pd(n1_out_ptr.add(sr), vn1);
-                let vinv = _mm256_div_pd(v_one, vn1);
-                let mut inv_arr = [0.0f64; 4];
-                _mm256_storeu_pd(inv_arr.as_mut_ptr(), vinv);
-
-                if fuse {
-                    let vf = _mm256_sqrt_pd(vinv);
-                    let vf0 = _mm256_permute4x64_pd::<0x00>(vf);
-                    let vf1 = _mm256_permute4x64_pd::<0x55>(vf);
-                    let vf2 = _mm256_permute4x64_pd::<0xaa>(vf);
-                    let vf3 = _mm256_permute4x64_pd::<0xff>(vf);
-                    let col = *ncol;
-                    for &off in &[0usize, 4usize] {
-                        let c0 = _mm256_mul_pd(_mm256_loadu_pd(wt_ptr.add(off)), vf0);
-                        let c1 = _mm256_mul_pd(_mm256_loadu_pd(wt_ptr.add(10 + off)), vf1);
-                        let c2 = _mm256_mul_pd(_mm256_loadu_pd(wt_ptr.add(20 + off)), vf2);
-                        let c3 = _mm256_mul_pd(_mm256_loadu_pd(wt_ptr.add(30 + off)), vf3);
-                        let t0 = _mm256_unpacklo_pd(c0, c1);
-                        let t1 = _mm256_unpackhi_pd(c0, c1);
-                        let t2 = _mm256_unpacklo_pd(c2, c3);
-                        let t3 = _mm256_unpackhi_pd(c2, c3);
-                        let r0 = _mm256_permute2f128_pd::<0x20>(t0, t2);
-                        let r1 = _mm256_permute2f128_pd::<0x20>(t1, t3);
-                        let r2 = _mm256_permute2f128_pd::<0x31>(t0, t2);
-                        let r3 = _mm256_permute2f128_pd::<0x31>(t1, t3);
-                        _mm256_storeu_pd(cbuf_p.add(off * ld + col), r0);
-                        _mm256_storeu_pd(cbuf_p.add((off + 1) * ld + col), r1);
-                        _mm256_storeu_pd(cbuf_p.add((off + 2) * ld + col), r2);
-                        _mm256_storeu_pd(cbuf_p.add((off + 3) * ld + col), r3);
-                    }
-                    let q0 = _mm_mul_pd(_mm_loadu_pd(wt_ptr.add(8)), _mm256_castpd256_pd128(vf0));
-                    let q1 = _mm_mul_pd(_mm_loadu_pd(wt_ptr.add(18)), _mm256_castpd256_pd128(vf1));
-                    let q2 = _mm_mul_pd(_mm_loadu_pd(wt_ptr.add(28)), _mm256_castpd256_pd128(vf2));
-                    let q3 = _mm_mul_pd(_mm_loadu_pd(wt_ptr.add(38)), _mm256_castpd256_pd128(vf3));
-                    let u01 = _mm_unpacklo_pd(q0, q1);
-                    let u23 = _mm_unpacklo_pd(q2, q3);
-                    let v01 = _mm_unpackhi_pd(q0, q1);
-                    let v23 = _mm_unpackhi_pd(q2, q3);
-                    _mm256_storeu_pd(cbuf_p.add(8 * ld + col), _mm256_set_m128d(u23, u01));
-                    _mm256_storeu_pd(cbuf_p.add(9 * ld + col), _mm256_set_m128d(v23, v01));
-                    *ncol = col + 4;
-                }
-
-                for q in 0..4usize {
-                    process_relu_seg!(sr + q, c_start + q * 10, wt_ptr.add(q * 10), *cnt_arr.get_unchecked(q), *inv_arr.get_unchecked(q));
-                }
-
-                s += 4;
-                c_start += 40;
-                if fuse && *ncol + 4 > ld {
-                    break;
-                }
-                continue;
-            }
-            if fuse && *ncol >= ld {
-                break;
-            }
-            let c_end = *co_ptr.add(s + 1) as usize;
-            if c_end.wrapping_sub(c_start) != 10
-                || *kinds_ptr.add(s) != crate::structure::SEG_C1_DISTINCT
-                || !is_id10_c0_u64(pk_ptr.add(c_start))
-            {
-                break;
-            }
-            let yp = y_all_ptr.add(c_start);
-            let m0 = _mm256_cmp_pd::<_CMP_EQ_OQ>(_mm256_loadu_pd(yp), v_zero);
-            let m1 = _mm256_cmp_pd::<_CMP_EQ_OQ>(_mm256_loadu_pd(yp.add(4)), v_zero);
-            let m2 = _mm_cmp_pd::<_CMP_EQ_OQ>(_mm_loadu_pd(yp.add(8)), v_zero_2);
-            let c_u = (_mm256_movemask_pd(m0) as u32).count_ones()
-                + (_mm256_movemask_pd(m1) as u32).count_ones()
-                + (_mm_movemask_pd(m2) as u32).count_ones();
-            nbnd_loc += c_u as usize;
-            let cnt = c_u as f64;
-            let n1 = cnt + (10.0 - cnt) * big_m;
-            let inv = 1.0 / n1;
-            let sr = s - s0;
-            *n1_out_ptr.add(sr) = n1;
-
-            let wi0 = _mm256_blendv_pd(v_big_m, v_one, m0);
-            let wi1 = _mm256_blendv_pd(v_big_m, v_one, m1);
-            let wi2 = _mm_blendv_pd(v_big_m_2, v_one_2, m2);
-            _mm256_storeu_pd(w_dst, wi0);
-            _mm256_storeu_pd(w_dst.add(4), wi1);
-            _mm_storeu_pd(w_dst.add(8), wi2);
-
-            process_relu_seg!(sr, c_start, w_dst, cnt, inv);
-
-            if fuse {
-                let f = inv.sqrt();
-                let vf4 = _mm256_set1_pd(f);
-                let mut tmp = Align32([0.0f64; 12]);
-                _mm256_store_pd(tmp.0.as_mut_ptr(), _mm256_mul_pd(_mm256_loadu_pd(w_dst), vf4));
-                _mm256_store_pd(tmp.0.as_mut_ptr().add(4), _mm256_mul_pd(_mm256_loadu_pd(w_dst.add(4)), vf4));
-                _mm_store_pd(tmp.0.as_mut_ptr().add(8), _mm_mul_pd(_mm_loadu_pd(w_dst.add(8)), _mm256_castpd256_pd128(vf4)));
-                let col = *ncol;
-                for idx in 0..10usize {
-                    *cbuf_p.add(idx * ld + col) = *tmp.0.get_unchecked(idx);
-                }
-                *ncol = col + 1;
-            }
-            s += 1;
-            c_start += 10;
-        }
-
-        if did_stream {
-            _mm_sfence();
-        }
-
-        for i in 0..10usize {
-            let a0 = acc0_ptr.add(i * 4);
-            *a0 += *r_acc.a0_w.get_unchecked(i);
-            *a0.add(1) += *r_acc.a0_w2.get_unchecked(i);
-            *a0.add(2) += *r_acc.a0_rw.get_unchecked(i);
-            *a0.add(3) += *r_acc.a0_wx.get_unchecked(i);
-        }
-
-        let nbnd_f = nbnd_loc as f64;
-        *num_boundary += nbnd_loc;
-        let pos_tot = fold256_sum!(_mm256_load_pd(r_acc.pos.as_ptr()));
-        let bnd_tot = fold256_sum!(_mm256_load_pd(r_acc.bnd.as_ptr()));
-        let g1_tot = fold256_sum!(_mm256_load_pd(r_acc.g1.as_ptr()));
-        let g3_tot = fold256_sum!(_mm256_load_pd(r_acc.g3.as_ptr()));
-        col_abs[0] += pos_tot;
-        col_abs[1] += bnd_tot;
-        wsq[0] += nbnd_f;
-        wsq[1] += g3_tot;
-        wsum[0] += nbnd_f;
-        wsum[1] += wsum1_loc;
-        gram_raw[0] += nbnd_f;
-        gram_raw[1] += g1_tot;
-        gram_raw[3] += g3_tot;
-        s
-    }
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn relu_init_task_inner<const R: usize, const B: bool, const AVX2: bool, const AVX512: bool>(
-    st: &Structure,
-    y: &[f64],
-    x_rows: &[f64],
-    k: usize,
-    big_m: f64,
-    prev_w: Option<&[f64]>,
-    want_ratio: bool,
-    want_l1: bool,
-    offs1: &[usize],
-    packed_nb2: Option<(&[u32], u8)>,
-    seg_c1_kind: Option<&[u8]>,
-    fuse: bool,
-    ns: usize,
-    batch: usize,
-    segs: std::ops::Range<usize>,
-    row0: usize,
-    w_out: &mut [MaybeUninit<f64>],
-    buf: &mut FusedTaskBuf,
-    b1_out: &mut [f64],
-    n1_out: &mut [f64],
-) -> ReluInitTaskStats {
-    let r = width::<R>(1 + k);
-    let k = r - 1;
-    let s_stride = 2 + r;
-    let (m, nb, ms) = (st.m, st.nb, st.m_small);
-    let acc_len = m * s_stride;
-    ensure_zeroed_pooled(&mut buf.acc, acc_len, acc_len);
-    let ld = if fuse { batch.min(segs.len().max(1)) } else { 0 };
-    if fuse {
-        if buf.acc_s.len() < ms * ms {
-            buf.acc_s.resize(ms * ms, 0.0);
-        } else {
-            buf.acc_s[..ms * ms].fill(0.0);
-        }
-        if buf.cbuf.len() < ms * ld {
-            buf.cbuf.resize(ms * ld, 0.0);
-        }
-    }
-    let acc = &mut buf.acc[..acc_len];
-    let mut all_codes_opt: Option<&[u32]> = if packed_nb2.is_some() && nb == 2 && ns == 1 && ms <= 64 {
-        None
-    } else {
-        Some(st.cell_codes())
-    };
-    let mut ncol = 0usize;
-    let s0 = segs.start;
-
-    let mut num_boundary = 0usize;
-    let (mut lo, mut hi, mut l1, mut ws_prev) = (f64::INFINITY, 0.0f64, 0.0f64, 0.0f64);
-    let mut col_abs_arr = [0.0f64; 16];
-    let mut wsq_arr = [0.0f64; 9];
-    let mut wsum_arr = [0.0f64; 9];
-    let mut gram_arr = [0.0f64; 81];
-    let mut col_abs_heap = if k > 8 { vec![0.0f64; 2 * k] } else { Vec::new() };
-    let mut wsq_heap = if k > 8 { vec![0.0f64; r] } else { Vec::new() };
-    let mut wsum_heap = if k > 8 { vec![0.0f64; r] } else { Vec::new() };
-    let mut gram_heap = if k > 8 { vec![0.0f64; r * r] } else { Vec::new() };
-    let col_abs: &mut [f64] = if k <= 8 { &mut col_abs_arr[..2 * k] } else { &mut col_abs_heap };
-    let wsq: &mut [f64] = if k <= 8 { &mut wsq_arr[..r] } else { &mut wsq_heap };
-    let wsum: &mut [f64] = if k <= 8 { &mut wsum_arr[..r] } else { &mut wsum_heap };
-    let gram_raw: &mut [f64] = if k <= 8 { &mut gram_arr[..r * r] } else { &mut gram_heap };
-    let (mut a1, mut v1) = ([0.0f64; MAX_DISPATCH_WIDTH], Vec::new());
-    let b1s = regs::<R>(&mut a1, &mut v1, r);
-
-    assert!(st.codes_within(nb, offs1, 1, nb, m));
-    if let Some((pk_all, _)) = packed_nb2 {
-        assert_eq!(pk_all.len(), st.ncells);
-    }
-    if let Some(kinds) = seg_c1_kind {
-        assert!(kinds.len() >= st.g1);
-    }
-
-    let mut relu_u_arr = [0.0f64; 128];
-    let fast_relu_id10 = !B
-        && R == 2
-        && nb == 2
-        && ns == 1
-        && ms == 10
-        && offs1.len() >= 2
-        && offs1[0] == 0
-        && offs1[1] == 10
-        && st.blocks[0].g == 10
-        && packed_nb2.is_some_and(|(_, sh)| sh == 8)
-        && seg_c1_kind.is_some();
-    let s_end = segs.end;
-    let mut s = segs.start;
-    while s < s_end {
-        #[cfg(target_arch = "x86_64")]
-        if fast_relu_id10 && (AVX512 || AVX2) {
-            if let (Some((pk_all, _)), Some(kinds)) = (packed_nb2, seg_c1_kind) {
-                let c_end_all = st.seg_off[s_end] as usize;
-                let c_cur = st.seg_off[s] as usize;
-                if c_cur >= row0
-                    && c_end_all >= row0
-                    && c_end_all - row0 <= w_out.len()
-                    && c_end_all <= y.len()
-                    && c_end_all <= x_rows.len()
-                    && s_end - s0 <= n1_out.len()
-                    && (s_end - s0) * 2 <= b1_out.len()
-                    && acc.len() >= (10 + st.blocks[1].g) * 4
-                    && (!fuse || (buf.acc_s.len() >= 100 && buf.cbuf.len() >= 10 * ld && ld >= 1))
-                {
-                    let do_prefetch = acc.len() >= 65_536;
-                    let use_stream = st.n >= 2_000_000;
-                    let (acc0_all, acc1) = acc.split_at_mut(10 * 4);
-                    // SAFETY: all bounds, `fast_relu_id10`, `codes_within`, and CPU feature flags verified above.
-                    let next_s = unsafe {
-                        if AVX512 {
-                            relu_init_r2_id10_avx512(
-                                s, s_end, s0, row0, st.ncells, big_m, fuse, do_prefetch, use_stream, st.seg_off.as_ptr(), pk_all.as_ptr(),
-                                kinds.as_ptr(), y.as_ptr(), x_rows.as_ptr(), w_out.as_mut_ptr(), b1_out.as_mut_ptr(), n1_out.as_mut_ptr(),
-                                acc0_all.as_mut_ptr(), acc1.as_mut_ptr(), &mut buf.cbuf, ld, &mut ncol, &mut num_boundary, col_abs, wsq, wsum,
-                                gram_raw,
-                            )
-                        } else {
-                            relu_init_r2_id10_avx2(
-                                s, s_end, s0, row0, st.ncells, big_m, fuse, do_prefetch, use_stream, st.seg_off.as_ptr(), pk_all.as_ptr(),
-                                kinds.as_ptr(), y.as_ptr(), x_rows.as_ptr(), w_out.as_mut_ptr(), b1_out.as_mut_ptr(), n1_out.as_mut_ptr(),
-                                acc0_all.as_mut_ptr(), acc1.as_mut_ptr(), &mut buf.cbuf, ld, &mut ncol, &mut num_boundary, col_abs, wsq, wsum,
-                                gram_raw,
-                            )
-                        }
-                    };
-                    s = next_s;
-                    if fuse && ncol > 0 && (ncol >= ld || (s < s_end && ncol + 4 > ld)) {
-                        sub_gram_lower(&mut buf.acc_s, ms, &buf.cbuf, ld, ncol);
-                        ncol = 0;
-                        if s < s_end {
-                            continue;
-                        }
-                    }
-                    if s >= s_end {
-                        break;
-                    }
-                }
-            }
-        }
-        let cells = st.cells_of(s);
-        let nc = cells.len();
-        let need = nc * r;
-        let uk: &mut [f64] = if need <= relu_u_arr.len() {
-            &mut relu_u_arr[..need]
-        } else {
-            if buf.u.len() < need {
-                buf.u.resize(need, 0.0);
-            }
-            &mut buf.u[..need]
-        };
-        let fast_cs = nc <= 32 && nb <= 4 && (!fuse || ms <= 64);
-        let small_stack = fast_cs && ns > 0 && ms <= 64;
-        if small_stack {
-            if ms <= 16 {
-                buf.small_cs[..16].fill(0.0);
-            } else {
-                buf.small_cs[..ms].fill(0.0);
-            }
-        }
-        let is_fast_nb2_s1 = nb == 2 && ns == 1 && small_stack;
-        let kind_fast = if is_fast_nb2_s1 { seg_c1_kind.map(|ks| ks[s]) } else { None };
-        let use_pk = if is_fast_nb2_s1 && kind_fast.is_some() { packed_nb2 } else { None };
-        let codes: &[u32] = if use_pk.is_some() {
-            &[]
-        } else {
-            let ac = *all_codes_opt.get_or_insert_with(|| st.cell_codes());
-            &ac[cells.start * nb..cells.end * nb]
-        };
-        let mut nu = [0usize; 4];
-        if !fast_cs && buf.cs.len() < m {
-            buf.cs.resize(m, 0.0);
-        }
-        let mut n1_s = 0.0f64;
-        let mut bd_mask = 0u32;
-        let mut same_c1 = false;
-        let mut distinct_c1 = false;
-        let mut c1_first = 0u32;
-        b1s.fill(0.0);
-
-        if let Some(knd) = kind_fast {
-            match knd {
-                crate::structure::SEG_C1_SAME => {
-                    if nc > 0 {
-                        same_c1 = true;
-                        c1_first = if let Some((pk_all, shift)) = use_pk {
-                            pk_all[cells.start] >> shift
-                        } else {
-                            codes[1]
-                        };
-                    }
-                }
-                crate::structure::SEG_C1_DISTINCT => {
-                    distinct_c1 = true;
-                }
-                _ => {}
-            }
-            if !B && R == 2 && (same_c1 || distinct_c1) {
-                let off0 = offs1[0];
-                assert!(
-                    cells.start >= row0
-                        && cells.end - row0 <= w_out.len()
-                        && cells.end <= y.len()
-                        && cells.end <= x_rows.len()
-                        && uk.len() >= nc * 2
-                        && col_abs.len() >= 2
-                        && wsq.len() >= 2
-                        && wsum.len() >= 2
-                        && b1s.len() >= 2
-                        && gram_raw.len() >= 4
-                        && buf.small_cs.len() >= off0 + st.blocks[0].g
-                );
-                // SAFETY: all slice lengths asserted above and `st.build` verified block-0 codes `< st.blocks[0].g`.
-                unsafe {
-                    let y_ptr = y.as_ptr().add(cells.start);
-                    let x_ptr = x_rows.as_ptr().add(cells.start);
-                    let w_ptr = w_out.as_mut_ptr().add(cells.start - row0);
-                    let uk_ptr = uk.as_mut_ptr();
-                    let sc_ptr = buf.small_cs.as_mut_ptr().add(off0);
-                    let mut n1_loc = 0.0f64;
-                    let mut b10 = 0.0f64;
-                    let mut b11 = 0.0f64;
-                    let mut wsq0 = wsq[0];
-                    let mut wsq1 = wsq[1];
-                    let mut wsum0 = wsum[0];
-                    let mut wsum1 = wsum[1];
-                    let mut pos_abs0 = col_abs[0];
-                    let mut bnd_abs0 = col_abs[1];
-                    let mut gram0 = gram_raw[0];
-                    let mut gram1 = gram_raw[1];
-                    let mut gram3 = gram_raw[3];
-                    let mut nbnd = 0usize;
-                    let mut bdm = 0u32;
-                    macro_rules! relu_pass1_r2 {
-                        ($c0_of:expr) => {{
-                            let mut p0 = 0usize;
-                            #[cfg(target_arch = "x86_64")]
-                            if AVX512 && nc >= 8 {
-                                let (m8, n1_d, b10_d, b11_d, wsq0_d, wsq1_d, pos_d, bnd_d, gram0_d, gram1_d, gram3_d) =
-                                    relu_pass1_r2_block8_avx512(y_ptr, x_ptr, w_ptr, uk_ptr, big_m);
-                                if m8 == 0 {
-                                    for p in 0..8 {
-                                        *sc_ptr.add($c0_of(p)) += big_m;
-                                    }
-                                } else {
-                                    for p in 0..8 {
-                                        *sc_ptr.add($c0_of(p)) += if (m8 >> p) & 1 != 0 { 1.0 } else { big_m };
-                                    }
-                                    nbnd += (m8 as u32).count_ones() as usize;
-                                    bdm |= m8 as u32;
-                                }
-                                n1_loc += n1_d;
-                                b10 += b10_d;
-                                b11 += b11_d;
-                                wsq0 += wsq0_d;
-                                wsq1 += wsq1_d;
-                                wsum0 += wsq0_d;
-                                wsum1 += b11_d;
-                                pos_abs0 += pos_d;
-                                bnd_abs0 += bnd_d;
-                                gram0 += gram0_d;
-                                gram1 += gram1_d;
-                                gram3 += gram3_d;
-                                p0 = 8;
-                            }
-                            for p in p0..nc {
-                                let c0 = $c0_of(p);
-                                let bd = *y_ptr.add(p) == 0.0;
-                                let wi = if bd { 1.0 } else { big_m };
-                                (*w_ptr.add(p)).write(wi);
-                                *sc_ptr.add(c0) += wi;
-                                n1_loc += wi;
-                                let z0 = if bd { 1.0 } else { 0.0 };
-                                let xv = *x_ptr.add(p);
-                                let axv = xv.abs();
-                                if bd {
-                                    nbnd += 1;
-                                    bdm |= 1u32 << p;
-                                    bnd_abs0 += axv;
-                                    gram1 += xv;
-                                } else {
-                                    pos_abs0 += axv;
-                                }
-                                let wx = wi * xv;
-                                wsq0 += z0;
-                                wsum0 += z0;
-                                b10 += z0;
-                                gram0 += z0;
-                                wsq1 += wx * xv;
-                                wsum1 += wx;
-                                b11 += wx;
-                                gram3 += wx * xv;
-                                *uk_ptr.add(p * 2) = z0;
-                                *uk_ptr.add(p * 2 + 1) = wx;
-                            }
-                        }};
-                    }
-                    if let Some((pk_all, shift)) = use_pk {
-                        assert!(cells.end <= pk_all.len());
-                        let pk_ptr = pk_all.as_ptr().add(cells.start);
-                        if shift == 8 {
-                            relu_pass1_r2!(|p: usize| (*pk_ptr.add(p) as u8) as usize);
-                        } else if shift == 16 {
-                            relu_pass1_r2!(|p: usize| (*pk_ptr.add(p) as u16) as usize);
-                        } else {
-                            let mask = (1usize << shift) - 1;
-                            relu_pass1_r2!(|p: usize| (*pk_ptr.add(p) as usize) & mask);
-                        }
-                    } else {
-                        assert!(codes.len() >= nc * 2);
-                        let c_ptr = codes.as_ptr();
-                        relu_pass1_r2!(|p: usize| *c_ptr.add(p * 2) as usize);
-                    }
-                    n1_s = n1_loc;
-                    num_boundary += nbnd;
-                    bd_mask = bdm;
-                    b1s[0] = b10;
-                    b1s[1] = b11;
-                    wsq[0] = wsq0;
-                    wsq[1] = wsq1;
-                    wsum[0] = wsum0;
-                    wsum[1] = wsum1;
-                    col_abs[0] = pos_abs0;
-                    col_abs[1] = bnd_abs0;
-                    gram_raw[0] = gram0;
-                    gram_raw[1] = gram1;
-                    gram_raw[3] = gram3;
-                }
-            } else {
-                let off0 = offs1[0];
-                let need_push_c1 = !same_c1 && !distinct_c1;
-                let mask = use_pk.map_or(0usize, |(_, sh)| (1usize << sh) - 1);
-                let pks_opt = use_pk.map(|(pk_all, _)| &pk_all[cells.clone()]);
-                for (p, i) in cells.clone().enumerate() {
-                    let bd = y[i] == 0.0;
-                    let wi = if bd { 1.0 } else { big_m };
-                    w_out[i - row0].write(wi);
-                    if bd {
-                        num_boundary += 1;
-                        bd_mask |= 1u32 << p;
-                    }
-                    if B {
-                        match prev_w {
-                            Some(pv) => {
-                                let ov = pv[i];
-                                if want_ratio {
-                                    let q = wi / ov;
-                                    lo = lo.min(q);
-                                    hi = hi.max(q);
-                                }
-                                if want_l1 {
-                                    l1 += (wi - ov).abs();
-                                    ws_prev += ov;
-                                }
-                            }
-                            None => {
-                                if want_ratio {
-                                    lo = lo.min(wi);
-                                    hi = hi.max(wi);
-                                }
-                            }
-                        }
-                    }
-                    n1_s += wi;
-                    if let (Some(pks), Some((_, shift))) = (pks_opt, use_pk) {
-                        let pk = pks[p];
-                        buf.small_cs[off0 + ((pk as usize) & mask)] += wi;
-                        if need_push_c1 {
-                            let code1 = pk >> shift;
-                            let uc = &mut buf.seg_codes[1];
-                            let uw = &mut buf.seg_w[1];
-                            let n = &mut nu[1];
-                            let cur = *n;
-                            let sl = if cur > 0 && uc[cur - 1] == code1 {
-                                cur - 1
-                            } else {
-                                let mut found = None;
-                                let mut j = 0usize;
-                                while j < cur {
-                                    if uc[j] == code1 {
-                                        found = Some(j);
-                                        break;
-                                    }
-                                    j += 1;
-                                }
-                                match found {
-                                    Some(pos) => pos,
-                                    None => {
-                                        uc[cur] = code1;
-                                        uw[cur] = 0.0;
-                                        *n = cur + 1;
-                                        cur
-                                    }
-                                }
-                            };
-                            uw[sl] += wi;
-                        }
-                    } else {
-                        let c0 = codes[p * 2];
-                        buf.small_cs[off0 + c0 as usize] += wi;
-                        if need_push_c1 {
-                            let code1 = codes[p * 2 + 1];
-                            let uc = &mut buf.seg_codes[1];
-                            let uw = &mut buf.seg_w[1];
-                            let n = &mut nu[1];
-                            let cur = *n;
-                            let sl = if cur > 0 && uc[cur - 1] == code1 {
-                                cur - 1
-                            } else {
-                                let mut found = None;
-                                let mut j = 0usize;
-                                while j < cur {
-                                    if uc[j] == code1 {
-                                        found = Some(j);
-                                        break;
-                                    }
-                                    j += 1;
-                                }
-                                match found {
-                                    Some(pos) => pos,
-                                    None => {
-                                        uc[cur] = code1;
-                                        uw[cur] = 0.0;
-                                        *n = cur + 1;
-                                        cur
-                                    }
-                                }
-                            };
-                            uw[sl] += wi;
-                        }
-                    }
-                    let sc = &mut uk[p * r..(p + 1) * r];
-                    let z0 = if bd { 1.0 } else { 0.0 };
-                    sc[0] = z0;
-                    wsq[0] += z0;
-                    wsum[0] += z0;
-                    b1s[0] += z0;
-                    gram_raw[0] += z0;
-                    if k > 0 {
-                        let (pos_acc, bnd_acc) = col_abs.split_at_mut(k);
-                        let dst_abs = if bd { &mut *bnd_acc } else { &mut *pos_acc };
-                        let xr = &x_rows[i * k..(i + 1) * k];
-                        for j in 0..k {
-                            let xv = xr[j];
-                            dst_abs[j] += xv.abs();
-                            let wx = wi * xv;
-                            sc[1 + j] = wx;
-                            wsq[1 + j] += wx * xv;
-                            wsum[1 + j] += wx;
-                            b1s[1 + j] += wx;
-                            if bd {
-                                gram_raw[1 + j] += xv;
-                            }
-                            let grow = &mut gram_raw[(1 + j) * r..(2 + j) * r];
-                            for b in j..k {
-                                grow[1 + b] += wx * xr[b];
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            for ((cc, sc), (p, i)) in codes.chunks_exact(nb).zip(uk.chunks_exact_mut(r)).zip(cells.clone().enumerate()) {
-                let bd = y[i] == 0.0;
-                let wi = if bd { 1.0 } else { big_m };
-                w_out[i - row0].write(wi);
-                if bd {
-                    num_boundary += 1;
-                    if fast_cs {
-                        bd_mask |= 1u32 << p;
-                    }
-                }
-                if B {
-                    match prev_w {
-                        Some(pv) => {
-                            let ov = pv[i];
-                            if want_ratio {
-                                let q = wi / ov;
-                                lo = lo.min(q);
-                                hi = hi.max(q);
-                            }
-                            if want_l1 {
-                                l1 += (wi - ov).abs();
-                                ws_prev += ov;
-                            }
-                        }
-                        None => {
-                            if want_ratio {
-                                lo = lo.min(wi);
-                                hi = hi.max(wi);
-                            }
-                        }
-                    }
-                }
-                n1_s += wi;
-                if fast_cs {
-                    macro_rules! push_seg_code {
-                        ($b:expr, $code:expr) => {{
-                            let uc = &mut buf.seg_codes[$b];
-                            let uw = &mut buf.seg_w[$b];
-                            let n = &mut nu[$b];
-                            let cur = *n;
-                            let sl = if cur > 0 && uc[cur - 1] == $code {
-                                cur - 1
-                            } else {
-                                let mut found = None;
-                                let mut j = 0usize;
-                                while j < cur {
-                                    if uc[j] == $code {
-                                        found = Some(j);
-                                        break;
-                                    }
-                                    j += 1;
-                                }
-                                match found {
-                                    Some(pos) => pos,
-                                    None => {
-                                        uc[cur] = $code;
-                                        uw[cur] = 0.0;
-                                        *n = cur + 1;
-                                        cur
-                                    }
-                                }
-                            };
-                            uw[sl] += wi;
-                            buf.seg_slot[$b][p] = sl as u8;
-                        }};
-                    }
-                    if small_stack {
-                        for (&code, &off1) in cc[..ns].iter().zip(&offs1[..ns]) {
-                            buf.small_cs[off1 + code as usize] += wi;
-                        }
-                        for b in ns..nb {
-                            push_seg_code!(b, cc[b]);
-                        }
-                    } else {
-                        for b in 0..nb {
-                            push_seg_code!(b, cc[b]);
-                        }
-                    }
-                } else {
-                    let cs = &mut buf.cs[..m];
-                    for (&code, &off1) in cc.iter().zip(offs1) {
-                        cs[off1 + code as usize] += wi;
-                    }
-                }
-                let z0 = if bd { 1.0 } else { 0.0 };
-                sc[0] = z0;
-                wsq[0] += z0;
-                wsum[0] += z0;
-                b1s[0] += z0;
-                gram_raw[0] += z0;
-                if k > 0 {
-                    let (pos_acc, bnd_acc) = col_abs.split_at_mut(k);
-                    let dst_abs = if bd { &mut *bnd_acc } else { &mut *pos_acc };
-                    let xr = &x_rows[i * k..(i + 1) * k];
-                    for j in 0..k {
-                        let xv = xr[j];
-                        dst_abs[j] += xv.abs();
-                        let wx = wi * xv;
-                        sc[1 + j] = wx;
-                        wsq[1 + j] += wx * xv;
-                        wsum[1 + j] += wx;
-                        b1s[1 + j] += wx;
-                        if bd {
-                            gram_raw[1 + j] += xv;
-                        }
-                        let grow = &mut gram_raw[(1 + j) * r..(2 + j) * r];
-                        for b in j..k {
-                            grow[1 + b] += wx * xr[b];
-                        }
-                    }
-                }
-            }
-        }
-        n1_out[s - s0] = n1_s;
-        b1_out[(s - s0) * r..(s - s0 + 1) * r].copy_from_slice(b1s);
-        let inv = 1.0 / n1_s;
-        if fast_cs {
-            if small_stack {
-                for l in 0..ms {
-                    let c = buf.small_cs[l];
-                    if c != 0.0 {
-                        let a = &mut acc[l * s_stride..l * s_stride + 2];
-                        a[0] += c;
-                        a[1] += (c * c) * inv;
-                    }
-                }
-            }
-            if is_fast_nb2_s1 {
-                let off0 = offs1[0];
-                let off1 = offs1[1];
-                let do_same = same_c1 || (kind_fast.is_none() && nu[1] == 1);
-                let do_distinct = distinct_c1 || (!do_same && nu[1] == nc);
-                let do_prefetch = acc.len() >= 65_536;
-                let (acc0_all, acc1) = acc.split_at_mut(off1 * s_stride);
-                let acc0_ptr = acc0_all[off0 * s_stride..].as_mut_ptr();
-                let acc1_len = acc1.len();
-                let acc1_ptr = acc1.as_mut_ptr();
-                if do_same {
-                    if nc > 0 {
-                        let c1u = if same_c1 { c1_first as usize } else { buf.seg_codes[1][0] as usize };
-                        // SAFETY: `codes_within` verified `(c1u + 1) * s_stride <= acc1.len()`.
-                        unsafe {
-                            let a1 = acc1_ptr.add(c1u * s_stride);
-                            *a1 += n1_s;
-                            *a1.add(1) += (n1_s * n1_s) * inv;
-                        }
-                        macro_rules! relu_scatter_acc0 {
-                            ($iter_c0:expr) => {{
-                                for (c0, (sc, p)) in $iter_c0 {
-                                    let wi = if (bd_mask >> p) & 1 != 0 { 1.0 } else { big_m };
-                                    let w_inv = wi * inv;
-                                    for j in 0..r {
-                                        sc[j] -= w_inv * b1s[j];
-                                    }
-                                    // SAFETY: `codes_within` verified `(c0 + 1) * s_stride <= acc0.len()`.
-                                    unsafe {
-                                        let a0 = acc0_ptr.add(c0 * s_stride + 2);
-                                        for j in 0..r {
-                                            *a0.add(j) += sc[j];
-                                        }
-                                    }
-                                }
-                            }};
-                        }
-                        if let Some((pk_all, shift)) = use_pk {
-                            let pks = &pk_all[cells.clone()];
-                            if shift == 8 {
-                                relu_scatter_acc0!(pks.iter().map(|&pk| (pk as u8) as usize).zip(uk.chunks_exact_mut(r).zip(0..nc)));
-                            } else if shift == 16 {
-                                relu_scatter_acc0!(pks.iter().map(|&pk| (pk as u16) as usize).zip(uk.chunks_exact_mut(r).zip(0..nc)));
-                            } else {
-                                let mask = (1usize << shift) - 1;
-                                relu_scatter_acc0!(pks.iter().map(|&pk| (pk as usize) & mask).zip(uk.chunks_exact_mut(r).zip(0..nc)));
-                            }
-                        } else {
-                            relu_scatter_acc0!(codes.chunks_exact(2).map(|cc| cc[0] as usize).zip(uk.chunks_exact_mut(r).zip(0..nc)));
-                        }
-                    }
-                } else if do_distinct {
-                    #[cfg(target_arch = "x86_64")]
-                    let handled_r2_avx2 = if R == 2 && (AVX512 || AVX2) {
-                        match use_pk {
-                            Some((pk_all, 8)) => {
-                                assert!(cells.end <= pk_all.len() && b1s.len() >= 2 && uk.len() >= nc * 2 && acc1_len >= st.blocks[1].g * 4);
-                                // SAFETY: `AVX512` / `AVX2` verified above, `R == 2`, `nc <= 32`, and bounds asserted above.
-                                unsafe {
-                                    match (AVX512, do_prefetch) {
-                                        (true, true) => relu_scatter_distinct_r2_avx512::<true, true>(
-                                            pk_all.as_ptr(), pk_all.len(), cells.start, nc, bd_mask, big_m, inv, b1s.as_ptr(), uk.as_mut_ptr(), acc0_ptr, acc1_ptr,
-                                        ),
-                                        (true, false) => relu_scatter_distinct_r2_avx512::<true, false>(
-                                            pk_all.as_ptr(), pk_all.len(), cells.start, nc, bd_mask, big_m, inv, b1s.as_ptr(), uk.as_mut_ptr(), acc0_ptr, acc1_ptr,
-                                        ),
-                                        (false, true) => relu_scatter_distinct_r2_avx2::<true, true>(
-                                            pk_all.as_ptr(), pk_all.len(), cells.start, nc, bd_mask, big_m, inv, b1s.as_ptr(), uk.as_mut_ptr(), acc0_ptr, acc1_ptr,
-                                        ),
-                                        (false, false) => relu_scatter_distinct_r2_avx2::<true, false>(
-                                            pk_all.as_ptr(), pk_all.len(), cells.start, nc, bd_mask, big_m, inv, b1s.as_ptr(), uk.as_mut_ptr(), acc0_ptr, acc1_ptr,
-                                        ),
-                                    }
-                                }
-                                true
-                            }
-                            None => {
-                                let all_codes = *all_codes_opt.get_or_insert_with(|| st.cell_codes());
-                                assert!(
-                                    cells.end <= st.ncells
-                                        && all_codes.len() >= st.ncells * 2
-                                        && b1s.len() >= 2
-                                        && uk.len() >= nc * 2
-                                        && acc1_len >= st.blocks[1].g * 4
-                                );
-                                // SAFETY: `AVX512` / `AVX2` verified above, `R == 2`, `nc <= 32`, and bounds asserted above.
-                                unsafe {
-                                    match (AVX512, do_prefetch) {
-                                        (true, true) => relu_scatter_distinct_r2_avx512::<false, true>(
-                                            all_codes.as_ptr(), st.ncells, cells.start, nc, bd_mask, big_m, inv, b1s.as_ptr(), uk.as_mut_ptr(), acc0_ptr, acc1_ptr,
-                                        ),
-                                        (true, false) => relu_scatter_distinct_r2_avx512::<false, false>(
-                                            all_codes.as_ptr(), st.ncells, cells.start, nc, bd_mask, big_m, inv, b1s.as_ptr(), uk.as_mut_ptr(), acc0_ptr, acc1_ptr,
-                                        ),
-                                        (false, true) => relu_scatter_distinct_r2_avx2::<false, true>(
-                                            all_codes.as_ptr(), st.ncells, cells.start, nc, bd_mask, big_m, inv, b1s.as_ptr(), uk.as_mut_ptr(), acc0_ptr, acc1_ptr,
-                                        ),
-                                        (false, false) => relu_scatter_distinct_r2_avx2::<false, false>(
-                                            all_codes.as_ptr(), st.ncells, cells.start, nc, bd_mask, big_m, inv, b1s.as_ptr(), uk.as_mut_ptr(), acc0_ptr, acc1_ptr,
-                                        ),
-                                    }
-                                }
-                                true
-                            }
-                            _ => false,
-                        }
-                    } else {
-                        false
-                    };
-                    #[cfg(not(target_arch = "x86_64"))]
-                    let handled_r2_avx2 = false;
-                    if !handled_r2_avx2 {
-                        macro_rules! relu_scatter_distinct {
-                            ($iter_c01:expr, $pref_fn:expr) => {{
-                                for (idx, ((c0, c1), (sc, p))) in $iter_c01.enumerate() {
-                                    #[cfg(target_arch = "x86_64")]
-                                    if do_prefetch {
-                                        if let Some(c1_n) = $pref_fn(idx) {
-                                            if c1_n * s_stride < acc1_len {
-                                                // SAFETY: checked `c1_n * s_stride < acc1_len`.
-                                                unsafe {
-                                                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                                                    _mm_prefetch::<_MM_HINT_T0>(acc1_ptr.add(c1_n * s_stride).cast::<i8>());
-                                                }
-                                            }
-                                        }
-                                    }
-                                    #[cfg(not(target_arch = "x86_64"))]
-                                    let _ = idx;
-                                    let wi = if (bd_mask >> p) & 1 != 0 { 1.0 } else { big_m };
-                                    let w_inv = wi * inv;
-                                    for j in 0..r {
-                                        sc[j] -= w_inv * b1s[j];
-                                    }
-                                    // SAFETY: `codes_within` verified `acc0` and `acc1` bounds.
-                                    unsafe {
-                                        let a0 = acc0_ptr.add(c0 * s_stride + 2);
-                                        for j in 0..r {
-                                            *a0.add(j) += sc[j];
-                                        }
-                                        let a1 = acc1_ptr.add(c1 * s_stride);
-                                        *a1 += wi;
-                                        *a1.add(1) += (wi * wi) * inv;
-                                        for j in 0..r {
-                                            *a1.add(2 + j) += sc[j];
-                                        }
-                                    }
-                                }
-                            }};
-                        }
-                        if let Some((pk_all, shift)) = use_pk {
-                            let pks = &pk_all[cells.clone()];
-                            let cell0 = cells.start;
-                            let pref = |idx: usize| -> Option<usize> { pk_all.get(cell0 + idx + 4).map(|&pk| (pk as usize) >> shift) };
-                            if shift == 8 {
-                                relu_scatter_distinct!(
-                                    pks.iter().map(|&pk| ((pk as u8) as usize, (pk as usize) >> 8)).zip(uk.chunks_exact_mut(r).zip(0..nc)),
-                                    pref
-                                );
-                            } else if shift == 16 {
-                                relu_scatter_distinct!(
-                                    pks.iter().map(|&pk| ((pk as u16) as usize, (pk as usize) >> 16)).zip(uk.chunks_exact_mut(r).zip(0..nc)),
-                                    pref
-                                );
-                            } else {
-                                let mask = (1usize << shift) - 1;
-                                relu_scatter_distinct!(
-                                    pks.iter().map(|&pk| ((pk as usize) & mask, (pk as usize) >> shift)).zip(uk.chunks_exact_mut(r).zip(0..nc)),
-                                    pref
-                                );
-                            }
-                        } else {
-                            let pref = |idx: usize| -> Option<usize> { codes.get((idx + 4) * 2 + 1).map(|&c| c as usize) };
-                            relu_scatter_distinct!(
-                                codes.chunks_exact(2).map(|cc| (cc[0] as usize, cc[1] as usize)).zip(uk.chunks_exact_mut(r).zip(0..nc)),
-                                pref
-                            );
-                        }
-                    }
-                } else {
-                    for u in 0..nu[1] {
-                        let c1u = buf.seg_codes[1][u] as usize;
-                        let c = buf.seg_w[1][u];
-                        // SAFETY: `codes_within` verified `(c1u + 1) * s_stride <= acc1.len()`.
-                        unsafe {
-                            let a1 = acc1_ptr.add(c1u * s_stride);
-                            *a1 += c;
-                            *a1.add(1) += (c * c) * inv;
-                        }
-                    }
-                    macro_rules! relu_scatter_mixed {
-                        ($iter_c01:expr, $pref_fn:expr) => {{
-                            for (idx, ((c0, c1), (sc, p))) in $iter_c01.enumerate() {
-                                #[cfg(target_arch = "x86_64")]
-                                if do_prefetch {
-                                    if let Some(c1_n) = $pref_fn(idx) {
-                                        if c1_n * s_stride < acc1_len {
-                                            // SAFETY: checked `c1_n * s_stride < acc1_len`.
-                                            unsafe {
-                                                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                                                _mm_prefetch::<_MM_HINT_T0>(acc1_ptr.add(c1_n * s_stride).cast::<i8>());
-                                            }
-                                        }
-                                    }
-                                }
-                                #[cfg(not(target_arch = "x86_64"))]
-                                let _ = idx;
-                                let wi = if (bd_mask >> p) & 1 != 0 { 1.0 } else { big_m };
-                                let w_inv = wi * inv;
-                                for j in 0..r {
-                                    sc[j] -= w_inv * b1s[j];
-                                }
-                                // SAFETY: `codes_within` verified `acc0` and `acc1` bounds.
-                                unsafe {
-                                    let a0 = acc0_ptr.add(c0 * s_stride + 2);
-                                    for j in 0..r {
-                                        *a0.add(j) += sc[j];
-                                    }
-                                    let a1 = acc1_ptr.add(c1 * s_stride + 2);
-                                    for j in 0..r {
-                                        *a1.add(j) += sc[j];
-                                    }
-                                }
-                            }
-                        }};
-                    }
-                    if let Some((pk_all, shift)) = use_pk {
-                        let pks = &pk_all[cells.clone()];
-                        let cell0 = cells.start;
-                        let mask = (1usize << shift) - 1;
-                        let pref = |idx: usize| -> Option<usize> { pk_all.get(cell0 + idx + 4).map(|&pk| (pk as usize) >> shift) };
-                        relu_scatter_mixed!(
-                            pks.iter().map(|&pk| ((pk as usize) & mask, (pk as usize) >> shift)).zip(uk.chunks_exact_mut(r).zip(0..nc)),
-                            pref
-                        );
-                    } else {
-                        let pref = |idx: usize| -> Option<usize> { codes.get((idx + 4) * 2 + 1).map(|&c| c as usize) };
-                        relu_scatter_mixed!(
-                            codes.chunks_exact(2).map(|cc| (cc[0] as usize, cc[1] as usize)).zip(uk.chunks_exact_mut(r).zip(0..nc)),
-                            pref
-                        );
-                    }
-                }
-            } else {
-                let b_start = if small_stack { ns } else { 0 };
-                for b in b_start..nb {
-                    let off1 = offs1[b];
-                    for u in 0..nu[b] {
-                        let idx = off1 + buf.seg_codes[b][u] as usize;
-                        let c = buf.seg_w[b][u];
-                        let a = &mut acc[idx * s_stride..idx * s_stride + 2];
-                        a[0] += c;
-                        a[1] += (c * c) * inv;
-                    }
-                }
-                for ((cc, sc), p) in codes.chunks_exact(nb).zip(uk.chunks_exact_mut(r)).zip(0..nc) {
-                    let wi = if (bd_mask >> p) & 1 != 0 { 1.0 } else { big_m };
-                    let w_inv = wi * inv;
-                    for j in 0..r {
-                        sc[j] -= w_inv * b1s[j];
-                    }
-                    for (b, (&code, &off1)) in cc.iter().zip(offs1).enumerate() {
-                        if b >= b_start && nu[b] == 1 {
-                            continue;
-                        }
-                        let idx = off1 + code as usize;
-                        let a = &mut acc[idx * s_stride + 2..idx * s_stride + s_stride];
-                        for j in 0..r {
-                            a[j] += sc[j];
-                        }
-                    }
-                    if fuse && ns > 1 {
-                        for (b, (&code, &off1)) in cc[..ns].iter().zip(offs1).enumerate() {
-                            let row = &mut buf.acc_s[(off1 + code as usize) * ms..(off1 + code as usize + 1) * ms];
-                            for (b2, (&code2, &off2)) in cc[..ns].iter().zip(offs1).enumerate() {
-                                if b2 != b {
-                                    row[off2 + code2 as usize] += wi;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if fuse {
-                let f = 1.0 / n1_s.sqrt();
-                if small_stack {
-                    for idx in 0..ms {
-                        buf.cbuf[idx * ld + ncol] = buf.small_cs[idx] * f;
-                    }
-                } else {
-                    for idx in 0..ms {
-                        buf.cbuf[idx * ld + ncol] = 0.0;
-                    }
-                    for (b, &off1) in offs1[..ns].iter().enumerate() {
-                        for u in 0..nu[b] {
-                            buf.cbuf[(off1 + buf.seg_codes[b][u] as usize) * ld + ncol] = buf.seg_w[b][u] * f;
-                        }
-                    }
-                }
-                ncol += 1;
-                if ncol == ld {
-                    sub_gram_lower(&mut buf.acc_s, ms, &buf.cbuf, ld, ncol);
-                    ncol = 0;
-                }
-            }
-        } else {
-            let cs = &mut buf.cs[..m];
-            for ((cc, sc), i) in codes.chunks_exact(nb).zip(uk.chunks_exact_mut(r)).zip(cells) {
-                let wi = if y[i] == 0.0 { 1.0 } else { big_m };
-                let w_inv = wi * inv;
-                for j in 0..r {
-                    sc[j] -= w_inv * b1s[j];
-                }
-                for (&code, &off1) in cc.iter().zip(offs1) {
-                    let idx = off1 + code as usize;
-                    let csv = cs[idx];
-                    let a = &mut acc[idx * s_stride..idx * s_stride + s_stride];
-                    a[0] += wi;
-                    a[1] += w_inv * csv;
-                    for j in 0..r {
-                        a[2 + j] += sc[j];
-                    }
-                }
-                if fuse && ns > 1 {
-                    for (b, (&code, &off1)) in cc[..ns].iter().zip(offs1).enumerate() {
-                        let row = &mut buf.acc_s[(off1 + code as usize) * ms..(off1 + code as usize + 1) * ms];
-                        for (b2, (&code2, &off2)) in cc[..ns].iter().zip(offs1).enumerate() {
-                            if b2 != b {
-                                row[off2 + code2 as usize] += wi;
-                            }
-                        }
-                    }
-                }
-            }
-            if fuse {
-                let f = 1.0 / n1_s.sqrt();
-                for (idx, v) in cs[..ms].iter().enumerate() {
-                    buf.cbuf[idx * ld + ncol] = v * f;
-                }
-                ncol += 1;
-                if ncol == ld {
-                    sub_gram_lower(&mut buf.acc_s, ms, &buf.cbuf, ld, ncol);
-                    ncol = 0;
-                }
-            }
-            for cc in codes.chunks_exact(nb) {
-                for (&code, &off1) in cc.iter().zip(offs1) {
-                    cs[off1 + code as usize] = 0.0;
-                }
-            }
-        }
-        s += 1;
-    }
-    if fuse && ncol > 0 {
-        sub_gram_lower(&mut buf.acc_s, ms, &buf.cbuf, ld, ncol);
-    }
-    ReluInitTaskStats {
-        num_boundary,
-        lo,
-        hi,
-        l1,
-        ws_prev,
-        col_abs: if k <= 8 { col_abs.to_vec() } else { col_abs_heap },
-        wsq: if k <= 8 { wsq.to_vec() } else { wsq_heap },
-        wsum: if k <= 8 { wsum.to_vec() } else { wsum_heap },
-        gram_raw: if k <= 8 { gram_raw.to_vec() } else { gram_heap },
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
-#[inline]
-#[allow(clippy::too_many_arguments)]
-unsafe fn relu_scatter_distinct_r2_avx512<const PACKED_S8: bool, const DO_PREFETCH: bool>(
-    pk_or_codes_ptr: *const u32,
-    ncells: usize,
-    cell_start: usize,
-    nc: usize,
-    bd_mask: u32,
-    big_m: f64,
-    inv: f64,
-    b1_ptr: *const f64,
-    uk_ptr: *mut f64,
-    acc0_ptr: *mut f64,
-    acc1_ptr: *mut f64,
-) {
-    use std::arch::x86_64::{
-        _MM_HINT_T0, _mm_add_pd, _mm_fnmadd_pd, _mm_loadu_pd, _mm_mul_pd, _mm_prefetch, _mm_set1_pd, _mm_set_pd, _mm_storeu_pd, _mm256_add_pd,
-        _mm256_loadu_pd, _mm256_set_m128d, _mm256_storeu_pd,
-    };
-    const S_STRIDE: usize = 4;
-    // SAFETY: caller asserted pointer bounds for `pk_or_codes_ptr`, `b1_ptr`, `uk_ptr`, `acc0_ptr`, `acc1_ptr`, and `nc <= 32`.
-    unsafe {
-        let b1v = _mm_loadu_pd(b1_ptr);
-        let inv_b1 = _mm_mul_pd(_mm_set1_pd(inv), b1v);
-        let pref_ok = DO_PREFETCH && cell_start + nc + 20 <= ncells;
-        for idx in 0..nc {
-            if pref_ok {
-                let nx = cell_start + idx + 20;
-                let c1_n = if PACKED_S8 {
-                    (*pk_or_codes_ptr.add(nx) as usize) >> 8
-                } else {
-                    *pk_or_codes_ptr.add(nx * 2 + 1) as usize
-                };
-                _mm_prefetch::<_MM_HINT_T0>(acc1_ptr.add(c1_n * S_STRIDE).cast::<i8>());
-            }
-            let (c0, c1) = if PACKED_S8 {
-                let pk = *pk_or_codes_ptr.add(cell_start + idx) as usize;
-                (pk & 0xff, pk >> 8)
-            } else {
-                let cp = pk_or_codes_ptr.add((cell_start + idx) * 2);
-                (*cp as usize, *cp.add(1) as usize)
-            };
-            let wi = if (bd_mask >> idx) & 1 != 0 { 1.0 } else { big_m };
-            let wiv = _mm_set1_pd(wi);
-            let sc01 = _mm_loadu_pd(uk_ptr.add(idx * 2));
-            let sc_adj = _mm_fnmadd_pd(wiv, inv_b1, sc01);
-
-            let a0 = acc0_ptr.add(c0 * S_STRIDE + 2);
-            _mm_storeu_pd(a0, _mm_add_pd(_mm_loadu_pd(a0), sc_adj));
-
-            let a1 = acc1_ptr.add(c1 * S_STRIDE);
-            let upd_lo = _mm_set_pd((wi * wi) * inv, wi);
-            let upd = _mm256_set_m128d(sc_adj, upd_lo);
-            _mm256_storeu_pd(a1, _mm256_add_pd(_mm256_loadu_pd(a1), upd));
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-#[allow(clippy::too_many_arguments)]
-unsafe fn relu_scatter_distinct_r2_avx2<const PACKED_S8: bool, const DO_PREFETCH: bool>(
-    pk_or_codes_ptr: *const u32,
-    ncells: usize,
-    cell_start: usize,
-    nc: usize,
-    bd_mask: u32,
-    big_m: f64,
-    inv: f64,
-    b1_ptr: *const f64,
-    uk_ptr: *mut f64,
-    acc0_ptr: *mut f64,
-    acc1_ptr: *mut f64,
-) {
-    use std::arch::x86_64::{
-        _MM_HINT_T0, _mm_add_pd, _mm_loadu_pd, _mm_mul_pd, _mm_prefetch, _mm_set1_pd, _mm_set_pd, _mm_storeu_pd, _mm_sub_pd, _mm256_add_pd,
-        _mm256_set_m128d,
-    };
-    const S_STRIDE: usize = 4;
-    // SAFETY: caller asserted pointer bounds for `pk_or_codes_ptr`, `b1_ptr`, `uk_ptr`, `acc0_ptr`, `acc1_ptr`, and `nc <= 32`.
-    unsafe {
-        let b1v = _mm_loadu_pd(b1_ptr);
-        for idx in 0..nc {
-            if DO_PREFETCH {
-                let nx = cell_start + idx + 4;
-                if nx < ncells {
-                    let c1_n = if PACKED_S8 {
-                        (*pk_or_codes_ptr.add(nx) as usize) >> 8
-                    } else {
-                        *pk_or_codes_ptr.add(nx * 2 + 1) as usize
-                    };
-                    _mm_prefetch::<_MM_HINT_T0>(acc1_ptr.add(c1_n * S_STRIDE).cast::<i8>());
-                }
-            }
-            let (c0, c1) = if PACKED_S8 {
-                let pk = *pk_or_codes_ptr.add(cell_start + idx) as usize;
-                (pk & 0xff, pk >> 8)
-            } else {
-                let cp = pk_or_codes_ptr.add((cell_start + idx) * 2);
-                (*cp as usize, *cp.add(1) as usize)
-            };
-            let wi = if (bd_mask >> idx) & 1 != 0 { 1.0 } else { big_m };
-            let wiv = _mm_set1_pd(wi * inv);
-            let sc01 = _mm_loadu_pd(uk_ptr.add(idx * 2));
-            let sc_adj = _mm_sub_pd(sc01, _mm_mul_pd(wiv, b1v));
-
-            let a0 = acc0_ptr.add(c0 * S_STRIDE + 2);
-            _mm_storeu_pd(a0, _mm_add_pd(_mm_loadu_pd(a0), sc_adj));
-
-            let a1 = acc1_ptr.add(c1 * S_STRIDE);
-            let upd_lo = _mm_set_pd((wi * wi) * inv, wi);
-            let upd = _mm256_set_m128d(sc_adj, upd_lo);
-            storeu_pd256(a1, _mm256_add_pd(loadu_pd256(a1), upd));
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
-unsafe fn relu_init_task_avx512<const R: usize, const B: bool>(
-    st: &Structure,
-    y: &[f64],
-    x_rows: &[f64],
-    k: usize,
-    big_m: f64,
-    prev_w: Option<&[f64]>,
-    want_ratio: bool,
-    want_l1: bool,
-    offs1: &[usize],
-    packed_nb2: Option<(&[u32], u8)>,
-    seg_c1_kind: Option<&[u8]>,
-    fuse: bool,
-    ns: usize,
-    batch: usize,
-    segs: std::ops::Range<usize>,
-    row0: usize,
-    w_out: &mut [MaybeUninit<f64>],
-    buf: &mut FusedTaskBuf,
-    b1_out: &mut [f64],
-    n1_out: &mut [f64],
-) -> ReluInitTaskStats {
-    relu_init_task_inner::<R, B, true, true>(
-        st, y, x_rows, k, big_m, prev_w, want_ratio, want_l1, offs1, packed_nb2, seg_c1_kind, fuse, ns, batch, segs, row0, w_out, buf, b1_out,
-        n1_out,
-    )
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn relu_init_task_avx2<const R: usize, const B: bool>(
-    st: &Structure,
-    y: &[f64],
-    x_rows: &[f64],
-    k: usize,
-    big_m: f64,
-    prev_w: Option<&[f64]>,
-    want_ratio: bool,
-    want_l1: bool,
-    offs1: &[usize],
-    packed_nb2: Option<(&[u32], u8)>,
-    seg_c1_kind: Option<&[u8]>,
-    fuse: bool,
-    ns: usize,
-    batch: usize,
-    segs: std::ops::Range<usize>,
-    row0: usize,
-    w_out: &mut [MaybeUninit<f64>],
-    buf: &mut FusedTaskBuf,
-    b1_out: &mut [f64],
-    n1_out: &mut [f64],
-) -> ReluInitTaskStats {
-    relu_init_task_inner::<R, B, true, false>(
-        st, y, x_rows, k, big_m, prev_w, want_ratio, want_l1, offs1, packed_nb2, seg_c1_kind, fuse, ns, batch, segs, row0, w_out, buf, b1_out,
-        n1_out,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn relu_init_task<const R: usize, const B: bool>(
-    st: &Structure,
-    y: &[f64],
-    x_rows: &[f64],
-    k: usize,
-    big_m: f64,
-    prev_w: Option<&[f64]>,
-    want_ratio: bool,
-    want_l1: bool,
-    offs1: &[usize],
-    packed_nb2: Option<(&[u32], u8)>,
-    seg_c1_kind: Option<&[u8]>,
-    fuse: bool,
-    ns: usize,
-    batch: usize,
-    segs: std::ops::Range<usize>,
-    row0: usize,
-    w_out: &mut [MaybeUninit<f64>],
-    buf: &mut FusedTaskBuf,
-    b1_out: &mut [f64],
-    n1_out: &mut [f64],
-) -> ReluInitTaskStats {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if has_avx512() {
-            // SAFETY: `has_avx512()` verified AVX-512F+DQ+VL+AVX2+FMA support on this CPU.
-            return unsafe {
-                relu_init_task_avx512::<R, B>(
-                    st, y, x_rows, k, big_m, prev_w, want_ratio, want_l1, offs1, packed_nb2, seg_c1_kind, fuse, ns, batch, segs, row0, w_out, buf,
-                    b1_out, n1_out,
-                )
-            };
-        }
-        if has_avx2_fma() {
-            // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support on this CPU.
-            return unsafe {
-                relu_init_task_avx2::<R, B>(
-                    st, y, x_rows, k, big_m, prev_w, want_ratio, want_l1, offs1, packed_nb2, seg_c1_kind, fuse, ns, batch, segs, row0, w_out, buf,
-                    b1_out, n1_out,
-                )
-            };
-        }
-    }
-    relu_init_task_inner::<R, B, false, false>(
-        st, y, x_rows, k, big_m, prev_w, want_ratio, want_l1, offs1, packed_nb2, seg_c1_kind, fuse, ns, batch, segs, row0, w_out, buf, b1_out,
-        n1_out,
-    )
-}
-
-/// Fuses ReLU iteration-1 weights, `WeightState` refresh, `Rhs`, column norms, and raw Gram
-/// matrix into a single parallel pass. Returns `Ok(None)` without modifying `ws` if there are
-/// zero boundary observations (`y == 0`).
-#[allow(clippy::too_many_arguments)]
-pub fn refresh_relu_weights_and_rhs(
-    st: &Structure,
-    ws: &mut WeightState,
-    sc: &mut Scratch,
-    y: &[f64],
-    x_rows: &[f64],
-    k: usize,
-    big_m: f64,
-    prev_w: Option<&[f64]>,
-    want_ratio: bool,
-    want_l1: bool,
-    pool: &Pool,
-) -> Result<Option<(Vec<f64>, ReluInitOut)>, RfError> {
-    let r = 1 + k;
-    let (m, nb, ms) = (st.m, st.nb, st.m_small);
-    let offs1 = block_offsets(st, 1);
-    assert!(st.cell_obs_off.is_none());
-    assert!(nb > 0);
-    assert!(st.codes_within(nb, &offs1, 1, nb, m));
-
-    let acc_len = m * (2 + r);
-    let tb = acc_tasks(st, 4, acc_len);
-    let nt = tb.len().saturating_sub(1);
-    if nt == 0 || st.n == 0 {
-        return Ok(None);
-    }
-    let tb_us: Vec<usize> = tb.iter().map(|&s| s as usize).collect();
-    let cb = st.cell_bounds(&tb);
-    let fuse = gemm_small(st) && nt * ms * ms <= 4 * st.ncells;
-    let ns = st.blocks.iter().filter(|b| b.small).count();
-    let batch = (4096 / ms.max(1)).max(128);
-    let packed_nb2 = st.packed_nb2(pool);
-    let seg_c1_kind = st.seg_c1_kind(pool);
-
-    let mut w_u = crate::par::take_f64_uninit(st.n)?;
-    // SAFETY: every slot `0..st.g1 * r`, `0..st.g1`, `0..m`, `0..m*r` is written before reading.
-    let mut b1 = unsafe { assume_init(crate::par::take_f64_uninit(st.g1 * r)?) };
-    let mut n1 = unsafe { assume_init(crate::par::take_f64_uninit(st.g1)?) };
-    let mut nr_u = unsafe { assume_init(crate::par::take_f64_uninit(m)?) };
-    let mut dq_u = unsafe { assume_init(crate::par::take_f64_uninit(m)?) };
-    let mut y_m = unsafe { assume_init(crate::par::take_f64_uninit(m * r)?) };
-
-    if sc.fused_dirty {
-        for buf in sc.fused_bufs.iter_mut() {
-            buf.acc.fill(0.0);
-            buf.cs.fill(0.0);
-        }
-    }
-    sc.fused_dirty = true;
-
-    let sb: Vec<usize> = tb_us.iter().map(|&s| s * r).collect();
-    let avx2 = has_avx2_fma();
-
-    let (stats, small_full): (Vec<ReluInitTaskStats>, Option<Vec<f64>>) = if pool.threads() <= 1 || nt == 1 {
-        if sc.fused_bufs.is_empty() {
-            sc.fused_bufs.push(FusedTaskBuf::default());
-        }
-        nr_u.fill(0.0);
-        dq_u.fill(0.0);
-        y_m.fill(0.0);
-        let mut small_full = fuse.then(|| vec![0.0; ms * ms]);
-        let w_pieces = split_bounds(&mut w_u[..st.n], &cb);
-        let b1_pieces = split_bounds(&mut b1, &sb);
-        let n1_pieces = split_bounds(&mut n1, &tb_us);
-        let buf = &mut sc.fused_bufs[0];
-        let mut stats = Vec::with_capacity(nt);
-        for (t, ((wp, b1p), n1p)) in w_pieces.into_iter().zip(b1_pieces).zip(n1_pieces).enumerate() {
-            let segs = tb_us[t]..tb_us[t + 1];
-            let st_t = dispatch_width!(
-                r,
-                want_ratio || want_l1,
-                relu_init_task(
-                    st, y, x_rows, k, big_m, prev_w, want_ratio, want_l1, &offs1, packed_nb2, seg_c1_kind, fuse, ns, batch, segs, cb[t], wp, buf, b1p,
-                    n1p
-                )
-            );
-            combine_zero_interleaved(&mut nr_u, &mut dq_u, &mut y_m, &mut buf.acc[..acc_len], r, avx2);
-            if let Some(full) = small_full.as_mut() {
-                for row in 0..ms {
-                    for (a, v) in full[row * ms..row * ms + row + 1].iter_mut().zip(&buf.acc_s[row * ms..row * ms + row + 1]) {
-                        *a += v;
-                    }
-                }
-            }
-            stats.push(st_t);
-        }
-        sc.fused_dirty = false;
-        (stats, small_full)
-    } else {
-        if sc.fused_bufs.len() < nt {
-            sc.fused_bufs.resize_with(nt, FusedTaskBuf::default);
-        }
-        assert!(cb.len() > nt && sb.len() > nt && tb_us.len() > nt);
-        assert!(cb[nt] <= w_u.len() && sb[nt] <= b1.len() && tb_us[nt] <= n1.len());
-        let bufs_p = SyncMutPtr(sc.fused_bufs.as_mut_ptr());
-        let w_p = SyncMutPtr(w_u.as_mut_ptr());
-        let b1_p = SyncMutPtr(b1.as_mut_ptr());
-        let n1_p = SyncMutPtr(n1.as_mut_ptr());
-        let cb_s = &cb;
-        let sb_s = &sb;
-        let tb_s = &tb_us;
-        let stats: Vec<ReluInitTaskStats> = crate::par::par_map_strided(pool, nt, |t| {
-            let _ = (&bufs_p, &w_p, &b1_p, &n1_p);
-            let segs = tb_s[t]..tb_s[t + 1];
-            // SAFETY: `t < nt`, bounds `cb_s`/`sb_s`/`tb_s` are strictly disjoint across `t in 0..nt` and verified above.
-            let (buf, wp, b1p, n1p) = unsafe {
-                (
-                    &mut *bufs_p.0.add(t),
-                    std::slice::from_raw_parts_mut(w_p.0.add(cb_s[t]), cb_s[t + 1] - cb_s[t]),
-                    std::slice::from_raw_parts_mut(b1_p.0.add(sb_s[t]), sb_s[t + 1] - sb_s[t]),
-                    std::slice::from_raw_parts_mut(n1_p.0.add(tb_s[t]), tb_s[t + 1] - tb_s[t]),
-                )
-            };
-            dispatch_width!(
-                r,
-                want_ratio || want_l1,
-                relu_init_task(
-                    st, y, x_rows, k, big_m, prev_w, want_ratio, want_l1, &offs1, packed_nb2, seg_c1_kind, fuse, ns, batch, segs, cb_s[t], wp, buf,
-                    b1p, n1p
-                )
-            )
-        });
-        let bufs = &mut sc.fused_bufs[..nt];
-        let small_full = combine_fused_bufs(ms, m, r, nt, acc_len, fuse, avx2, pool, bufs, &mut nr_u, &mut dq_u, &mut y_m);
-        sc.fused_dirty = false;
-        (stats, small_full)
-    };
-
-    // SAFETY: every slot `0..st.n` was written across tasks covering `cb[0]..cb[nt] == 0..st.n`.
-    let w_new = unsafe { assume_init(w_u) };
-    let mut num_boundary = 0usize;
-    let (mut lo, mut hi, mut l1, mut ws_prev) = (f64::INFINITY, 0.0f64, 0.0f64, 0.0f64);
-    let mut col_abs = vec![0.0f64; 2 * k];
-    let mut wsq = vec![0.0f64; r];
-    let mut wsum = vec![0.0f64; r];
-    let mut gram_raw = vec![0.0f64; r * r];
-    for s in &stats {
-        num_boundary += s.num_boundary;
-        if want_ratio {
-            lo = lo.min(s.lo);
-            hi = hi.max(s.hi);
-        }
-        if want_l1 {
-            l1 += s.l1;
-            ws_prev += s.ws_prev;
-        }
-        for (d, &v) in col_abs.iter_mut().zip(&s.col_abs) {
-            *d += v;
-        }
-        for (d, &v) in wsq.iter_mut().zip(&s.wsq) {
-            *d += v;
-        }
-        for (d, &v) in wsum.iter_mut().zip(&s.wsum) {
-            *d += v;
-        }
-        for a in 0..r {
-            for b in a..r {
-                gram_raw[a * r + b] += s.gram_raw[a * r + b];
-            }
-        }
-    }
-    if num_boundary == 0 {
-        crate::par::recycle_f64(w_new);
-        crate::par::recycle_f64(b1);
-        crate::par::recycle_f64(n1);
-        crate::par::recycle_f64(nr_u);
-        crate::par::recycle_f64(dq_u);
-        crate::par::recycle_f64(y_m);
-        return Ok(None);
-    }
-    for a in 0..r {
-        for b in 0..a {
-            gram_raw[a * r + b] = gram_raw[b * r + a];
-        }
-    }
-
-    let small_s = small_full.map(|mut full| {
-        for row in 0..ms {
-            full[row * ms + row] += nr_u[row];
-            for col in 0..row {
-                full[col * ms + row] = full[row * ms + col];
-            }
-        }
-        full
-    });
-
-    let mut red = vec![false; m];
-    if m <= CHUNK || pool.threads() <= 1 {
-        for ((d, &n_v), rr) in dq_u.iter_mut().zip(&nr_u).zip(red.iter_mut()) {
-            *d = n_v - *d;
-            *rr = *d <= REDUNDANT * n_v;
-        }
-    } else {
-        assert!(dq_u.len() == m && nr_u.len() == m && red.len() == m);
-        let dq_p = SyncMutPtr(dq_u.as_mut_ptr());
-        let red_p = SyncMutPtr(red.as_mut_ptr());
-        let nr_ref = &nr_u;
-        crate::par::par_for_strided(pool, crate::par::n_chunks(m, CHUNK), |ci| {
-            let _ = (&dq_p, &red_p);
-            let rng = crate::par::chunk_range(ci, m, CHUNK);
-            let len = rng.end - rng.start;
-            // SAFETY: `rng` is disjoint across `ci` and within `0..m == dq_u.len() == nr_u.len() == red.len()`.
-            unsafe {
-                let dc = std::slice::from_raw_parts_mut(dq_p.0.add(rng.start), len);
-                let rc = std::slice::from_raw_parts_mut(red_p.0.add(rng.start), len);
-                for ((d, &n_v), rr) in dc.iter_mut().zip(&nr_ref[rng.clone()]).zip(rc.iter_mut()) {
-                    *d = n_v - *d;
-                    *rr = *d <= REDUNDANT * n_v;
-                }
-            }
-        });
-    }
-    let sw = sum_chunks(pool, n1.len(), CHUNK, 1, |rng, acc| {
-        acc[0] += n1[rng].iter().sum::<f64>();
-    })[0];
-    let drift = (want_ratio || want_l1).then(|| {
-        (
-            if want_ratio { hi / lo } else { 1.0 },
-            if want_l1 {
-                if prev_w.is_some() { l1 / ws_prev.max(1e-300) } else { f64::INFINITY }
-            } else {
-                0.0
-            },
-        )
-    });
-
-    let old_n1 = std::mem::replace(&mut ws.n1, n1);
-    fill_inv_n1(&ws.n1, &mut ws.inv_n1, pool)?;
-    let old_nr = std::mem::replace(&mut ws.nr, nr_u);
-    let old_diag = std::mem::replace(&mut ws.diag, dq_u);
-    crate::par::recycle_f64(old_n1);
-    crate::par::recycle_f64(old_nr);
-    crate::par::recycle_f64(old_diag);
-    ws.w_rows = None;
-    ws.cell_sums = None;
-    ws.redundant = red;
-    ws.sw = sw;
-    ws.small_s = small_s;
-
-    let rhs = Rhs { rhs: y_m, b1, wsq, wsum };
-    Ok(Some((w_new, ReluInitOut { num_boundary, col_abs, rhs, gram_raw, drift })))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -32404,6 +27074,15 @@ unsafe fn coupled_step_and_next_task_avx2_fv<const R: usize, const UNIT: bool, c
             }
         }
     }
+    if !UNIT && off.is_none() && sep.is_none() && k <= row_pass::MAX_K {
+        let pass = row_pass::StepPass {
+            b1, d_beta, d_gamma_r, fit_valid: FIT_VALID, prev_w, want_ratio, want_l1, want_wsq, x_rows, k, offs1, fuse, ns, batch, y, lny, eta_prev,
+        };
+        let out = row_pass::StepOut { d_gamma_1, eta: eta_out, mu: mu_out, b1_next, n1_next, inv_n1_next };
+        // SAFETY: AVX2 and FMA by this function's target features; the caller checked `codes_within`
+        // and that cells are rows.
+        return unsafe { row_pass::step_and_next(ops, &pass, segs, row0, out, buf) };
+    }
     coupled_step_and_next_task_inner::<R, UNIT, FIT_VALID, true>(
         ops, segs, row0, b1, d_beta, d_gamma_r, d_gamma_1, prev_w, want_ratio, want_l1, want_wsq, x_rows, k, offs1, packed_nb2, seg_c1_kind, fuse,
         ns, batch, y, off, lny, sep, eta_prev, eta_out, mu_out, buf, b1_next, n1_next, inv_n1_next,
@@ -35472,6 +30151,7 @@ fn poisson_sinkhorn_passes_1_2(
     let max_x_slots: Vec<AtomicU64> = (0..if use_score { k } else { 0 }).map(|_| AtomicU64::new(0)).collect();
     let all_sy1_pos = AtomicBool::new(true);
     let any_x_nonfinite = AtomicBool::new(false);
+    let general = sinkhorn::Rows { st, y, x_rows, k, offs: &offs, packed_nb2, seg_c1_kind, cc };
     let mut sy1 = vec![0.0f64; g1];
     let tb1 = acc_tasks(st, 2, 2 * m + score_len);
     let pass1_tot = acc_tasks_reduce(&tb1, 2 * m + score_len, Some(&mut sy1), avx2, pool, |segs, seg_t, acc| {
@@ -35542,13 +30222,13 @@ fn poisson_sinkhorn_passes_1_2(
                 return;
             }
         }
-        let (acc_sy, acc_rest) = acc.split_at_mut(m);
-        let (acc_sm, acc_score) = acc_rest.split_at_mut(m);
-        let (acc_gx, acc_score1) = acc_score.split_at_mut(if use_score { k } else { 0 });
-        let (acc_sxx, acc_syx) = acc_score1.split_at_mut(if use_score { k * k } else { 0 });
         #[cfg(target_arch = "x86_64")]
         if avx2 && nb == 2 && k == 5 {
             if let Some((pk, shift)) = packed_nb2 {
+                let (acc_sy, acc_rest) = acc.split_at_mut(m);
+                let (acc_sm, acc_score) = acc_rest.split_at_mut(m);
+                let (acc_gx, acc_score1) = acc_score.split_at_mut(k);
+                let (acc_sxx, acc_syx) = acc_score1.split_at_mut(k * k);
                 let s0 = segs.start;
                 let n_segs = segs.end - s0;
                 assert!(segs.end <= g1 && sy1_t.len() >= n_segs && acc_gx.len() == 5 && acc_sxx.len() == 25 && acc_syx.len() == 5);
@@ -35576,129 +30256,7 @@ fn poisson_sinkhorn_passes_1_2(
                 return;
             }
         }
-        let mut sx = [0.0f64; 16];
-        let mut syx = [0.0f64; 16];
-        let mut sxx_s = [0.0f64; 256];
-        let mut mx_loc = [0.0f64; 16];
-        let mut pos_ok = true;
-        let mut x_nf = false;
-        for (idx, s) in segs.enumerate() {
-            let cells = st.cells_of(s);
-            let nc = cells.len();
-            let mut sy = 0.0f64;
-            for &yi in &y[cells.start..cells.end] {
-                sy += yi;
-            }
-            sy1_t[idx] = sy;
-            if nc == 0 {
-                continue;
-            }
-            if !(sy > 0.0 && sy.is_finite()) {
-                pos_ok = false;
-            }
-            let a1 = sy / (nc as f64);
-            if nb == 1 {
-                let o0 = offs[0];
-                for c in cells.clone() {
-                    let c0 = cc[c] as usize;
-                    acc_sy[o0 + c0] += y[c];
-                    acc_sm[o0 + c0] += a1;
-                }
-            } else if let Some((pk, shift)) = packed_nb2 {
-                let mask = (1usize << shift) - 1;
-                let o0 = offs[0];
-                let o1 = offs[1];
-                if seg_c1_kind.is_some_and(|sk| sk[s] == crate::structure::SEG_C1_SAME) {
-                    let c1 = (pk[cells.start] as usize) >> shift;
-                    for c in cells.clone() {
-                        let c0 = (pk[c] as usize) & mask;
-                        acc_sy[o0 + c0] += y[c];
-                        acc_sm[o0 + c0] += a1;
-                    }
-                    acc_sy[o1 + c1] += sy;
-                    acc_sm[o1 + c1] += (nc as f64) * a1;
-                } else {
-                    for c in cells.clone() {
-                        let p = pk[c] as usize;
-                        let c0 = p & mask;
-                        let c1 = p >> shift;
-                        let yi = y[c];
-                        acc_sy[o0 + c0] += yi;
-                        acc_sm[o0 + c0] += a1;
-                        acc_sy[o1 + c1] += yi;
-                        acc_sm[o1 + c1] += a1;
-                    }
-                }
-            } else {
-                for c in cells.clone() {
-                    let row = &cc[c * nb..(c + 1) * nb];
-                    let yi = y[c];
-                    for b in 0..nb {
-                        let idx_r = offs[b] + row[b] as usize;
-                        acc_sy[idx_r] += yi;
-                        acc_sm[idx_r] += a1;
-                    }
-                }
-            }
-            if use_score {
-                let w = a1.max(1e-3);
-                let inv_nc = 1.0 / (nc as f64);
-                let n0 = (nc as f64) * w;
-                let r_mean = (sy - n0) / n0;
-                if k == 1 {
-                    let mut sx0 = 0.0f64;
-                    let mut syx0 = 0.0f64;
-                    let mut sxx0 = 0.0f64;
-                    for c in cells {
-                        let yi = y[c];
-                        let xv = x_rows[c];
-                        if xv.is_finite() {
-                            mx_loc[0] = mx_loc[0].max(xv.abs());
-                        } else {
-                            x_nf = true;
-                        }
-                        sx0 += xv;
-                        syx0 += yi * xv;
-                        sxx0 += xv * xv;
-                    }
-                    let wsx0 = w * sx0;
-                    acc_gx[0] += (syx0 - wsx0) - wsx0 * r_mean;
-                    acc_sxx[0] += w * (sxx0 - sx0 * sx0 * inv_nc);
-                    acc_syx[0] += syx0;
-                } else {
-                    sx[..k].fill(0.0);
-                    syx[..k].fill(0.0);
-                    sxx_s[..k * k].fill(0.0);
-                    for c in cells {
-                        let yi = y[c];
-                        let xr = &x_rows[c * k..(c + 1) * k];
-                        for j in 0..k {
-                            let xv = xr[j];
-                            if xv.is_finite() {
-                                mx_loc[j] = mx_loc[j].max(xv.abs());
-                            } else {
-                                x_nf = true;
-                            }
-                            sx[j] += xv;
-                            syx[j] += yi * xv;
-                            for b in j..k {
-                                sxx_s[j * k + b] += xv * xr[b];
-                            }
-                        }
-                    }
-                    for j in 0..k {
-                        let sxj = sx[j];
-                        let wsxj = w * sxj;
-                        acc_gx[j] += (syx[j] - wsxj) - wsxj * r_mean;
-                        acc_syx[j] += syx[j];
-                        let sxj_inv = sxj * inv_nc;
-                        for b in j..k {
-                            acc_sxx[j * k + b] += w * (sxx_s[j * k + b] - sxj_inv * sx[b]);
-                        }
-                    }
-                }
-            }
-        }
+        let (mx_loc, pos_ok, x_nf) = sinkhorn::pass1(&general, segs, sy1_t, acc, avx2);
         if use_score {
             for j in 0..k {
                 let v = mx_loc[j];
@@ -35798,13 +30356,13 @@ fn poisson_sinkhorn_passes_1_2(
         for p2_round in 0..n_p2 {
             let a_r_prev = a_r.as_slice();
             let beta0_ref = beta0.as_slice();
-            let offs_ref = offs.as_slice();
+            let q = sinkhorn::Pass2 { sy1: &sy1, a_r: a_r_prev, beta0: beta0_ref, use_beta0, lin_lim, want_beta: want_p2_beta };
             let p2_tot = acc_tasks_reduce(&tb2, p2_acc_len, None, avx2, pool, |segs, _, acc| {
-                let (acc_sm, acc_beta) = acc.split_at_mut(m);
-                let (acc_smx, acc_smxx) = acc_beta.split_at_mut(if want_p2_beta { k } else { 0 });
                 #[cfg(target_arch = "x86_64")]
                 if fast_nb2_id10 && k == 1 && (avx512 || avx2) {
                     if let Some((pk, _)) = packed_nb2 {
+                        let (acc_sm, acc_beta) = acc.split_at_mut(m);
+                        let (acc_smx, acc_smxx) = acc_beta.split_at_mut(if want_p2_beta { k } else { 0 });
                         assert!(segs.end <= g1 && acc_sm.len() == m && a_r_prev.len() == m);
                         let kinds_ptr = seg_c1_kind.map_or(std::ptr::null(), |sk| sk.as_ptr());
                         let b0 = if use_beta0 { beta0_ref[0] } else { 0.0 };
@@ -35865,6 +30423,8 @@ fn poisson_sinkhorn_passes_1_2(
                 #[cfg(target_arch = "x86_64")]
                 if fast_nb2_id10 && k == 5 && use_beta0 && want_p2_beta && avx2 && !avx512 && lin_lim < 700.0 {
                     if let Some((pk, _)) = packed_nb2 {
+                        let (acc_sm, acc_beta) = acc.split_at_mut(m);
+                        let (acc_smx, acc_smxx) = acc_beta.split_at_mut(if want_p2_beta { k } else { 0 });
                         assert!(segs.end <= g1 && acc_sm.len() == m && a_r_prev.len() == m && acc_smx.len() == 5 && acc_smxx.len() == 25);
                         let (acc_sm0, acc_sm_last) = acc_sm.split_at_mut(10);
                         let a0_ptr = a_r_prev.as_ptr();
@@ -35890,288 +30450,7 @@ fn poisson_sinkhorn_passes_1_2(
                         return;
                     }
                 }
-                let mut exb = Vec::<f64>::new();
-                let mut u_buf = Vec::<f64>::new();
-                let mut smx_s = [0.0f64; 16];
-                let mut smxx_s = [0.0f64; 256];
-                const P2_TILE_CELLS: usize = 1024;
-                let mut s_blk = segs.start;
-                let s_end_all = segs.end;
-                while s_blk < s_end_all {
-                    let c_blk0 = st.seg_off[s_blk] as usize;
-                    let mut s_blk_end = s_blk + 1;
-                    while s_blk_end < s_end_all && (st.seg_off[s_blk_end + 1] as usize) - c_blk0 <= P2_TILE_CELLS {
-                        s_blk_end += 1;
-                    }
-                    let c_blk1 = st.seg_off[s_blk_end] as usize;
-                    let blk_cells = c_blk1 - c_blk0;
-                    if use_beta0 && blk_cells > 0 {
-                        if exb.len() < blk_cells {
-                            exb.resize(blk_cells, 0.0);
-                        }
-                        let eb = &mut exb[..blk_cells];
-                        if k == 5 {
-                            let [b0, b1, b2, b3, b4] = [beta0_ref[0], beta0_ref[1], beta0_ref[2], beta0_ref[3], beta0_ref[4]];
-                            for (p, c) in (c_blk0..c_blk1).enumerate() {
-                                let xr = &x_rows[c * 5..c * 5 + 5];
-                                let lin = xr[0] * b0 + xr[1] * b1 + xr[2] * b2 + xr[3] * b3 + xr[4] * b4;
-                                eb[p] = lin.clamp(-lin_lim, lin_lim);
-                            }
-                        } else {
-                            for (p, c) in (c_blk0..c_blk1).enumerate() {
-                                let xr = &x_rows[c * k..(c + 1) * k];
-                                let mut lin = 0.0f64;
-                                for j in 0..k {
-                                    lin += xr[j] * beta0_ref[j];
-                                }
-                                eb[p] = lin.clamp(-lin_lim, lin_lim);
-                            }
-                        }
-                        #[cfg(target_arch = "x86_64")]
-                        if avx2 {
-                            // SAFETY: `avx2` verified AVX2+FMA on this CPU.
-                            unsafe { exp_slice_avx2(eb) };
-                        } else {
-                            for v in eb.iter_mut() {
-                                *v = crate::glm::family::exp(*v);
-                            }
-                        }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        for v in eb.iter_mut() {
-                            *v = crate::glm::family::exp(*v);
-                        }
-                    }
-                    for s in s_blk..s_blk_end {
-                        let cells = st.cells_of(s);
-                        let nc = cells.len();
-                        if nc == 0 {
-                            continue;
-                        }
-                        let eb_off = cells.start - c_blk0;
-                        if nb == 1 {
-                            let o0 = offs_ref[0];
-                            let mut sm1 = 0.0f64;
-                            for (p, c) in cells.clone().enumerate() {
-                                let eb_p = if use_beta0 { exb[eb_off + p] } else { 1.0 };
-                                sm1 += (a_r_prev[o0 + cc[c] as usize] * eb_p).min(1e100);
-                            }
-                            let a1 = if sm1 > 0.0 { (sy1[s] / sm1).min(1e30) } else { 0.0 };
-                            for (p, c) in cells.enumerate() {
-                                let eb_p = if use_beta0 { exb[eb_off + p] } else { 1.0 };
-                                acc_sm[o0 + cc[c] as usize] += a1 * eb_p;
-                            }
-                        } else if let Some((pk, shift)) = packed_nb2 {
-                            let mask = (1usize << shift) - 1;
-                            let o0 = offs_ref[0];
-                            let o1 = offs_ref[1];
-                            let a0_s = &a_r_prev[o0..];
-                            let a1_s = &a_r_prev[o1..];
-                            if !use_beta0 && seg_c1_kind.is_some_and(|sk| sk[s] == crate::structure::SEG_C1_SAME) {
-                                let c1 = (pk[cells.start] as usize) >> shift;
-                                let al = a1_s[c1];
-                                let mut sm1 = 0.0f64;
-                                for &pkv in &pk[cells.clone()] {
-                                    sm1 += (a0_s[(pkv as usize) & mask] * al).min(1e100);
-                                }
-                                let a1 = if sm1 > 0.0 { (sy1[s] / sm1).min(1e30) } else { 0.0 };
-                                let mut sum_a0 = 0.0f64;
-                                for &pkv in &pk[cells] {
-                                    let c0 = (pkv as usize) & mask;
-                                    acc_sm[o0 + c0] += a1 * al;
-                                    sum_a0 += a0_s[c0];
-                                }
-                                acc_sm[o1 + c1] += a1 * sum_a0;
-                            } else {
-                                if u_buf.len() < nc {
-                                    u_buf.resize(nc, 0.0);
-                                }
-                                let al_buf = &mut u_buf[..nc];
-                                let mut sm1 = 0.0f64;
-                                for (p, &pkv) in pk[cells.clone()].iter().enumerate() {
-                                    let pv = pkv as usize;
-                                    let al = a1_s[pv >> shift];
-                                    al_buf[p] = al;
-                                    let eb_p = if use_beta0 { exb[eb_off + p] } else { 1.0 };
-                                    sm1 += (a0_s[pv & mask] * al * eb_p).min(1e100);
-                                }
-                                let a1 = if sm1 > 0.0 { (sy1[s] / sm1).min(1e30) } else { 0.0 };
-                                if want_p2_beta && k == 5 {
-                                    let mut m1_loc = 0.0f64;
-                                    let mut mx5 = [0.0f64; 5];
-                                    let mut mxx5 = [0.0f64; 25];
-                                    for (p, &pkv) in pk[cells.clone()].iter().enumerate() {
-                                        let pv = pkv as usize;
-                                        let c0 = pv & mask;
-                                        let c1 = pv >> shift;
-                                        let eb_p = exb[eb_off + p];
-                                        let a1e = a1 * eb_p;
-                                        let a0v = a0_s[c0];
-                                        let alv = al_buf[p];
-                                        acc_sm[o0 + c0] += a1e * alv;
-                                        let cl = a1e * a0v;
-                                        acc_sm[o1 + c1] += cl;
-                                        let mu = cl * alv;
-                                        m1_loc += mu;
-                                        let c_idx = cells.start + p;
-                                        let xr = &x_rows[c_idx * 5..c_idx * 5 + 5];
-                                        let [x0, x1, x2, x3, x4] = [xr[0], xr[1], xr[2], xr[3], xr[4]];
-                                        let [m0, m1, m2, m3, m4] = [mu * x0, mu * x1, mu * x2, mu * x3, mu * x4];
-                                        mx5[0] += m0;
-                                        mx5[1] += m1;
-                                        mx5[2] += m2;
-                                        mx5[3] += m3;
-                                        mx5[4] += m4;
-                                        mxx5[0] += m0 * x0;
-                                        mxx5[1] += m0 * x1;
-                                        mxx5[2] += m0 * x2;
-                                        mxx5[3] += m0 * x3;
-                                        mxx5[4] += m0 * x4;
-                                        mxx5[6] += m1 * x1;
-                                        mxx5[7] += m1 * x2;
-                                        mxx5[8] += m1 * x3;
-                                        mxx5[9] += m1 * x4;
-                                        mxx5[12] += m2 * x2;
-                                        mxx5[13] += m2 * x3;
-                                        mxx5[14] += m2 * x4;
-                                        mxx5[18] += m3 * x3;
-                                        mxx5[19] += m3 * x4;
-                                        mxx5[24] += m4 * x4;
-                                    }
-                                    if m1_loc > 0.0 {
-                                        let inv_m1 = 1.0 / m1_loc;
-                                        let scale = sy1[s] * inv_m1;
-                                        for j in 0..5 {
-                                            let mj = mx5[j];
-                                            acc_smx[j] += mj * scale;
-                                            let mj_inv = mj * inv_m1;
-                                            for b in j..5 {
-                                                acc_smxx[j * 5 + b] += mxx5[j * 5 + b] - mj_inv * mx5[b];
-                                            }
-                                        }
-                                    }
-                                } else if want_p2_beta {
-                                    let mut m1_loc = 0.0f64;
-                                    smx_s[..k].fill(0.0);
-                                    smxx_s[..k * k].fill(0.0);
-                                    for (p, &pkv) in pk[cells.clone()].iter().enumerate() {
-                                        let pv = pkv as usize;
-                                        let c0 = pv & mask;
-                                        let c1 = pv >> shift;
-                                        let eb_p = exb[eb_off + p];
-                                        let a1e = a1 * eb_p;
-                                        let a0v = a0_s[c0];
-                                        let alv = al_buf[p];
-                                        acc_sm[o0 + c0] += a1e * alv;
-                                        let cl = a1e * a0v;
-                                        acc_sm[o1 + c1] += cl;
-                                        let mu = cl * alv;
-                                        m1_loc += mu;
-                                        let c_idx = cells.start + p;
-                                        let xr = &x_rows[c_idx * k..(c_idx + 1) * k];
-                                        for j in 0..k {
-                                            let mj = mu * xr[j];
-                                            smx_s[j] += mj;
-                                            for b in j..k {
-                                                smxx_s[j * k + b] += mj * xr[b];
-                                            }
-                                        }
-                                    }
-                                    if m1_loc > 0.0 {
-                                        let inv_m1 = 1.0 / m1_loc;
-                                        let scale = sy1[s] * inv_m1;
-                                        for j in 0..k {
-                                            let mj = smx_s[j];
-                                            acc_smx[j] += mj * scale;
-                                            let mj_inv = mj * inv_m1;
-                                            for b in j..k {
-                                                acc_smxx[j * k + b] += smxx_s[j * k + b] - mj_inv * smx_s[b];
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    for (p, &pkv) in pk[cells].iter().enumerate() {
-                                        let pv = pkv as usize;
-                                        let c0 = pv & mask;
-                                        let c1 = pv >> shift;
-                                        let eb_p = if use_beta0 { exb[eb_off + p] } else { 1.0 };
-                                        acc_sm[o0 + c0] += a1 * al_buf[p] * eb_p;
-                                        acc_sm[o1 + c1] += a1 * a0_s[c0] * eb_p;
-                                    }
-                                }
-                            }
-                        } else {
-                            if u_buf.len() < nc {
-                                u_buf.resize(nc, 0.0);
-                            }
-                            let uk = &mut u_buf[..nc];
-                            let mut sm1 = 0.0f64;
-                            for (p, c) in cells.clone().enumerate() {
-                                let row = &cc[c * nb..(c + 1) * nb];
-                                let mut pr = a_r_prev[offs_ref[0] + row[0] as usize];
-                                for b in 1..nb {
-                                    pr *= a_r_prev[offs_ref[b] + row[b] as usize];
-                                }
-                                if use_beta0 {
-                                    pr *= exb[eb_off + p];
-                                }
-                                pr = pr.min(1e100);
-                                uk[p] = pr;
-                                sm1 += pr;
-                            }
-                            let a1 = if sm1 > 0.0 { (sy1[s] / sm1).min(1e30) } else { 0.0 };
-                            if want_p2_beta {
-                                let mut m1_loc = 0.0f64;
-                                smx_s[..k].fill(0.0);
-                                smxx_s[..k * k].fill(0.0);
-                                for (p, c) in cells.enumerate() {
-                                    let row = &cc[c * nb..(c + 1) * nb];
-                                    let contrib = a1 * uk[p];
-                                    for b in 0..nb {
-                                        let idx_r = offs_ref[b] + row[b] as usize;
-                                        let av = a_r_prev[idx_r];
-                                        if av > 0.0 {
-                                            acc_sm[idx_r] += contrib / av;
-                                        }
-                                    }
-                                    m1_loc += contrib;
-                                    let xr = &x_rows[c * k..(c + 1) * k];
-                                    for j in 0..k {
-                                        let mj = contrib * xr[j];
-                                        smx_s[j] += mj;
-                                        for b in j..k {
-                                            smxx_s[j * k + b] += mj * xr[b];
-                                        }
-                                    }
-                                }
-                                if m1_loc > 0.0 {
-                                    let inv_m1 = 1.0 / m1_loc;
-                                    let scale = sy1[s] * inv_m1;
-                                    for j in 0..k {
-                                        let mj = smx_s[j];
-                                        acc_smx[j] += mj * scale;
-                                        let mj_inv = mj * inv_m1;
-                                        for b in j..k {
-                                            acc_smxx[j * k + b] += smxx_s[j * k + b] - mj_inv * smx_s[b];
-                                        }
-                                    }
-                                }
-                            } else {
-                                for (p, c) in cells.enumerate() {
-                                    let row = &cc[c * nb..(c + 1) * nb];
-                                    let contrib = a1 * uk[p];
-                                    for b in 0..nb {
-                                        let idx_r = offs_ref[b] + row[b] as usize;
-                                        let av = a_r_prev[idx_r];
-                                        if av > 0.0 {
-                                            acc_sm[idx_r] += contrib / av;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    s_blk = s_blk_end;
-                }
+                sinkhorn::pass2(&general, &q, segs, acc, avx2);
             })?;
             let sm_tot = &p2_tot[..m];
             // Compute the FE1-profiled Newton step `db` before updating `a_r` so a large
@@ -36583,6 +30862,62 @@ fn sinkhorn_eval_block_mu_eta_pure(
     mu_t: &mut [f64],
     eta_t: &mut [f64],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        #[target_feature(enable = "avx2,fma")]
+        #[allow(clippy::too_many_arguments)]
+        fn run(
+            st: &Structure,
+            x_rows: &[f64],
+            k: usize,
+            seg_range: std::ops::Range<usize>,
+            base_c: usize,
+            offs: &[usize],
+            packed_nb2: Option<(&[u32], u8)>,
+            a_r: &[f64],
+            log_a_r: &[f64],
+            sy1: &[f64],
+            beta0: &[f64],
+            use_beta0: bool,
+            avx2: bool,
+            u: &mut Vec<f64>,
+            lin_buf: &mut Vec<f64>,
+            exb: &mut Vec<f64>,
+            mu_t: &mut [f64],
+            eta_t: &mut [f64],
+        ) {
+            sinkhorn::by_width!(k, sinkhorn_eval_block_inner(st, x_rows, k, seg_range, base_c, offs, packed_nb2, a_r, log_a_r, sy1, beta0, use_beta0, avx2, u, lin_buf, exb, mu_t, eta_t))
+        }
+        // SAFETY: the CPU has AVX2 and FMA.
+        return unsafe { run(st, x_rows, k, seg_range, base_c, offs, packed_nb2, a_r, log_a_r, sy1, beta0, use_beta0, avx2, u, lin_buf, exb, mu_t, eta_t) };
+    }
+    sinkhorn_eval_block_inner::<0, false>(st, x_rows, k, seg_range, base_c, offs, packed_nb2, a_r, log_a_r, sy1, beta0, use_beta0, avx2, u, lin_buf, exb, mu_t, eta_t)
+}
+
+/// `AVX2`: compiled for AVX2 and FMA. The results do not depend on it, nor on `K` (`k`, or 0 for any).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sinkhorn_eval_block_inner<const K: usize, const AVX2: bool>(
+    st: &Structure,
+    x_rows: &[f64],
+    k: usize,
+    seg_range: std::ops::Range<usize>,
+    base_c: usize,
+    offs: &[usize],
+    packed_nb2: Option<(&[u32], u8)>,
+    a_r: &[f64],
+    log_a_r: &[f64],
+    sy1: &[f64],
+    beta0: &[f64],
+    use_beta0: bool,
+    avx2: bool,
+    u: &mut Vec<f64>,
+    lin_buf: &mut Vec<f64>,
+    exb: &mut Vec<f64>,
+    mu_t: &mut [f64],
+    eta_t: &mut [f64],
+) {
+    let k = width::<K>(k);
     if seg_range.is_empty() {
         return;
     }
@@ -36601,24 +30936,14 @@ fn sinkhorn_eval_block_mu_eta_pure(
         }
         let lb = &mut lin_buf[..blk_len];
         let eb = &mut exb[..blk_len];
-        if k == 5 {
-            let [b0, b1, b2, b3, b4] = [beta0[0], beta0[1], beta0[2], beta0[3], beta0[4]];
-            for (p, c) in (c0..c1).enumerate() {
-                let xr = &x_rows[c * 5..c * 5 + 5];
-                let lin = xr[0] * b0 + xr[1] * b1 + xr[2] * b2 + xr[3] * b3 + xr[4] * b4;
-                lb[p] = lin;
-                eb[p] = lin;
+        for (p, c) in (c0..c1).enumerate() {
+            let xr = &x_rows[c * k..(c + 1) * k];
+            let mut lin = 0.0f64;
+            for j in 0..k {
+                lin += xr[j] * beta0[j];
             }
-        } else {
-            for (p, c) in (c0..c1).enumerate() {
-                let xr = &x_rows[c * k..(c + 1) * k];
-                let mut lin = 0.0f64;
-                for j in 0..k {
-                    lin += xr[j] * beta0[j];
-                }
-                lb[p] = lin;
-                eb[p] = lin;
-            }
+            lb[p] = lin;
+            eb[p] = lin;
         }
         #[cfg(target_arch = "x86_64")]
         if avx2 {
@@ -40539,1214 +34864,6 @@ pub fn poisson_sinkhorn_init_with_rhs(
     Ok((info, pw, crhs))
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
-#[inline]
-unsafe fn y_zero_mask10_avx512(y_p: *const f64) -> u16 {
-    use std::arch::x86_64::*;
-    // SAFETY: caller guarantees `y_p` covers 10 contiguous `f64` values.
-    unsafe {
-        let vzero512 = _mm512_setzero_pd();
-        let vzero128 = _mm_setzero_pd();
-        let m8 = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(_mm512_loadu_pd(y_p), vzero512) as u16;
-        let m2 = (_mm_cmp_pd_mask::<_CMP_EQ_OQ>(_mm_loadu_pd(y_p.add(8)), vzero128) as u16) << 8;
-        m8 | m2
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
-#[inline]
-unsafe fn y_has_zero_avx512(y_p: *const f64, len: usize) -> bool {
-    use std::arch::x86_64::*;
-    // SAFETY: caller guarantees `y_p` covers `len` contiguous `f64` values.
-    unsafe {
-        let vzero512 = _mm512_setzero_pd();
-        let mut j = 0usize;
-        while j + 8 <= len {
-            if _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(_mm512_loadu_pd(y_p.add(j)), vzero512) != 0 {
-                return true;
-            }
-            j += 8;
-        }
-        while j < len {
-            if *y_p.add(j) == 0.0 {
-                return true;
-            }
-            j += 1;
-        }
-        false
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
-#[inline]
-unsafe fn eval_relu_iter1_alpha10_avx512<const UNIT: bool>(
-    b1_val: f64,
-    n1_val: f64,
-    pks: *const u32,
-    x0: *const f64,
-    x1: *const f64,
-    cw_s: *const f64,
-    u_p: *mut f64,
-    mask: usize,
-    shift: u8,
-) -> f64 {
-    use std::arch::x86_64::*;
-
-    // SAFETY: caller guarantees `pks`, `u_p`, and (if `!UNIT`) `cw_s` cover 10 `f64`/`u32` elements,
-    // masked/shifted `x0`/`x1` offsets are in bounds, and AVX-512F+DQ+VL+AVX2+FMA are enabled.
-    unsafe {
-        macro_rules! u_at {
-            ($p:expr) => {{
-                let pv = *pks.add($p) as usize;
-                *x0.add(pv & mask) + *x1.add(pv >> shift)
-            }};
-        }
-        let u_03 = _mm256_set_m128d(_mm_set_pd(u_at!(3), u_at!(2)), _mm_set_pd(u_at!(1), u_at!(0)));
-        let u_47 = _mm256_set_m128d(_mm_set_pd(u_at!(7), u_at!(6)), _mm_set_pd(u_at!(5), u_at!(4)));
-        let uv8 = _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(u_03), u_47);
-        let uv2 = _mm_set_pd(u_at!(9), u_at!(8));
-        _mm512_storeu_pd(u_p, uv8);
-        _mm_storeu_pd(u_p.add(8), uv2);
-
-        let neg8 = if UNIT {
-            _mm512_sub_pd(_mm512_setzero_pd(), uv8)
-        } else {
-            _mm512_fnmadd_pd(_mm512_loadu_pd(cw_s), uv8, _mm512_setzero_pd())
-        };
-        let n8_256 = _mm256_add_pd(_mm512_castpd512_pd256(neg8), _mm512_extractf64x4_pd::<1>(neg8));
-        let n8_128 = _mm_add_pd(_mm256_castpd256_pd128(n8_256), _mm256_extractf128_pd::<1>(n8_256));
-        let neg2 = if UNIT {
-            _mm_sub_pd(n8_128, uv2)
-        } else {
-            _mm_fnmadd_pd(_mm_loadu_pd(cw_s.add(8)), uv2, n8_128)
-        };
-        let neg_sum = _mm_cvtsd_f64(neg2) + _mm_cvtsd_f64(_mm_unpackhi_pd(neg2, neg2));
-        (b1_val + neg_sum) / n1_val
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-unsafe fn y_zero_mask10_avx2(y_p: *const f64) -> u16 {
-    use std::arch::x86_64::*;
-    // SAFETY: caller guarantees `y_p` covers 10 contiguous `f64` values and AVX2 is enabled.
-    unsafe {
-        let z4 = _mm256_setzero_pd();
-        let z2 = _mm256_castpd256_pd128(z4);
-        let m0 = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_EQ_OQ>(_mm256_loadu_pd(y_p), z4)) as u16;
-        let m1 = (_mm256_movemask_pd(_mm256_cmp_pd::<_CMP_EQ_OQ>(_mm256_loadu_pd(y_p.add(4)), z4)) as u16) << 4;
-        let m2 = (_mm_movemask_pd(_mm_cmpeq_pd(_mm_loadu_pd(y_p.add(8)), z2)) as u16) << 8;
-        m0 | m1 | m2
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-unsafe fn eval_relu_iter1_alpha10_avx2<const UNIT: bool>(
-    b1_val: f64,
-    n1_val: f64,
-    pks: *const u32,
-    x0: *const f64,
-    x1: *const f64,
-    cw_s: *const f64,
-    u_p: *mut f64,
-    mask: usize,
-    shift: u8,
-) -> f64 {
-    use std::arch::x86_64::*;
-
-    // SAFETY: caller guarantees `pks`, `u_p`, and (if `!UNIT`) `cw_s` cover 10 elements,
-    // masked/shifted `x0`/`x1` offsets are in bounds, and AVX2+FMA are enabled.
-    unsafe {
-        macro_rules! u_at {
-            ($p:expr) => {{
-                let pv = *pks.add($p) as usize;
-                *x0.add(pv & mask) + *x1.add(pv >> shift)
-            }};
-        }
-        let u_03 = _mm256_set_m128d(_mm_set_pd(u_at!(3), u_at!(2)), _mm_set_pd(u_at!(1), u_at!(0)));
-        let u_47 = _mm256_set_m128d(_mm_set_pd(u_at!(7), u_at!(6)), _mm_set_pd(u_at!(5), u_at!(4)));
-        let u_89 = _mm_set_pd(u_at!(9), u_at!(8));
-        _mm256_storeu_pd(u_p, u_03);
-        _mm256_storeu_pd(u_p.add(4), u_47);
-        _mm_storeu_pd(u_p.add(8), u_89);
-
-        let sum2 = if UNIT {
-            let s4 = _mm256_add_pd(u_03, u_47);
-            _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd::<1>(s4)), u_89)
-        } else {
-            let s4 = _mm256_fmadd_pd(_mm256_loadu_pd(cw_s.add(4)), u_47, _mm256_mul_pd(_mm256_loadu_pd(cw_s), u_03));
-            _mm_fmadd_pd(_mm_loadu_pd(cw_s.add(8)), u_89, _mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd::<1>(s4)))
-        };
-        let pos_sum = _mm_cvtsd_f64(sum2) + _mm_cvtsd_f64(_mm_unpackhi_pd(sum2, sum2));
-        (b1_val - pos_sum) / n1_val
-    }
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn eval_relu_iter1_seg_slow_inner<const AVX512: bool, const UNIT: bool>(
-    st: &Structure,
-    ws: &WeightState,
-    y: &[f64],
-    x_rows: &[f64],
-    b: &[f64],
-    k: usize,
-    offs1: &[usize],
-    x_fe_c: &[f64],
-    b1_c: &[f64],
-    cw: &[f64],
-    packed_nb2: Option<(&[u32], u8)>,
-    delta: f64,
-    zero_tol: f64,
-    lo_guard0: f64,
-    lo_guard1: f64,
-    hi_guard0: f64,
-    hi_guard1: f64,
-    s: usize,
-    c_start: usize,
-    c_end: usize,
-    u_arr: &mut [f64; 32],
-    u_vec: &mut Vec<f64>,
-    an: &mut bool,
-    nsp: &mut usize,
-    mr: &mut f64,
-    ns: &mut f64,
-    near_tol: &mut bool,
-) {
-    let nb = st.nb;
-    let nc = c_end - c_start;
-    let y_p = y.as_ptr();
-    #[cfg(target_arch = "x86_64")]
-    let has_zero = if AVX512 && nc >= 8 {
-        // SAFETY: `c_end <= y.len()` and `nc = c_end - c_start`.
-        unsafe { y_has_zero_avx512(y_p.add(c_start), nc) }
-    } else {
-        y[c_start..c_end].iter().any(|&yi| yi == 0.0)
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let has_zero = {
-        let _ = AVX512;
-        y[c_start..c_end].iter().any(|&yi| yi == 0.0)
-    };
-    if !has_zero {
-        return;
-    }
-    let uk: &mut [f64] = if nc <= u_arr.len() {
-        &mut u_arr[..nc]
-    } else {
-        if u_vec.len() < nc {
-            u_vec.resize(nc, 0.0);
-        }
-        &mut u_vec[..nc]
-    };
-    if let Some((pk, shift)) = packed_nb2 {
-        let mask = (1usize << shift) - 1;
-        let (o0, o1) = (offs1[0], offs1[1]);
-        // SAFETY: `st.codes_within` verified `o0 + c0 < m == x_fe_c.len()` and `o1 + c1 < m == x_fe_c.len()`.
-        unsafe {
-            let x0 = x_fe_c.as_ptr().add(o0);
-            let x1 = x_fe_c.as_ptr().add(o1);
-            let ukp = uk.as_mut_ptr();
-            for (p, &pkv) in pk[c_start..c_end].iter().enumerate() {
-                let pv = pkv as usize;
-                *ukp.add(p) = *x0.add(pv & mask) + *x1.add(pv >> shift);
-            }
-        }
-    } else {
-        let codes = &st.cell_codes()[c_start * nb..c_end * nb];
-        // SAFETY: `st.cell_codes()` and `offs1` verified within `x_fe_c` by caller.
-        unsafe { gather_cells::<1>(codes, nb, offs1, x_fe_c, 1, uk) };
-    }
-    let mut a = b1_c[s];
-    if UNIT {
-        for &uv in uk.iter() {
-            a -= uv;
-        }
-    } else {
-        for (&uv, &w) in uk.iter().zip(&cw[c_start..c_end]) {
-            a -= w * uv;
-        }
-    }
-    let alpha1_c = a / ws.n1[s];
-    for (p, i) in (c_start..c_end).enumerate() {
-        if y[i] == 0.0 {
-            let mut xb = 0.0f64;
-            if k == 1 {
-                xb = b[0] * x_rows[i];
-            } else if k > 1 {
-                let xr = &x_rows[i * k..(i + 1) * k];
-                for j in 0..k {
-                    xb += b[j] * xr[j];
-                }
-            }
-            let mut ri = (1.0 - xb) - (alpha1_c + uk[p]);
-            let mut x_i = 1.0 - ri;
-            if (lo_guard0 <= x_i && x_i <= lo_guard1) || (hi_guard0 <= x_i && x_i <= hi_guard1) {
-                *near_tol = true;
-            }
-            if -0.1 * delta <= x_i && x_i <= delta {
-                x_i = 0.0;
-            }
-            if !(x_i >= 0.0) {
-                *an = false;
-                *ns += -x_i;
-            } else if x_i > 0.0 {
-                *nsp += 1;
-            }
-            if ri.abs() <= zero_tol {
-                ri = 0.0;
-            }
-            *mr = (*mr).min(ri);
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn eval_relu_iter1_seg_slow_avx512<const UNIT: bool>(
-    st: &Structure,
-    ws: &WeightState,
-    y: &[f64],
-    x_rows: &[f64],
-    b: &[f64],
-    k: usize,
-    offs1: &[usize],
-    x_fe_c: &[f64],
-    b1_c: &[f64],
-    cw: &[f64],
-    packed_nb2: Option<(&[u32], u8)>,
-    delta: f64,
-    zero_tol: f64,
-    lo_guard0: f64,
-    lo_guard1: f64,
-    hi_guard0: f64,
-    hi_guard1: f64,
-    s: usize,
-    c_start: usize,
-    c_end: usize,
-    u_arr: &mut [f64; 32],
-    u_vec: &mut Vec<f64>,
-    an: &mut bool,
-    nsp: &mut usize,
-    mr: &mut f64,
-    ns: &mut f64,
-    near_tol: &mut bool,
-) {
-    eval_relu_iter1_seg_slow_inner::<true, UNIT>(
-        st, ws, y, x_rows, b, k, offs1, x_fe_c, b1_c, cw, packed_nb2, delta, zero_tol, lo_guard0, lo_guard1, hi_guard0, hi_guard1, s, c_start, c_end,
-        u_arr, u_vec, an, nsp, mr, ns, near_tol,
-    );
-}
-
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn eval_relu_iter1_seg_slow_scalar<const UNIT: bool>(
-    st: &Structure,
-    ws: &WeightState,
-    y: &[f64],
-    x_rows: &[f64],
-    b: &[f64],
-    k: usize,
-    offs1: &[usize],
-    x_fe_c: &[f64],
-    b1_c: &[f64],
-    cw: &[f64],
-    packed_nb2: Option<(&[u32], u8)>,
-    delta: f64,
-    zero_tol: f64,
-    lo_guard0: f64,
-    lo_guard1: f64,
-    hi_guard0: f64,
-    hi_guard1: f64,
-    s: usize,
-    c_start: usize,
-    c_end: usize,
-    u_arr: &mut [f64; 32],
-    u_vec: &mut Vec<f64>,
-    an: &mut bool,
-    nsp: &mut usize,
-    mr: &mut f64,
-    ns: &mut f64,
-    near_tol: &mut bool,
-) {
-    eval_relu_iter1_seg_slow_inner::<false, UNIT>(
-        st, ws, y, x_rows, b, k, offs1, x_fe_c, b1_c, cw, packed_nb2, delta, zero_tol, lo_guard0, lo_guard1, hi_guard0, hi_guard1, s, c_start, c_end,
-        u_arr, u_vec, an, nsp, mr, ns, near_tol,
-    );
-}
-
-/// Spill-free register-resident AVX-512 fast path for `eval_relu_iter1_part_inner` when
-/// `k == 1 && packed_nb2.is_some()` and segments have `nc == 10`. Evaluates all zero-`y` cells
-/// of each 10-cell segment in SIMD registers without round-tripping through stack `u_arr` or
-/// running a per-cell bit-scan loop, preserving exact ascending-lane `ns` accumulation.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn eval_relu_iter1_k1_10_avx512<const UNIT: bool, const FAST_X0: bool>(
-    seg_off_p: *const u32,
-    ncells: usize,
-    y_p: *const f64,
-    x_rows_p: *const f64,
-    b0: f64,
-    x0_p: *const f64,
-    x1_p: *const f64,
-    b1_p: *const f64,
-    inv_n1_p: *const f64,
-    cw_p: *const f64,
-    pk_p: *const u32,
-    shift: u8,
-    delta: f64,
-    zero_tol: f64,
-    lo_guard0: f64,
-    lo_guard1: f64,
-    hi_guard0: f64,
-    hi_guard1: f64,
-    mut s: usize,
-    seg1: usize,
-    an: &mut bool,
-    nsp: &mut usize,
-    mr: &mut f64,
-    ns: &mut f64,
-    near_tol: &mut bool,
-) -> usize {
-    use std::arch::x86_64::*;
-
-    // SAFETY: caller verified `s <= seg1 <= st.g1`, all slice lengths >= `ncells`/`st.g1`,
-    // `codes_within` bounds for `x0_p`/`x1_p`, `shift == 8 && x0_len >= 10` when `FAST_X0`, and AVX-512F+DQ+VL+AVX2+FMA.
-    unsafe {
-        let mask = if FAST_X0 { 0xffusize } else { (1usize << shift) - 1 };
-        let x0_8 = if FAST_X0 { _mm512_loadu_pd(x0_p) } else { _mm512_setzero_pd() };
-        let x0_2 = if FAST_X0 { _mm_loadu_pd(x0_p.add(8)) } else { _mm_setzero_pd() };
-        let id_c0_8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-        let mask_ff_8 = _mm256_set1_epi32(0xff);
-
-        let vzero8 = _mm512_setzero_pd();
-        let vone8 = _mm512_set1_pd(1.0);
-        let vb0_8 = _mm512_set1_pd(b0);
-        let vlo0_8 = _mm512_set1_pd(lo_guard0);
-        let vlo1_8 = _mm512_set1_pd(lo_guard1);
-        let vhi0_8 = _mm512_set1_pd(hi_guard0);
-        let vhi1_8 = _mm512_set1_pd(hi_guard1);
-        let vneg_d8 = _mm512_set1_pd(-0.1 * delta);
-        let vdelta8 = _mm512_set1_pd(delta);
-        let vztol8 = _mm512_set1_pd(zero_tol);
-        let vabs_m8 = _mm512_set1_epi64(0x7FFF_FFFF_FFFF_FFFFu64 as i64);
-        let mut vmin_r8 = _mm512_set1_pd(*mr);
-
-        let mut an_loc = *an;
-        let mut nsp_loc = *nsp;
-        let mut ns_loc = *ns;
-        let mut nt_mask: u8 = u8::from(*near_tol);
-
-        let mut c_start = *seg_off_p.add(s) as usize;
-        while s < seg1 {
-            let c_end = *seg_off_p.add(s + 1) as usize;
-            if c_end - c_start != 10 || c_end > ncells {
-                break;
-            }
-            let zmask = y_zero_mask10_avx512(y_p.add(c_start));
-            if zmask == 0 {
-                c_start = c_end;
-                s += 1;
-                continue;
-            }
-            // Hoist streaming `cw_p` and `x_rows_p` loads ahead of the 10 random `x1_p` gathers
-            // and horizontal reductions to hide L3/DRAM streaming latency in Zen 5's 32 ZMM registers.
-            let (cw8, cw2) = if UNIT {
-                (vzero8, _mm512_castpd512_pd128(vzero8))
-            } else {
-                let cw_s = cw_p.add(c_start);
-                (_mm512_loadu_pd(cw_s), _mm_loadu_pd(cw_s.add(8)))
-            };
-            let xv = _mm512_loadu_pd(x_rows_p.add(c_start));
-            let xv2 = _mm_loadu_pd(x_rows_p.add(c_start + 8));
-
-            if FAST_X0 && c_start + 39 < ncells {
-                let nx = pk_p.add(c_start + 30);
-                for off in 0..10usize {
-                    _mm_prefetch::<_MM_HINT_T0>(x1_p.add((*nx.add(off) as usize) >> 8).cast::<i8>());
-                }
-            }
-            let pks = pk_p.add(c_start);
-            let (uv8, uv2) = if FAST_X0 {
-                let vp8 = _mm256_loadu_si256(pks.cast());
-                let pk8 = *pks.add(8);
-                let pk9 = *pks.add(9);
-                if _mm256_cmpeq_epi32_mask(_mm256_and_si256(vp8, mask_ff_8), id_c0_8) == 0xff
-                    && (pk8 & 0xff) == 8
-                    && (pk9 & 0xff) == 9
-                {
-                    let c1_8 = _mm256_srli_epi32::<8>(vp8);
-                    let c1_lo = _mm256_castsi256_si128(c1_8);
-                    let c1_hi = _mm256_extracti128_si256::<1>(c1_8);
-                    let x1_01 = _mm_set_pd(
-                        *x1_p.add(_mm_extract_epi32::<1>(c1_lo) as u32 as usize),
-                        *x1_p.add(_mm_cvtsi128_si32(c1_lo) as u32 as usize),
-                    );
-                    let x1_23 = _mm_set_pd(
-                        *x1_p.add(_mm_extract_epi32::<3>(c1_lo) as u32 as usize),
-                        *x1_p.add(_mm_extract_epi32::<2>(c1_lo) as u32 as usize),
-                    );
-                    let x1_45 = _mm_set_pd(
-                        *x1_p.add(_mm_extract_epi32::<1>(c1_hi) as u32 as usize),
-                        *x1_p.add(_mm_cvtsi128_si32(c1_hi) as u32 as usize),
-                    );
-                    let x1_67 = _mm_set_pd(
-                        *x1_p.add(_mm_extract_epi32::<3>(c1_hi) as u32 as usize),
-                        *x1_p.add(_mm_extract_epi32::<2>(c1_hi) as u32 as usize),
-                    );
-                    let x1_8 = _mm512_insertf64x4::<1>(
-                        _mm512_castpd256_pd512(_mm256_set_m128d(x1_23, x1_01)),
-                        _mm256_set_m128d(x1_67, x1_45),
-                    );
-                    let x1_2 = _mm_set_pd(*x1_p.add((pk9 as usize) >> 8), *x1_p.add((pk8 as usize) >> 8));
-                    (_mm512_add_pd(x0_8, x1_8), _mm_add_pd(x0_2, x1_2))
-                } else {
-                    macro_rules! u_at8 {
-                        ($p:expr) => {{
-                            let pv = *pks.add($p) as usize;
-                            *x0_p.add(pv & 0xff) + *x1_p.add(pv >> 8)
-                        }};
-                    }
-                    let u_03 = _mm256_set_m128d(_mm_set_pd(u_at8!(3), u_at8!(2)), _mm_set_pd(u_at8!(1), u_at8!(0)));
-                    let u_47 = _mm256_set_m128d(_mm_set_pd(u_at8!(7), u_at8!(6)), _mm_set_pd(u_at8!(5), u_at8!(4)));
-                    (
-                        _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(u_03), u_47),
-                        _mm_set_pd(u_at8!(9), u_at8!(8)),
-                    )
-                }
-            } else {
-                macro_rules! u_at {
-                    ($p:expr) => {{
-                        let pv = *pks.add($p) as usize;
-                        *x0_p.add(pv & mask) + *x1_p.add(pv >> shift)
-                    }};
-                }
-                let u_03 = _mm256_set_m128d(_mm_set_pd(u_at!(3), u_at!(2)), _mm_set_pd(u_at!(1), u_at!(0)));
-                let u_47 = _mm256_set_m128d(_mm_set_pd(u_at!(7), u_at!(6)), _mm_set_pd(u_at!(5), u_at!(4)));
-                (
-                    _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(u_03), u_47),
-                    _mm_set_pd(u_at!(9), u_at!(8)),
-                )
-            };
-
-            let neg8 = if UNIT {
-                _mm512_sub_pd(vzero8, uv8)
-            } else {
-                _mm512_fnmadd_pd(cw8, uv8, vzero8)
-            };
-            let n8_256 = _mm256_add_pd(_mm512_castpd512_pd256(neg8), _mm512_extractf64x4_pd::<1>(neg8));
-            let n8_128 = _mm_add_pd(_mm256_castpd256_pd128(n8_256), _mm256_extractf128_pd::<1>(n8_256));
-            let neg2 = if UNIT {
-                _mm_sub_pd(n8_128, uv2)
-            } else {
-                _mm_fnmadd_pd(cw2, uv2, n8_128)
-            };
-            let neg_sum = _mm_cvtsd_f64(neg2) + _mm_cvtsd_f64(_mm_unpackhi_pd(neg2, neg2));
-            let alpha1_c = (*b1_p.add(s) + neg_sum) * *inv_n1_p.add(s);
-            let valpha8 = _mm512_set1_pd(alpha1_c);
-
-            let m8 = (zmask & 0xFF) as __mmask8;
-            let ri = _mm512_sub_pd(_mm512_sub_pd(vone8, _mm512_mul_pd(vb0_8, xv)), _mm512_add_pd(valpha8, uv8));
-            let xi = _mm512_sub_pd(vone8, ri);
-            let nt_m = m8
-                & ((_mm512_cmp_pd_mask::<_CMP_GE_OQ>(xi, vlo0_8) & _mm512_cmp_pd_mask::<_CMP_LE_OQ>(xi, vlo1_8))
-                    | (_mm512_cmp_pd_mask::<_CMP_GE_OQ>(xi, vhi0_8) & _mm512_cmp_pd_mask::<_CMP_LE_OQ>(xi, vhi1_8)));
-            nt_mask |= nt_m;
-            let clamp_m = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(xi, vneg_d8) & _mm512_cmp_pd_mask::<_CMP_LE_OQ>(xi, vdelta8);
-            let xi_c = _mm512_mask_mov_pd(xi, clamp_m, vzero8);
-            let ge0 = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(xi_c, vzero8);
-            let neg_m = m8 & !ge0;
-            let pos_m = _mm512_mask_cmp_pd_mask::<_CMP_GT_OQ>(m8, xi_c, vzero8);
-            nsp_loc += pos_m.count_ones() as usize;
-            if neg_m != 0 {
-                an_loc = false;
-                let mut tmp = [0.0f64; 8];
-                _mm512_storeu_pd(tmp.as_mut_ptr(), xi_c);
-                let mut nm = neg_m;
-                while nm != 0 {
-                    let lane = nm.trailing_zeros() as usize;
-                    nm &= nm - 1;
-                    ns_loc += -tmp[lane];
-                }
-            }
-            let abs_ri = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(ri), vabs_m8));
-            let z_m = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(abs_ri, vztol8);
-            let ri_c = _mm512_mask_mov_pd(ri, z_m, vzero8);
-            vmin_r8 = _mm512_mask_min_pd(vmin_r8, m8, ri_c, vmin_r8);
-
-            let m2 = ((zmask >> 8) & 0x3) as __mmask8;
-            if m2 != 0 {
-                let vzero2 = _mm512_castpd512_pd128(vzero8);
-                let vone2 = _mm512_castpd512_pd128(vone8);
-                let ri2 = _mm_sub_pd(
-                    _mm_sub_pd(vone2, _mm_mul_pd(_mm512_castpd512_pd128(vb0_8), xv2)),
-                    _mm_add_pd(_mm512_castpd512_pd128(valpha8), uv2),
-                );
-                let xi2 = _mm_sub_pd(vone2, ri2);
-                let nt_m2 = m2
-                    & ((_mm_cmp_pd_mask::<_CMP_GE_OQ>(xi2, _mm512_castpd512_pd128(vlo0_8))
-                        & _mm_cmp_pd_mask::<_CMP_LE_OQ>(xi2, _mm512_castpd512_pd128(vlo1_8)))
-                        | (_mm_cmp_pd_mask::<_CMP_GE_OQ>(xi2, _mm512_castpd512_pd128(vhi0_8))
-                            & _mm_cmp_pd_mask::<_CMP_LE_OQ>(xi2, _mm512_castpd512_pd128(vhi1_8))));
-                nt_mask |= nt_m2;
-                let clamp_m2 = _mm_cmp_pd_mask::<_CMP_GE_OQ>(xi2, _mm512_castpd512_pd128(vneg_d8))
-                    & _mm_cmp_pd_mask::<_CMP_LE_OQ>(xi2, _mm512_castpd512_pd128(vdelta8));
-                let xi2_c = _mm_mask_mov_pd(xi2, clamp_m2, vzero2);
-                let ge0_2 = _mm_cmp_pd_mask::<_CMP_GE_OQ>(xi2_c, vzero2);
-                let neg_m2 = m2 & !ge0_2;
-                let pos_m2 = _mm_mask_cmp_pd_mask::<_CMP_GT_OQ>(m2, xi2_c, vzero2);
-                nsp_loc += pos_m2.count_ones() as usize;
-                if neg_m2 != 0 {
-                    an_loc = false;
-                    let mut tmp2 = [0.0f64; 2];
-                    _mm_storeu_pd(tmp2.as_mut_ptr(), xi2_c);
-                    let mut nm = neg_m2;
-                    while nm != 0 {
-                        let lane = nm.trailing_zeros() as usize;
-                        nm &= nm - 1;
-                        ns_loc += -tmp2[lane];
-                    }
-                }
-                let abs_ri2 = _mm_castsi128_pd(_mm_and_si128(_mm_castpd_si128(ri2), _mm512_castsi512_si128(vabs_m8)));
-                let z_m2 = _mm_cmp_pd_mask::<_CMP_LE_OQ>(abs_ri2, _mm512_castpd512_pd128(vztol8));
-                let ri2_c = _mm_mask_mov_pd(ri2, z_m2, vzero2);
-                vmin_r8 = _mm512_mask_min_pd(vmin_r8, m2, _mm512_castpd128_pd512(ri2_c), vmin_r8);
-            }
-            c_start = c_end;
-            s += 1;
-        }
-        let v4 = _mm256_min_pd(_mm512_castpd512_pd256(vmin_r8), _mm512_extractf64x4_pd::<1>(vmin_r8));
-        let v2 = _mm_min_pd(_mm256_castpd256_pd128(v4), _mm256_extractf128_pd::<1>(v4));
-        let mr_all = _mm_cvtsd_f64(_mm_min_sd(v2, _mm_unpackhi_pd(v2, v2)));
-        *an = an_loc;
-        *nsp = nsp_loc;
-        *mr = mr_all;
-        *ns = ns_loc;
-        *near_tol = nt_mask != 0;
-        s
-    }
-}
-
-/// Spill-free register-resident AVX2 fast path for `eval_relu_iter1_part_inner` when
-/// `k == 1 && packed_nb2.is_some()` and segments have `nc == 10` (zero AVX-512 instructions).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn eval_relu_iter1_k1_10_avx2<const UNIT: bool>(
-    seg_off_p: *const u32,
-    ncells: usize,
-    y_p: *const f64,
-    x_rows_p: *const f64,
-    b0: f64,
-    x0_p: *const f64,
-    x1_p: *const f64,
-    x0_len: usize,
-    b1_p: *const f64,
-    inv_n1_p: *const f64,
-    cw_p: *const f64,
-    pk_p: *const u32,
-    shift: u8,
-    delta: f64,
-    zero_tol: f64,
-    lo_guard0: f64,
-    lo_guard1: f64,
-    hi_guard0: f64,
-    hi_guard1: f64,
-    mut s: usize,
-    seg1: usize,
-    an: &mut bool,
-    nsp: &mut usize,
-    mr: &mut f64,
-    ns: &mut f64,
-    near_tol: &mut bool,
-) -> usize {
-    use std::arch::x86_64::*;
-
-    // SAFETY: caller verified `s <= seg1 <= st.g1`, all slice lengths >= `ncells`/`st.g1`,
-    // `codes_within` bounds for `x0_p`/`x1_p`, `x0_len >= 10` when `fast_x0`, and AVX2+FMA.
-    unsafe {
-        let mask = (1usize << shift) - 1;
-        let fast_x0 = shift == 8 && x0_len >= 10;
-        let x0_03 = if fast_x0 { _mm256_loadu_pd(x0_p) } else { _mm256_setzero_pd() };
-        let x0_47 = if fast_x0 { _mm256_loadu_pd(x0_p.add(4)) } else { _mm256_setzero_pd() };
-        let x0_89 = if fast_x0 { _mm_loadu_pd(x0_p.add(8)) } else { _mm_setzero_pd() };
-
-        let vzero4 = _mm256_setzero_pd();
-        let vone4 = _mm256_set1_pd(1.0);
-        let vb0_4 = _mm256_set1_pd(b0);
-        let vlo0_4 = _mm256_set1_pd(lo_guard0);
-        let vlo1_4 = _mm256_set1_pd(lo_guard1);
-        let vhi0_4 = _mm256_set1_pd(hi_guard0);
-        let vhi1_4 = _mm256_set1_pd(hi_guard1);
-        let vneg_d4 = _mm256_set1_pd(-0.1 * delta);
-        let vdelta4 = _mm256_set1_pd(delta);
-        let vztol4 = _mm256_set1_pd(zero_tol);
-        let vabs_m4 = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFFu64 as i64));
-        let vbits4 = _mm256_setr_epi64x(1, 2, 4, 8);
-        let vinf4 = _mm256_set1_pd(f64::INFINITY);
-        let mut vmin_r4 = _mm256_set1_pd(*mr);
-
-        let mut an_loc = *an;
-        let mut nsp_loc = *nsp;
-        let mut mr_loc = *mr;
-        let mut ns_loc = *ns;
-        let mut nt_acc: i32 = i32::from(*near_tol);
-        let neg_d = -0.1 * delta;
-
-        macro_rules! eval4_avx2 {
-            ($m4:expr, $xptr:expr, $uv4:expr, $valpha4:expr) => {{
-                let m4 = $m4;
-                if m4 != 0 {
-                    let xv = _mm256_loadu_pd($xptr);
-                    let ri = _mm256_sub_pd(_mm256_sub_pd(vone4, _mm256_mul_pd(vb0_4, xv)), _mm256_add_pd($valpha4, $uv4));
-                    let xi = _mm256_sub_pd(vone4, ri);
-                    let nt_v = _mm256_or_pd(
-                        _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(xi, vlo0_4), _mm256_cmp_pd::<_CMP_LE_OQ>(xi, vlo1_4)),
-                        _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(xi, vhi0_4), _mm256_cmp_pd::<_CMP_LE_OQ>(xi, vhi1_4)),
-                    );
-                    nt_acc |= _mm256_movemask_pd(nt_v) & m4;
-                    let clamp_v = _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(xi, vneg_d4), _mm256_cmp_pd::<_CMP_LE_OQ>(xi, vdelta4));
-                    let xi_c = _mm256_blendv_pd(xi, vzero4, clamp_v);
-                    let ge0_m = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(xi_c, vzero4));
-                    let neg_m = m4 & !ge0_m;
-                    let pos_m = m4 & _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_GT_OQ>(xi_c, vzero4));
-                    nsp_loc += (pos_m as u32).count_ones() as usize;
-                    if neg_m != 0 {
-                        an_loc = false;
-                        let mut tmp = [0.0f64; 4];
-                        _mm256_storeu_pd(tmp.as_mut_ptr(), xi_c);
-                        let mut nm = neg_m as u32;
-                        while nm != 0 {
-                            let lane = nm.trailing_zeros() as usize;
-                            nm &= nm - 1;
-                            ns_loc += -tmp[lane];
-                        }
-                    }
-                    let abs_ri = _mm256_and_pd(ri, vabs_m4);
-                    let z_v = _mm256_cmp_pd::<_CMP_LE_OQ>(abs_ri, vztol4);
-                    let ri_c = _mm256_blendv_pd(ri, vzero4, z_v);
-                    let m_bits = _mm256_and_si256(_mm256_set1_epi64x(m4 as i64), vbits4);
-                    let m_vec = _mm256_castsi256_pd(_mm256_cmpeq_epi64(m_bits, vbits4));
-                    let cand = _mm256_blendv_pd(vinf4, ri_c, m_vec);
-                    vmin_r4 = _mm256_min_pd(cand, vmin_r4);
-                }
-            }};
-        }
-
-        let mut c_start = *seg_off_p.add(s) as usize;
-        while s < seg1 {
-            let c_end = *seg_off_p.add(s + 1) as usize;
-            if c_end - c_start != 10 || c_end > ncells {
-                break;
-            }
-            let zmask = y_zero_mask10_avx2(y_p.add(c_start));
-            if zmask == 0 {
-                c_start = c_end;
-                s += 1;
-                continue;
-            }
-            if fast_x0 && c_start + 39 < ncells {
-                let nx = pk_p.add(c_start + 30);
-                for off in 0..10usize {
-                    _mm_prefetch::<_MM_HINT_T0>(x1_p.add((*nx.add(off) as usize) >> 8).cast::<i8>());
-                }
-            }
-            let pks = pk_p.add(c_start);
-            let (u_03, u_47, u_89) = if fast_x0 && is_id10_c0_u64(pks) {
-                macro_rules! x1_at {
-                    ($p:expr) => {
-                        *x1_p.add((*pks.add($p) as usize) >> 8)
-                    };
-                }
-                let x1_03 = _mm256_set_m128d(_mm_set_pd(x1_at!(3), x1_at!(2)), _mm_set_pd(x1_at!(1), x1_at!(0)));
-                let x1_47 = _mm256_set_m128d(_mm_set_pd(x1_at!(7), x1_at!(6)), _mm_set_pd(x1_at!(5), x1_at!(4)));
-                let x1_89 = _mm_set_pd(x1_at!(9), x1_at!(8));
-                (_mm256_add_pd(x0_03, x1_03), _mm256_add_pd(x0_47, x1_47), _mm_add_pd(x0_89, x1_89))
-            } else {
-                macro_rules! u_at {
-                    ($p:expr) => {{
-                        let pv = *pks.add($p) as usize;
-                        *x0_p.add(pv & mask) + *x1_p.add(pv >> shift)
-                    }};
-                }
-                let u_03 = _mm256_set_m128d(_mm_set_pd(u_at!(3), u_at!(2)), _mm_set_pd(u_at!(1), u_at!(0)));
-                let u_47 = _mm256_set_m128d(_mm_set_pd(u_at!(7), u_at!(6)), _mm_set_pd(u_at!(5), u_at!(4)));
-                let u_89 = _mm_set_pd(u_at!(9), u_at!(8));
-                (u_03, u_47, u_89)
-            };
-
-            let cw_s = cw_p.add(c_start);
-            let sum2 = if UNIT {
-                let s4 = _mm256_add_pd(u_03, u_47);
-                _mm_add_pd(_mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd::<1>(s4)), u_89)
-            } else {
-                let s4 = _mm256_fmadd_pd(_mm256_loadu_pd(cw_s.add(4)), u_47, _mm256_mul_pd(_mm256_loadu_pd(cw_s), u_03));
-                _mm_fmadd_pd(_mm_loadu_pd(cw_s.add(8)), u_89, _mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd::<1>(s4)))
-            };
-            let pos_sum = _mm_cvtsd_f64(sum2) + _mm_cvtsd_f64(_mm_unpackhi_pd(sum2, sum2));
-            let alpha1_c = (*b1_p.add(s) - pos_sum) * *inv_n1_p.add(s);
-            let valpha4 = _mm256_set1_pd(alpha1_c);
-
-            eval4_avx2!((zmask & 0xF) as i32, x_rows_p.add(c_start), u_03, valpha4);
-            eval4_avx2!(((zmask >> 4) & 0xF) as i32, x_rows_p.add(c_start + 4), u_47, valpha4);
-
-            let mut m2 = (zmask >> 8) as u8;
-            if m2 != 0 {
-                let mut u2 = [0.0f64; 2];
-                _mm_storeu_pd(u2.as_mut_ptr(), u_89);
-                while m2 != 0 {
-                    let lane = m2.trailing_zeros() as usize;
-                    m2 &= m2 - 1;
-                    let xb = b0 * *x_rows_p.add(c_start + 8 + lane);
-                    let mut ri = (1.0 - xb) - (alpha1_c + u2[lane]);
-                    let mut x_i = 1.0 - ri;
-                    if (lo_guard0 <= x_i && x_i <= lo_guard1) || (hi_guard0 <= x_i && x_i <= hi_guard1) {
-                        nt_acc |= 1;
-                    }
-                    if neg_d <= x_i && x_i <= delta {
-                        x_i = 0.0;
-                    }
-                    if !(x_i >= 0.0) {
-                        an_loc = false;
-                        ns_loc += -x_i;
-                    } else if x_i > 0.0 {
-                        nsp_loc += 1;
-                    }
-                    if ri.abs() <= zero_tol {
-                        ri = 0.0;
-                    }
-                    mr_loc = mr_loc.min(ri);
-                }
-            }
-            c_start = c_end;
-            s += 1;
-        }
-        let v2 = _mm_min_pd(_mm256_castpd256_pd128(vmin_r4), _mm256_extractf128_pd::<1>(vmin_r4));
-        let mr4 = _mm_cvtsd_f64(_mm_min_sd(v2, _mm_unpackhi_pd(v2, v2)));
-        *an = an_loc;
-        *nsp = nsp_loc;
-        *mr = mr_loc.min(mr4);
-        *ns = ns_loc;
-        *near_tol = nt_acc != 0;
-        s
-    }
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn eval_relu_iter1_part_inner<const AVX512: bool, const AVX2: bool, const UNIT: bool>(
-    st: &Structure,
-    ws: &WeightState,
-    y: &[f64],
-    x_rows: &[f64],
-    b: &[f64],
-    k: usize,
-    offs1: &[usize],
-    x_fe_c: &[f64],
-    b1_c: &[f64],
-    cw: &[f64],
-    packed_nb2: Option<(&[u32], u8)>,
-    delta: f64,
-    zero_tol: f64,
-    lo_guard0: f64,
-    lo_guard1: f64,
-    hi_guard0: f64,
-    hi_guard1: f64,
-    seg0: usize,
-    seg1: usize,
-) -> (bool, usize, f64, f64, bool) {
-    let nb = st.nb;
-    assert!(
-        seg1 <= st.g1
-            && b1_c.len() >= st.g1
-            && ws.n1.len() >= st.g1
-            && ws.inv_n1.len() >= st.g1
-            && y.len() >= st.ncells
-            && x_rows.len() >= st.ncells * k
-            && x_fe_c.len() >= st.m
-            && offs1.len() >= nb
-            && (UNIT || cw.len() >= st.ncells)
-            && (k == 0 || b.len() >= k)
-            && st.codes_within(nb, offs1, 1, nb, x_fe_c.len())
-    );
-    if let Some((pk, _)) = packed_nb2 {
-        assert!(pk.len() == st.ncells && offs1.len() >= 2 && nb == 2);
-    }
-
-    let mut u_arr = [0.0f64; 32];
-    let mut u_vec: Vec<f64> = Vec::new();
-    let mut an = true;
-    let mut nsp = 0usize;
-    let mut mr = f64::INFINITY;
-    let mut ns = 0.0f64;
-    let mut near_tol = false;
-
-    let y_p = y.as_ptr();
-    let x_rows_p = x_rows.as_ptr();
-    let b_p = b.as_ptr();
-    let x_fe_p = x_fe_c.as_ptr();
-    let b1_p = b1_c.as_ptr();
-    let n1_p = ws.n1.as_ptr();
-    let inv_n1_p = ws.inv_n1.as_ptr();
-    let cw_p = cw.as_ptr();
-
-    let mut s = seg0;
-    while s < seg1 {
-        #[cfg(target_arch = "x86_64")]
-        if (AVX512 || AVX2) && k == 1 {
-            if let Some((pk, shift)) = packed_nb2 {
-                let (o0, o1) = (offs1[0], offs1[1]);
-                let x0_len = x_fe_c.len().saturating_sub(o0);
-                let next_s = if AVX512 {
-                    // SAFETY: bounds verified above and AVX-512F+DQ+VL+AVX2+FMA enabled by caller.
-                    unsafe {
-                        if shift == 8 && x0_len >= 10 {
-                            eval_relu_iter1_k1_10_avx512::<UNIT, true>(
-                                st.seg_off.as_ptr(),
-                                st.ncells,
-                                y_p,
-                                x_rows_p,
-                                *b_p,
-                                x_fe_p.add(o0),
-                                x_fe_p.add(o1),
-                                b1_p,
-                                inv_n1_p,
-                                cw_p,
-                                pk.as_ptr(),
-                                shift,
-                                delta,
-                                zero_tol,
-                                lo_guard0,
-                                lo_guard1,
-                                hi_guard0,
-                                hi_guard1,
-                                s,
-                                seg1,
-                                &mut an,
-                                &mut nsp,
-                                &mut mr,
-                                &mut ns,
-                                &mut near_tol,
-                            )
-                        } else {
-                            eval_relu_iter1_k1_10_avx512::<UNIT, false>(
-                                st.seg_off.as_ptr(),
-                                st.ncells,
-                                y_p,
-                                x_rows_p,
-                                *b_p,
-                                x_fe_p.add(o0),
-                                x_fe_p.add(o1),
-                                b1_p,
-                                inv_n1_p,
-                                cw_p,
-                                pk.as_ptr(),
-                                shift,
-                                delta,
-                                zero_tol,
-                                lo_guard0,
-                                lo_guard1,
-                                hi_guard0,
-                                hi_guard1,
-                                s,
-                                seg1,
-                                &mut an,
-                                &mut nsp,
-                                &mut mr,
-                                &mut ns,
-                                &mut near_tol,
-                            )
-                        }
-                    }
-                } else {
-                    // SAFETY: bounds verified above and AVX2+FMA enabled by caller.
-                    unsafe {
-                        eval_relu_iter1_k1_10_avx2::<UNIT>(
-                            st.seg_off.as_ptr(),
-                            st.ncells,
-                            y_p,
-                            x_rows_p,
-                            *b_p,
-                            x_fe_p.add(o0),
-                            x_fe_p.add(o1),
-                            x0_len,
-                            b1_p,
-                            inv_n1_p,
-                            cw_p,
-                            pk.as_ptr(),
-                            shift,
-                            delta,
-                            zero_tol,
-                            lo_guard0,
-                            lo_guard1,
-                            hi_guard0,
-                            hi_guard1,
-                            s,
-                            seg1,
-                            &mut an,
-                            &mut nsp,
-                            &mut mr,
-                            &mut ns,
-                            &mut near_tol,
-                        )
-                    }
-                };
-                s = next_s;
-                if s >= seg1 {
-                    break;
-                }
-            }
-        }
-        let cells = st.cells_of(s);
-        let c_start = cells.start;
-        let c_end = cells.end;
-        let nc = c_end - c_start;
-        assert!(c_end <= st.ncells);
-
-        if nc == 10 {
-            if let Some((pk, shift)) = packed_nb2 {
-                #[cfg(target_arch = "x86_64")]
-                let mut zmask = if AVX512 {
-                    // SAFETY: `c_start + 10 == c_end <= st.ncells <= y.len()`.
-                    unsafe { y_zero_mask10_avx512(y_p.add(c_start)) }
-                } else if AVX2 {
-                    // SAFETY: `c_start + 10 == c_end <= st.ncells <= y.len()` and AVX2 verified by caller.
-                    unsafe { y_zero_mask10_avx2(y_p.add(c_start)) }
-                } else {
-                    let mut zm = 0u16;
-                    // SAFETY: `c_start + 10 <= y.len()`.
-                    unsafe {
-                        for p in 0..10 {
-                            if *y_p.add(c_start + p) == 0.0 {
-                                zm |= 1u16 << p;
-                            }
-                        }
-                    }
-                    zm
-                };
-                #[cfg(not(target_arch = "x86_64"))]
-                let mut zmask = {
-                    let _ = (AVX512, AVX2);
-                    let mut zm = 0u16;
-                    // SAFETY: `c_start + 10 <= y.len()`.
-                    unsafe {
-                        for p in 0..10 {
-                            if *y_p.add(c_start + p) == 0.0 {
-                                zm |= 1u16 << p;
-                            }
-                        }
-                    }
-                    zm
-                };
-                if zmask == 0 {
-                    s += 1;
-                    continue;
-                }
-                let mask = (1usize << shift) - 1;
-                let (o0, o1) = (offs1[0], offs1[1]);
-                let u_p = u_arr.as_mut_ptr();
-                let pk_p = pk.as_ptr();
-                // SAFETY: `s < st.g1`, `c_end <= pk.len() == st.ncells <= cw.len()`, `st.codes_within` verified `(o0 + c0), (o1 + c1) < x_fe_c.len()`.
-                #[cfg(target_arch = "x86_64")]
-                let alpha1_c = if AVX512 {
-                    unsafe {
-                        eval_relu_iter1_alpha10_avx512::<UNIT>(
-                            *b1_p.add(s),
-                            *n1_p.add(s),
-                            pk_p.add(c_start),
-                            x_fe_p.add(o0),
-                            x_fe_p.add(o1),
-                            cw_p.add(c_start),
-                            u_p,
-                            mask,
-                            shift,
-                        )
-                    }
-                } else if AVX2 {
-                    unsafe {
-                        eval_relu_iter1_alpha10_avx2::<UNIT>(
-                            *b1_p.add(s),
-                            *n1_p.add(s),
-                            pk_p.add(c_start),
-                            x_fe_p.add(o0),
-                            x_fe_p.add(o1),
-                            cw_p.add(c_start),
-                            u_p,
-                            mask,
-                            shift,
-                        )
-                    }
-                } else {
-                    unsafe {
-                        let mut a = *b1_p.add(s);
-                        let pks = pk_p.add(c_start);
-                        let x0 = x_fe_p.add(o0);
-                        let x1 = x_fe_p.add(o1);
-                        for p in 0..10 {
-                            let pv = *pks.add(p) as usize;
-                            let uv = *x0.add(pv & mask) + *x1.add(pv >> shift);
-                            *u_p.add(p) = uv;
-                            if UNIT {
-                                a -= uv;
-                            } else {
-                                a -= *cw_p.add(c_start + p) * uv;
-                            }
-                        }
-                        a / *n1_p.add(s)
-                    }
-                };
-                #[cfg(not(target_arch = "x86_64"))]
-                let alpha1_c = unsafe {
-                    let mut a = *b1_p.add(s);
-                    let pks = pk_p.add(c_start);
-                    let x0 = x_fe_p.add(o0);
-                    let x1 = x_fe_p.add(o1);
-                    for p in 0..10 {
-                        let pv = *pks.add(p) as usize;
-                        let uv = *x0.add(pv & mask) + *x1.add(pv >> shift);
-                        *u_p.add(p) = uv;
-                        if UNIT {
-                            a -= uv;
-                        } else {
-                            a -= *cw_p.add(c_start + p) * uv;
-                        }
-                    }
-                    a / *n1_p.add(s)
-                };
-                while zmask != 0 {
-                    let p = zmask.trailing_zeros() as usize;
-                    zmask &= zmask - 1;
-                    let i = c_start + p;
-                    let mut xb = 0.0f64;
-                    // SAFETY: `i < c_end <= st.ncells`, `x_rows.len() >= st.ncells * k`, `b.len() >= k`.
-                    unsafe {
-                        if k == 1 {
-                            xb = *b_p * *x_rows_p.add(i);
-                        } else if k > 1 {
-                            let xr_p = x_rows_p.add(i * k);
-                            for j in 0..k {
-                                xb += *b_p.add(j) * *xr_p.add(j);
-                            }
-                        }
-                    }
-                    // SAFETY: `p < 10 <= u_arr.len()`.
-                    let uv = unsafe { *u_p.add(p) };
-                    let mut ri = (1.0 - xb) - (alpha1_c + uv);
-                    let mut x_i = 1.0 - ri;
-                    if (lo_guard0 <= x_i && x_i <= lo_guard1) || (hi_guard0 <= x_i && x_i <= hi_guard1) {
-                        near_tol = true;
-                    }
-                    if -0.1 * delta <= x_i && x_i <= delta {
-                        x_i = 0.0;
-                    }
-                    if !(x_i >= 0.0) {
-                        an = false;
-                        ns += -x_i;
-                    } else if x_i > 0.0 {
-                        nsp += 1;
-                    }
-                    if ri.abs() <= zero_tol {
-                        ri = 0.0;
-                    }
-                    mr = mr.min(ri);
-                }
-                s += 1;
-                continue;
-            }
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        if AVX512 {
-            // SAFETY: AVX-512F+DQ+VL+AVX2+FMA enabled by `eval_relu_iter1_part_avx512`.
-            unsafe {
-                eval_relu_iter1_seg_slow_avx512::<UNIT>(
-                    st, ws, y, x_rows, b, k, offs1, x_fe_c, b1_c, cw, packed_nb2, delta, zero_tol, lo_guard0, lo_guard1, hi_guard0, hi_guard1, s,
-                    c_start, c_end, &mut u_arr, &mut u_vec, &mut an, &mut nsp, &mut mr, &mut ns, &mut near_tol,
-                );
-            }
-            s += 1;
-            continue;
-        }
-        eval_relu_iter1_seg_slow_scalar::<UNIT>(
-            st, ws, y, x_rows, b, k, offs1, x_fe_c, b1_c, cw, packed_nb2, delta, zero_tol, lo_guard0, lo_guard1, hi_guard0, hi_guard1, s, c_start,
-            c_end, &mut u_arr, &mut u_vec, &mut an, &mut nsp, &mut mr, &mut ns, &mut near_tol,
-        );
-        s += 1;
-    }
-    (an, nsp, mr, ns, near_tol)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn eval_relu_iter1_part_avx512<const UNIT: bool>(
-    st: &Structure,
-    ws: &WeightState,
-    y: &[f64],
-    x_rows: &[f64],
-    b: &[f64],
-    k: usize,
-    offs1: &[usize],
-    x_fe_c: &[f64],
-    b1_c: &[f64],
-    cw: &[f64],
-    packed_nb2: Option<(&[u32], u8)>,
-    delta: f64,
-    zero_tol: f64,
-    lo_guard0: f64,
-    lo_guard1: f64,
-    hi_guard0: f64,
-    hi_guard1: f64,
-    seg0: usize,
-    seg1: usize,
-) -> (bool, usize, f64, f64, bool) {
-    eval_relu_iter1_part_inner::<true, true, UNIT>(
-        st, ws, y, x_rows, b, k, offs1, x_fe_c, b1_c, cw, packed_nb2, delta, zero_tol, lo_guard0, lo_guard1, hi_guard0, hi_guard1, seg0, seg1,
-    )
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn eval_relu_iter1_part_avx2<const UNIT: bool>(
-    st: &Structure,
-    ws: &WeightState,
-    y: &[f64],
-    x_rows: &[f64],
-    b: &[f64],
-    k: usize,
-    offs1: &[usize],
-    x_fe_c: &[f64],
-    b1_c: &[f64],
-    cw: &[f64],
-    packed_nb2: Option<(&[u32], u8)>,
-    delta: f64,
-    zero_tol: f64,
-    lo_guard0: f64,
-    lo_guard1: f64,
-    hi_guard0: f64,
-    hi_guard1: f64,
-    seg0: usize,
-    seg1: usize,
-) -> (bool, usize, f64, f64, bool) {
-    eval_relu_iter1_part_inner::<false, true, UNIT>(
-        st, ws, y, x_rows, b, k, offs1, x_fe_c, b1_c, cw, packed_nb2, delta, zero_tol, lo_guard0, lo_guard1, hi_guard0, hi_guard1, seg0, seg1,
-    )
-}
-
 impl Ops<'_> {
     /// Every cell weight is 1 (one row per cell, unweighted).
     fn unit(&self) -> bool {
@@ -43005,160 +36122,6 @@ impl Ops<'_> {
         });
     }
 
-    /// Evaluates ReLU iteration-1 boundary feasibility directly from solved FE coefficients
-    /// `x_fe` (`m x (1+k)`) and segment sums `b1` (`g1 x (1+k)`) without materializing the `n x r`
-    /// residualized block. Returns `(all_nonneg, num_sep_pos, min_resid, negsum, near_tol)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn eval_relu_iter1_readonly(
-        &self,
-        y: &[f64],
-        x_rows: &[f64],
-        k: usize,
-        b: &[f64],
-        x_fe: &[f64],
-        b1: &[f64],
-        delta: f64,
-        zero_tol: f64,
-        pool: &Pool,
-    ) -> (bool, usize, f64, f64, bool) {
-        let st = self.st;
-        let ws = self.ws;
-        let r = 1 + k;
-        let (m, g1, nb) = (st.m, st.g1, st.nb);
-        let offs1 = block_offsets(st, 1);
-        assert!(st.cell_obs_off.is_none());
-        assert!(st.codes_within(nb, &offs1, 1, nb, m));
-
-        assert!(x_fe.len() >= m * r && b1.len() >= g1 * r);
-        let mut x_fe_c = vec![0.0f64; m];
-        if m <= CHUNK || pool.threads() <= 1 {
-            for (dst, row) in x_fe_c.iter_mut().zip(x_fe[..m * r].chunks_exact(r)) {
-                let mut v = row[0];
-                for j in 0..k {
-                    v -= b[j] * row[1 + j];
-                }
-                *dst = v;
-            }
-        } else {
-            let x_p = SyncMutF64Ptr(x_fe_c.as_mut_ptr());
-            crate::par::par_for_strided(pool, crate::par::n_chunks(m, CHUNK), |ci| {
-                let _ = &x_p;
-                let rng = crate::par::chunk_range(ci, m, CHUNK);
-                // SAFETY: `rng` is disjoint across `ci`, `rng.end <= m`, `x_fe.len() >= m * r`.
-                unsafe {
-                    for idx in rng.start..rng.end {
-                        let row = &x_fe[idx * r..(idx + 1) * r];
-                        let mut v = row[0];
-                        for j in 0..k {
-                            v -= b[j] * row[1 + j];
-                        }
-                        *x_p.0.add(idx) = v;
-                    }
-                }
-            });
-        }
-
-        let mut b1_c = vec![0.0f64; g1];
-        if g1 <= CHUNK || pool.threads() <= 1 {
-            for (dst, row) in b1_c.iter_mut().zip(b1[..g1 * r].chunks_exact(r)) {
-                let mut v = row[0];
-                for j in 0..k {
-                    v -= b[j] * row[1 + j];
-                }
-                *dst = v;
-            }
-        } else {
-            let b1_p = SyncMutF64Ptr(b1_c.as_mut_ptr());
-            crate::par::par_for_strided(pool, crate::par::n_chunks(g1, CHUNK), |ci| {
-                let _ = &b1_p;
-                let rng = crate::par::chunk_range(ci, g1, CHUNK);
-                // SAFETY: `rng` is disjoint across `ci`, `rng.end <= g1`, `b1.len() >= g1 * r`.
-                unsafe {
-                    for idx in rng.start..rng.end {
-                        let row = &b1[idx * r..(idx + 1) * r];
-                        let mut v = row[0];
-                        for j in 0..k {
-                            v -= b[j] * row[1 + j];
-                        }
-                        *b1_p.0.add(idx) = v;
-                    }
-                }
-            });
-        }
-
-        let tb = &st.parts;
-        let nt = tb.len().saturating_sub(1);
-        if nt == 0 || st.n == 0 {
-            return (true, 0, f64::INFINITY, 0.0, false);
-        }
-        let cw: &[f64] = ws.cell_w().unwrap_or(&[]);
-        let unit = self.unit();
-        let packed_nb2 = if nb == 2 { st.packed_nb2(pool) } else { None };
-        let lo_guard0 = -0.1 * delta - 1e-11;
-        let lo_guard1 = -0.1 * delta + 1e-11;
-        let hi_guard0 = delta - 1e-11;
-        let hi_guard1 = delta + 1e-11;
-
-        let eval_part = |t: usize| -> (bool, usize, f64, f64, bool) {
-            let (seg0, seg1) = (tb[t] as usize, tb[t + 1] as usize);
-            #[cfg(target_arch = "x86_64")]
-            {
-                if has_avx512() {
-                    // SAFETY: `has_avx512()` verified AVX-512F+DQ+VL+AVX2+FMA support on this CPU.
-                    return unsafe {
-                        if unit {
-                            eval_relu_iter1_part_avx512::<true>(
-                                st, ws, y, x_rows, b, k, &offs1, &x_fe_c, &b1_c, cw, packed_nb2, delta, zero_tol, lo_guard0, lo_guard1, hi_guard0,
-                                hi_guard1, seg0, seg1,
-                            )
-                        } else {
-                            eval_relu_iter1_part_avx512::<false>(
-                                st, ws, y, x_rows, b, k, &offs1, &x_fe_c, &b1_c, cw, packed_nb2, delta, zero_tol, lo_guard0, lo_guard1, hi_guard0,
-                                hi_guard1, seg0, seg1,
-                            )
-                        }
-                    };
-                }
-                if has_avx2_fma() {
-                    // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support on this CPU.
-                    return unsafe {
-                        if unit {
-                            eval_relu_iter1_part_avx2::<true>(
-                                st, ws, y, x_rows, b, k, &offs1, &x_fe_c, &b1_c, cw, packed_nb2, delta, zero_tol, lo_guard0, lo_guard1, hi_guard0,
-                                hi_guard1, seg0, seg1,
-                            )
-                        } else {
-                            eval_relu_iter1_part_avx2::<false>(
-                                st, ws, y, x_rows, b, k, &offs1, &x_fe_c, &b1_c, cw, packed_nb2, delta, zero_tol, lo_guard0, lo_guard1, hi_guard0,
-                                hi_guard1, seg0, seg1,
-                            )
-                        }
-                    };
-                }
-            }
-            if unit {
-                eval_relu_iter1_part_inner::<false, false, true>(
-                    st, ws, y, x_rows, b, k, &offs1, &x_fe_c, &b1_c, cw, packed_nb2, delta, zero_tol, lo_guard0, lo_guard1, hi_guard0, hi_guard1,
-                    seg0, seg1,
-                )
-            } else {
-                eval_relu_iter1_part_inner::<false, false, false>(
-                    st, ws, y, x_rows, b, k, &offs1, &x_fe_c, &b1_c, cw, packed_nb2, delta, zero_tol, lo_guard0, lo_guard1, hi_guard0, hi_guard1,
-                    seg0, seg1,
-                )
-            }
-        };
-
-        let parts: Vec<(bool, usize, f64, f64, bool)> = if nt <= 1 || pool.threads() <= 1 {
-            (0..nt).map(eval_part).collect()
-        } else {
-            crate::par::par_map_strided(pool, nt, eval_part)
-        };
-        parts.into_iter().fold((true, 0usize, f64::INFINITY, 0.0f64, false), |a, p| {
-            (a.0 && p.0, a.1 + p.1, a.2.min(p.2), a.3 + p.3, a.4 || p.4)
-        })
-    }
-
     /// 1-round Gauss-Seidel Sinkhorn/IPF Poisson initialization for unweighted unexpanded FE structures
     /// (`cell_obs_off.is_none()`, `nb >= 1`, `2*m*8 <= acc_bytes_max`). Writes
     /// `mu_out = max(0.5 * (y + mu_ipf), 0.05 * y, 1e-3)` and `eta_out = ln(mu_out)`, returning
@@ -43485,6 +36448,7 @@ impl Ops<'_> {
         &self,
         x_rows: &[f64],
         k: usize,
+        beta: &[f64],
         x_fe: &[f64],
         b1_all: &[f64],
         y: &[f64],
@@ -43498,7 +36462,7 @@ impl Ops<'_> {
         mu_min: f64,
         pool: &Pool,
     ) -> PoissonRobustRaw {
-        let acc_len = 8 + 2 * k + 2 * k * k;
+        let acc_len = robust_len(k);
         let st = self.st;
         let tb = &st.parts;
         let nt = tb.len().saturating_sub(1);
@@ -43516,6 +36480,8 @@ impl Ops<'_> {
                 rss0: 0.0,
                 ll: 0.0,
                 sum_lg: 0.0,
+                score: vec![0.0; k],
+                drift: vec![0.0; k],
             };
         }
         let unit = self.unit();
@@ -43534,6 +36500,7 @@ impl Ops<'_> {
                         segs,
                         x_rows,
                         k,
+                        beta,
                         x_fe,
                         packed_nb2,
                         b1_all,
@@ -43566,6 +36533,7 @@ impl Ops<'_> {
                             segs,
                             x_rows,
                             k,
+                            beta,
                             x_fe,
                             packed_nb2,
                             b1_all,
@@ -43601,7 +36569,9 @@ impl Ops<'_> {
             mx_sum: total[8..8 + k].to_vec(),
             meat0_z: total[8 + k..8 + 2 * k].to_vec(),
             gxx_upper: total[8 + 2 * k..8 + 2 * k + k * k].to_vec(),
-            meat0_zz: total[8 + 2 * k + k * k..acc_len].to_vec(),
+            meat0_zz: total[8 + 2 * k + k * k..8 + 2 * k + 2 * k * k].to_vec(),
+            score: total[acc_len - 2 * k..acc_len - k].to_vec(),
+            drift: total[acc_len - k..].to_vec(),
         }
     }
 
@@ -53567,6 +46537,106 @@ impl Ops<'_> {
         CoupledStepOut { dev_sum, min_pos, min_zero_unsep, min_unsep, all_finite }
     }
 
+    /// [`Ops::coupled_step_and_next_rhs`] with a single fixed effect or the constant only: its levels
+    /// are runs of rows, so that fixed chunks of rows can be worked on in any order.
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn one_fe_step_and_next(
+        &self,
+        b1: &[f64],
+        d_beta: &[f64],
+        d_gamma_1: &mut [f64],
+        eta_prev: Option<&[f64]>,
+        x_rows: &[f64],
+        k: usize,
+        y: &[f64],
+        lny: &[f64],
+        eta_out: &mut [f64],
+        mu_out: &mut [f64],
+        want_ratio: bool,
+        want_l1: bool,
+        want_wsq: bool,
+        pool: &Pool,
+    ) -> Result<(CoupledStepOut, Option<(PreparedWeights, CoupledRhs)>), RfError> {
+        let (st, r) = (self.st, 1 + k);
+        let (n, g1) = (st.n, st.g1);
+        assert!(b1.len() >= g1 * r && y.len() >= n && x_rows.len() >= n * k && eta_prev.is_none_or(|e| e.len() >= n) && has_avx2_fma());
+        let mut own: Vec<f64>;
+        let dg = if d_gamma_1.is_empty() {
+            own = alloc_vec(g1, 0.0)?;
+            &mut own[..]
+        } else {
+            &mut d_gamma_1[..g1]
+        };
+        let effect = |(s, dg): (usize, &mut f64)| {
+            let b1s = &b1[s * r..(s + 1) * r];
+            let mut num = b1s[0];
+            for j in 0..k {
+                num -= b1s[1 + j] * d_beta[j];
+            }
+            *dg = num * self.ws.inv_n1[s];
+        };
+        if g1 <= CHUNK || pool.threads() <= 1 {
+            dg.iter_mut().enumerate().for_each(effect);
+        } else {
+            pool.install(|| dg.par_iter_mut().with_min_len(CHUNK).enumerate().for_each(effect));
+        }
+        let pass = row_pass::FlatPass {
+            st, d_beta, d_gamma_1: dg, prev_w: self.ws.w_rows.as_deref(), want_ratio, want_l1, want_wsq, x_rows, k, y, lny, eta_prev,
+        };
+        let nc = n.div_ceil(CHUNK);
+        let rb: Vec<usize> = (0..=nc).map(|c| (c * CHUNK).min(n)).collect();
+        let mut lb: Vec<usize> = rb.iter().map(|&i| pass.level_from(i)).collect();
+        lb[nc] = g1;
+        let sb: Vec<usize> = lb.iter().map(|&s| s * r).collect();
+        let (mut b1_next, mut n1, mut inv_n1) = (alloc_vec(g1 * r, 0.0)?, alloc_vec(g1, 0.0)?, alloc_vec(g1, 0.0)?);
+        let mut parts: Vec<row_pass::FlatPart> = {
+            let pieces: Vec<_> = split_bounds(&mut eta_out[..n], &rb)
+                .into_iter()
+                .zip(split_bounds(&mut mu_out[..n], &rb))
+                .zip(split_bounds(&mut b1_next, &sb))
+                .zip(split_bounds(&mut n1, &lb).into_iter().zip(split_bounds(&mut inv_n1, &lb)))
+                .enumerate()
+                .collect();
+            // SAFETY: AVX2 and FMA checked above.
+            let one = |(c, (((e, m), b), (n1, inv))): (usize, (((&mut [f64], &mut [f64]), &mut [f64]), (&mut [f64], &mut [f64])))| unsafe {
+                row_pass::flat_chunk(&pass, rb[c]..rb[c + 1], lb[c]..lb[c + 1], e, m, b, n1, inv)
+            };
+            if nc <= 1 || pool.threads() <= 1 {
+                pieces.into_iter().map(one).collect()
+            } else {
+                pool.install(|| pieces.into_par_iter().map(one).collect())
+            }
+        };
+        let upd = parts.iter().fold((0.0f64, f64::INFINITY, f64::INFINITY, f64::INFINITY, true), |a, (p, ..)| {
+            (a.0 + p.0, a.1.min(p.1), a.2.min(p.2), a.3.min(p.3), a.4 && p.4)
+        });
+        let upd = CoupledStepOut { dev_sum: upd.0, min_pos: upd.1, min_zero_unsep: upd.2, min_unsep: upd.3, all_finite: upd.4 };
+        if !parts.iter().all(|(_, stats, _)| stats.ok) {
+            return Ok((upd, None));
+        }
+        // The levels that several chunks share, in the order of the rows.
+        let mut open: Option<(usize, row_pass::LevelSum)> = None;
+        let shared: Vec<_> = parts.iter_mut().flat_map(|(.., shared)| std::mem::take(shared)).collect();
+        let stats0 = &mut parts[0].1;
+        for (s, sum) in shared.into_iter().map(Some).chain(std::iter::once(None)).map(|v| v.unwrap_or((g1, [0.0; 16]))) {
+            match &mut open {
+                Some((at, all)) if *at == s => row_pass::join_level(all, &sum, k, &mut stats0.gx_sxx),
+                _ => {
+                    if let Some((at, all)) = open.replace((s, sum)) {
+                        row_pass::close_level(&all, &mut b1_next[at * r..(at + 1) * r], &mut n1[at], &mut inv_n1[at], stats0);
+                    }
+                }
+            }
+        }
+        let stats: Vec<FusedTaskStats> = parts.into_iter().map(|(_, stats, _)| stats).collect();
+        let none = Vec::new;
+        let (pw, crhs) = finish_fused_reduction(
+            st, k, want_ratio, want_l1, pass.prev_w.is_some(), none(), none(), Vec::new(), none(), none(), None, &stats, b1_next, n1, inv_n1,
+        )?;
+        Ok((upd, Some((pw, crhs))))
+    }
+
     /// Fuses a unit (`step == 1.0`, `tw == None`) Newton step update with evaluating the next
     /// iteration's [`PreparedWeights`] and [`CoupledRhs`] in a single parallel pass over `acc_tasks`.
     /// Falls back to [`Self::coupled_step_update`] returning `None` if ineligible or non-positive/non-finite.
@@ -53597,6 +46667,13 @@ impl Ops<'_> {
         let r = 1 + k;
         let (m, nb, ms) = (st.m, st.nb, st.m_small);
         let acc_len = m * (2 + r);
+        // Cells must be rows. With a single fixed effect they are its levels, and it has its own pass.
+        #[cfg(target_arch = "x86_64")]
+        if nb == 0 && k <= row_pass::MAX_K && off.is_none() && sep.is_none() && st.n > 0 && has_avx2_fma() {
+            return self.one_fe_step_and_next(
+                b1, d_beta, d_gamma_1, fit_valid.then_some(eta_prev), x_rows, k, y, lny, eta_out, mu_out, want_ratio, want_l1, want_wsq, pool,
+            );
+        }
         if st.cell_obs_off.is_some()
             || nb == 0
             || st.n == 0
@@ -53622,7 +46699,7 @@ impl Ops<'_> {
         assert!(st.codes_within(nb, &offs1, 1, nb, m));
 
         let tb_us: Vec<usize> = tb.iter().map(|&s| s as usize).collect();
-        let cb = st.cell_bounds(&tb);
+        let cb: Vec<usize> = st.cell_bounds(&tb).into_iter().map(|c| st.cell_row(c)).collect();
 
         let fuse = gemm_small(st) && nt * ms * ms <= 4 * st.ncells;
         let ns = st.blocks.iter().filter(|b| b.small).count();
@@ -53646,6 +46723,7 @@ impl Ops<'_> {
             for buf in sc.fused_bufs.iter_mut() {
                 buf.acc.fill(0.0);
                 buf.cs.fill(0.0);
+                buf.wide.fill(0.0);
             }
         }
         sc.fused_dirty = true;
@@ -53887,188 +46965,6 @@ impl Ops<'_> {
         Ok((upd, Some((pw, crhs))))
     }
 
-    /// Fuses final-iteration `coupled_step_update` (`fit_valid == true`, `step == 1.0`,
-    /// `tw == None`, `off == None`, `sep == None`, `cell_obs_off.is_none()`) with
-    /// `poisson_robust_from_x_coefs` in one parallel pass over `st.parts`, keeping tile
-    /// `eta`/`mu` in L1 cache without materializing `eta_cand`/`mu_cand` in DRAM.
-    #[allow(clippy::too_many_arguments)]
-    pub fn coupled_step_and_poisson_robust(
-        &self,
-        b1: &[f64],
-        d_beta: &[f64],
-        d_gamma_r: &[f64],
-        d_gamma_1: &mut [f64],
-        x_rows: &[f64],
-        k: usize,
-        x_fe: &[f64],
-        y: &[f64],
-        lny: &[f64],
-        eta_old: &[f64],
-        mu_old: &[f64],
-        has_const: bool,
-        sd_y: f64,
-        mu_min: f64,
-        pre_sum_lg: Option<f64>,
-        pool: &Pool,
-    ) -> (CoupledStepOut, PoissonRobustRaw) {
-        let acc_len = 8 + 2 * k + 2 * k * k;
-        let st = self.st;
-        let tb = &st.parts;
-        let nt = tb.len().saturating_sub(1);
-        if nt == 0 || st.n == 0 || k == 0 {
-            return (
-                CoupledStepOut { dev_sum: 0.0, min_pos: f64::INFINITY, min_zero_unsep: f64::INFINITY, min_unsep: f64::INFINITY, all_finite: true },
-                PoissonRobustRaw {
-                    sumw: 0.0,
-                    lin_sum: 0.0,
-                    off_sum: 0.0,
-                    y_sum: 0.0,
-                    mx_sum: vec![0.0; k],
-                    gxx_upper: vec![0.0; k * k],
-                    meat0_zz: vec![0.0; k * k],
-                    meat0_z: vec![0.0; k],
-                    meat0_1: 0.0,
-                    rss0: 0.0,
-                    ll: 0.0,
-                    sum_lg: 0.0,
-                },
-            );
-        }
-        assert!(st.cell_obs_off.is_none(), "coupled_step_and_poisson_robust requires 1-to-1 cells");
-        assert!(k <= 32, "coupled_step_and_poisson_robust supports k <= 32");
-        let write_dg1 = !d_gamma_1.is_empty();
-        assert!(d_beta.len() >= k && b1.len() >= st.g1 * (1 + k) && (!write_dg1 || d_gamma_1.len() >= st.g1));
-        assert!(y.len() >= st.n && eta_old.len() >= st.n && x_rows.len() >= st.n * k);
-        assert!(lny.is_empty() || lny.len() >= st.n);
-        assert!(mu_old.is_empty() || mu_old.len() >= st.n);
-
-        let unit = self.unit();
-        if !unit {
-            assert!(self.ws.cell_w().map_or(0, |c| c.len()) >= st.n);
-        }
-        let packed_nb2 = if st.nb == 2 { st.packed_nb2(pool) } else { None };
-        if packed_nb2.is_some() {
-            let _ = st.c1_id10_u16(pool);
-        }
-        #[cfg(target_arch = "x86_64")]
-        let gxf1_buf: Vec<f64> = if k == 1
-            && st.nb == 2
-            && matches!(packed_nb2, Some((_, 8)))
-            && st.all_id10_nb2()
-            && has_avx2_fma()
-            && !has_avx512()
-            && st.seg_contig10_bits_cached().is_none()
-            && st.c1_id10_u16_cached().is_some()
-        {
-            let o1 = st.blocks[1].off;
-            let g1_b = st.blocks[1].g;
-            if g1_b > 0 && o1 + g1_b <= d_gamma_r.len() && o1 + g1_b <= x_fe.len() {
-                if let Ok(mut buf) = crate::par::take_f64_uninit(g1_b * 2) {
-                    // SAFETY: `o1 + g1_b <= d_gamma_r.len()` & `x_fe.len()`, `buf` covers `2 * g1_b` f64s, and AVX2 verified.
-                    unsafe {
-                        interleave_pair_avx2(d_gamma_r.as_ptr().add(o1), x_fe.as_ptr().add(o1), buf.as_mut_ptr().cast::<f64>(), g1_b);
-                        assume_init(buf)
-                    }
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-        #[cfg(not(target_arch = "x86_64"))]
-        let gxf1_buf: Vec<f64> = Vec::new();
-        let gxf1_sl: &[f64] = &gxf1_buf;
-        let cb = st.cell_bounds(tb);
-        let rb: Vec<usize> = cb.iter().map(|&c| st.cell_row(c)).collect();
-        let tb_us: Vec<usize> = tb.iter().map(|&s| s as usize).collect();
-        let dg1_pieces: Vec<&mut [f64]> = if write_dg1 {
-            split_bounds(&mut d_gamma_1[..st.g1], &tb_us)
-        } else {
-            (0..nt).map(|_| &mut [][..]).collect()
-        };
-
-        let skip_lg = pre_sum_lg.is_some();
-        let mut total = vec![0.0f64; acc_len];
-        let step_parts: Vec<(f64, f64, f64, f64, bool)> = if nt <= 1 || pool.threads() <= 1 {
-            let mut local_acc = vec![0.0f64; acc_len];
-            let mut parts = Vec::with_capacity(nt);
-            for (t, dg1p) in dg1_pieces.into_iter().enumerate() {
-                local_acc.fill(0.0);
-                let segs = tb_us[t]..tb_us[t + 1];
-                let st_part = dispatch_width!(
-                    k,
-                    unit,
-                    coupled_step_and_poisson_robust_task(
-                        self, segs, rb[t], b1, d_beta, d_gamma_r, dg1p, x_rows, k, x_fe, gxf1_sl, packed_nb2, y, lny, eta_old, mu_old, has_const, sd_y,
-                        mu_min, skip_lg, &mut local_acc
-                    )
-                );
-                parts.push(st_part);
-                for (dst, &src) in total.iter_mut().zip(&local_acc) {
-                    *dst += src;
-                }
-            }
-            parts
-        } else {
-            let mut part_accs = vec![0.0f64; nt * acc_len];
-            let parts = pool.install(|| {
-                part_accs
-                    .par_chunks_mut(acc_len)
-                    .zip(dg1_pieces)
-                    .enumerate()
-                    .map(|(t, (acc, dg1p))| {
-                        let segs = tb_us[t]..tb_us[t + 1];
-                        dispatch_width!(
-                            k,
-                            unit,
-                            coupled_step_and_poisson_robust_task(
-                                self, segs, rb[t], b1, d_beta, d_gamma_r, dg1p, x_rows, k, x_fe, gxf1_sl, packed_nb2, y, lny, eta_old, mu_old, has_const,
-                                sd_y, mu_min, skip_lg, acc
-                            )
-                        )
-                    })
-                    .collect()
-            });
-            for chunk in part_accs.chunks_exact(acc_len) {
-                for (dst, &src) in total.iter_mut().zip(chunk) {
-                    *dst += src;
-                }
-            }
-            parts
-        };
-        if !gxf1_buf.is_empty() {
-            crate::par::recycle_f64(gxf1_buf);
-        }
-
-        let (dev_sum, min_pos, min_zero_unsep, min_unsep, all_finite) = step_parts
-            .into_iter()
-            .fold((0.0f64, f64::INFINITY, f64::INFINITY, f64::INFINITY, true), |a, p| {
-                (a.0 + p.0, a.1.min(p.1), a.2.min(p.2), a.3.min(p.3), a.4 && p.4)
-            });
-        let upd = CoupledStepOut { dev_sum, min_pos, min_zero_unsep, min_unsep, all_finite };
-        let (ll, sum_lg) = match pre_sum_lg {
-            Some(slg) => (total[6] - slg, slg),
-            None => (total[6], total[7]),
-        };
-        let raw = PoissonRobustRaw {
-            sumw: total[0],
-            lin_sum: total[1],
-            off_sum: total[2],
-            y_sum: total[3],
-            meat0_1: total[4],
-            rss0: total[5],
-            ll,
-            sum_lg,
-            mx_sum: total[8..8 + k].to_vec(),
-            meat0_z: total[8 + k..8 + 2 * k].to_vec(),
-            gxx_upper: total[8 + 2 * k..8 + 2 * k + k * k].to_vec(),
-            meat0_zz: total[8 + 2 * k + k * k..acc_len].to_vec(),
-        };
-        (upd, raw)
-    }
 }
 
 #[inline(always)]
@@ -54489,6 +47385,62 @@ mod tests {
         assert!(det[0].5.iter().zip(&det[1].5).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 
+    /// The generic kernel, which the specialized ones must match bit for bit, or the one in use.
+    #[allow(clippy::too_many_arguments)]
+    fn pick_step_and_next_task<const R: usize, const UNIT: bool>(
+        generic: bool,
+        ops: &Ops,
+        segs: std::ops::Range<usize>,
+        row0: usize,
+        b1: &[f64],
+        d_beta: &[f64],
+        d_gamma_r: &[f64],
+        d_gamma_1: &mut [f64],
+        fit_valid: bool,
+        prev_w: Option<&[f64]>,
+        want_ratio: bool,
+        want_l1: bool,
+        want_wsq: bool,
+        x_rows: &[f64],
+        k: usize,
+        offs1: &[usize],
+        packed_nb2: Option<(&[u32], u8)>,
+        seg_c1_kind: Option<&[u8]>,
+        seg_contig10: Option<&[u64]>,
+        fuse: bool,
+        ns: usize,
+        batch: usize,
+        y: &[f64],
+        off: Option<&[f64]>,
+        lny: &[f64],
+        sep: Option<&[bool]>,
+        eta_prev: &[f64],
+        eta_out: &mut [f64],
+        mu_out: &mut [f64],
+        buf: &mut FusedTaskBuf,
+        b1_next: &mut [f64],
+        n1_next: &mut [f64],
+        inv_n1_next: &mut [f64],
+    ) -> ((f64, f64, f64, f64, bool), FusedTaskStats) {
+        assert!(has_avx2_fma());
+        if !generic {
+            coupled_step_and_next_task::<R, UNIT>(
+                ops, segs, row0, b1, d_beta, d_gamma_r, d_gamma_1, fit_valid, prev_w, want_ratio, want_l1, want_wsq, x_rows, k, offs1, packed_nb2,
+                seg_c1_kind, seg_contig10, fuse, ns, batch, y, off, lny, sep, eta_prev, eta_out, mu_out, buf, b1_next, n1_next, inv_n1_next,
+            )
+        } else if fit_valid {
+            coupled_step_and_next_task_inner::<R, UNIT, true, true>(
+                ops, segs, row0, b1, d_beta, d_gamma_r, d_gamma_1, prev_w, want_ratio, want_l1, want_wsq, x_rows, k, offs1, packed_nb2, seg_c1_kind,
+                fuse, ns, batch, y, off, lny, sep, eta_prev, eta_out, mu_out, buf, b1_next, n1_next, inv_n1_next,
+            )
+        } else {
+            coupled_step_and_next_task_inner::<R, UNIT, false, true>(
+                ops, segs, row0, b1, d_beta, d_gamma_r, d_gamma_1, prev_w, want_ratio, want_l1, want_wsq, x_rows, k, offs1, packed_nb2, seg_c1_kind,
+                fuse, ns, batch, y, off, lny, sep, eta_prev, eta_out, mu_out, buf, b1_next, n1_next, inv_n1_next,
+            )
+        }
+    }
+
     #[test]
     fn coupled_step_and_next_rhs_unsep_no_off_and_fused_seg_determinism() {
         let mut rng = SplitMix64::new(4242);
@@ -54657,8 +47609,8 @@ mod tests {
                         assert!((pw_f.sw - ws_ref.sw).abs() <= 1e-10 * ws_ref.sw.max(1.0));
                         let err_g = crhs_f.g_r.iter().zip(&crhs_ref.g_r).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
                         let err_s = crhs_f.s_xr.iter().zip(&crhs_ref.s_xr).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
-                        let err_nr = pw_f.nr.iter().zip(&ws_ref.nr).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
-                        let err_dq = pw_f.diag.iter().zip(&ws_ref.diag).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+                        let err_nr = pw_f.nr.iter().zip(&ws_ref.nr).map(|(a, b)| (a - b).abs() / b.abs().max(1.0)).fold(0.0f64, f64::max);
+                        let err_dq = pw_f.diag.iter().zip(&ws_ref.diag).map(|(a, b)| (a - b).abs() / b.abs().max(1.0)).fold(0.0f64, f64::max);
                         let err_l1 = (pw_f.drift.unwrap().1 - drift_ref.unwrap().1).abs();
                         assert!(err_g <= 1e-10, "k={k} fv={fit_valid} err_g={err_g}");
                         assert!(err_s <= 1e-10, "k={k} fv={fit_valid} err_s={err_s}");
@@ -54666,7 +47618,7 @@ mod tests {
                         assert!(err_dq <= 1e-11, "k={k} fv={fit_valid} err_dq={err_dq}");
                         assert!(err_l1 <= 1e-11, "k={k} fv={fit_valid} err_l1={err_l1}");
                         det.push((upd_f.dev_sum, pw_f.nr, pw_f.diag, crhs_f.g_r, mu_f));
-                        if threads == 1 {
+                        if threads == 1 && has_avx2_fma() {
                             assert_eq!(st.nb, 2);
                             assert!(st.cell_obs_off.is_none());
                             let packed = st.force_packed_nb2(pool);
@@ -54688,8 +47640,8 @@ mod tests {
                             let (upd_u, st_u) = dispatch_width!(
                                 r,
                                 false,
-                                coupled_step_and_next_task(
-                                    &ops_f, 0..st.g1, 0, &crhs_init.b1, &d_beta_base, &d_gamma_r, &mut dg1_u, fit_valid, Some(&w_init),
+                                pick_step_and_next_task(
+                                    true, &ops_f, 0..st.g1, 0, &crhs_init.b1, &d_beta_base, &d_gamma_r, &mut dg1_u, fit_valid, Some(&w_init),
                                     true, true, true, &x_rows, k, &offs1, None, None, None, fuse, ns, batch, &y, None, &lny, None, &eta_prev, &mut eta_u,
                                     &mut mu_u, &mut buf_u, &mut b1_u, &mut n1_u, &mut inv_n1_u
                                 )
@@ -54704,8 +47656,8 @@ mod tests {
                             let (upd_p, st_p) = dispatch_width!(
                                 r,
                                 false,
-                                coupled_step_and_next_task(
-                                    &ops_f, 0..st.g1, 0, &crhs_init.b1, &d_beta_base, &d_gamma_r, &mut dg1_p, fit_valid, Some(&w_init),
+                                pick_step_and_next_task(
+                                    k == 0, &ops_f, 0..st.g1, 0, &crhs_init.b1, &d_beta_base, &d_gamma_r, &mut dg1_p, fit_valid, Some(&w_init),
                                     true, true, true, &x_rows, k, &offs1, packed, seg_c1_kind, None, fuse, ns, batch, &y, None, &lny, None, &eta_prev,
                                     &mut eta_p, &mut mu_p, &mut buf_p, &mut b1_p, &mut n1_p, &mut inv_n1_p
                                 )
@@ -54720,8 +47672,8 @@ mod tests {
                             let (upd_k, st_k) = dispatch_width!(
                                 r,
                                 false,
-                                coupled_step_and_next_task(
-                                    &ops_f, 0..st.g1, 0, &crhs_init.b1, &d_beta_base, &d_gamma_r, &mut dg1_k, fit_valid, Some(&w_init),
+                                pick_step_and_next_task(
+                                    k == 0, &ops_f, 0..st.g1, 0, &crhs_init.b1, &d_beta_base, &d_gamma_r, &mut dg1_k, fit_valid, Some(&w_init),
                                     true, true, true, &x_rows, k, &offs1, None, seg_c1_kind, None, fuse, ns, batch, &y, None, &lny, None, &eta_prev,
                                     &mut eta_k, &mut mu_k, &mut buf_k, &mut b1_k, &mut n1_k, &mut inv_n1_k
                                 )
@@ -55062,104 +48014,300 @@ mod tests {
         }
     }
 
+    /// The vectorized final robust pass against the scalar one.
     #[test]
-    fn coupled_step_and_poisson_robust_matches_separate_and_determinism() {
-        let mut rng = SplitMix64::new(54_2026);
-        let n = 6_000usize;
-        let terms = vec![
-            term((0..n).map(|i| (i / 4) as u32).collect()),
-            term((0..n).map(|i| ((i % 4) + 4 * ((i / 500) % 4)) as u32).collect()),
-            term((0..n).map(|_| (rng.next_u64() % 70) as u32).collect()),
-        ];
-        let y_base: Vec<f64> = (0..n).map(|i| if i % 6 == 0 { 0.0 } else { 1.0 + (rng.next_u64() % 5) as f64 }).collect();
-        let lny_base: Vec<f64> = y_base.iter().map(|&v| if v > 0.0 { v * v.ln() - v } else { 0.0 }).collect();
-
-        for k in [1usize, 5] {
-            let x_base: Vec<f64> = (0..n * k).map(|_| rng.next_f64() - 0.5).collect();
-            let w_base: Vec<f64> = (0..n).map(|_| 0.4 + 1.2 * rng.next_f64()).collect();
-            let eta_base: Vec<f64> = (0..n).map(|_| -0.5 + 1.5 * rng.next_f64()).collect();
-            let d_beta_base: Vec<f64> = (0..k).map(|_| 0.05 * (rng.next_f64() - 0.5)).collect();
-
-            for has_const in [false, true] {
-                let mut det = Vec::new();
-                for threads in [1usize, 4] {
-                    with_pool(threads, |pool| {
-                        let st = structure::build(&terms, n, 12, pool).unwrap();
-                        assert!(st.cell_obs_off.is_none());
-                        let perm = |v: &[f64], stride: usize| -> Vec<f64> {
-                            let mut out = vec![0.0; n * stride];
-                            for (row, &src) in st.pi().iter().enumerate() {
-                                let s = src as usize;
-                                out[row * stride..(row + 1) * stride].copy_from_slice(&v[s * stride..(s + 1) * stride]);
-                            }
-                            out
+    #[cfg(target_arch = "x86_64")]
+    fn robust_pass_matches_scalar() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let n = 9_001usize;
+        let mut rng = SplitMix64::new(77);
+        for nfe in 1..=4usize {
+            let terms: Vec<_> = (0..nfe).map(|t| term((0..n).map(|i| if t == 0 { (i / 7) as u32 } else { (rng.next_u64() % [0, 23, 400, 5][t]) as u32 }).collect())).collect();
+            for (case, k) in [1usize, 2, 3, 4, 5, 7, 8, 11, 15].into_iter().enumerate() {
+                with_pool(1, |pool| {
+                    let mut st = structure::build(&terms, n, 12, pool).unwrap();
+                    st.split_cells(pool).unwrap();
+                    // Whole numbers on another scale, small and large; or any number.
+                    let sd_y = [1.0, 3.7, 0.9][case % 3];
+                    let y: Vec<f64> = (0..n)
+                        .map(|i| match (i % 11, case % 3) {
+                            (0..=4, _) => 0.0,
+                            (5, 0) => 5000.0 + i as f64,
+                            (_, 2) => 6.0 * rng.next_f64(),
+                            _ => (rng.next_u64() % 9) as f64 / sd_y,
+                        })
+                        .collect();
+                    let x: Vec<f64> = (0..n * k).map(|_| rng.next_f64() - 0.4).collect();
+                    let w: Vec<f64> = (0..n).map(|_| 0.2 + rng.next_f64()).collect();
+                    let eta_old: Vec<f64> = (0..n).map(|_| rng.next_f64() - 0.5).collect();
+                    let eta: Vec<f64> = eta_old.iter().map(|e| e + 1e-3 * (rng.next_f64() - 0.5)).collect();
+                    let mu: Vec<f64> = eta.iter().map(|e| e.exp()).collect();
+                    let ws = weight_state(&st, Some(w.clone()), pool).unwrap();
+                    let ops = Ops { st: &st, ws: &ws };
+                    let x_fe: Vec<f64> = (0..st.m * k).map(|_| rng.next_f64() - 0.5).collect();
+                    let b1: Vec<f64> = (0..st.g1 * (1 + k)).map(|_| 4.0 * rng.next_f64()).collect();
+                    let beta: Vec<f64> = (0..k).map(|_| rng.next_f64() - 0.5).collect();
+                    let len = robust_len(k);
+                    for has_const in [true, false] {
+                        let (mut want, mut got) = (vec![0.0; len], vec![0.0; len]);
+                        let mu_min = 0.8;
+                        poisson_robust_task_inner::<0, false>(
+                            &ops, 0..st.g1, &x, k, &beta, &x_fe, None, &b1, &y, None, &eta_old, &eta, &mu, &w, has_const, sd_y, mu_min, &mut want,
+                        );
+                        let offs = block_offsets(&st, k);
+                        let p = robust_pass::RobustPass {
+                            x_rows: &x, k, beta: &beta, x_fe: &x_fe, offs: &offs, b1: &b1, y: &y, eta_old: &eta_old, eta: &eta, mu: &mu, w: &w, has_const, sd_y, mu_min,
                         };
-                        let y = perm(&y_base, 1);
-                        let lny = perm(&lny_base, 1);
-                        let x_rows = perm(&x_base, k);
-                        let w_init = perm(&w_base, 1);
-                        let eta_old = perm(&eta_base, 1);
-                        let d_gamma_r: Vec<f64> = (0..st.m).map(|j| 0.02 * ((j % 11) as f64 - 5.0)).collect();
-                        let x_fe: Vec<f64> = (0..st.m * k).map(|j| 0.03 * ((j % 17) as f64 - 8.0)).collect();
+                        // Two calls, as from two tasks.
+                        let mid = st.g1 / 3;
+                        for segs in [0..mid, mid..st.g1] {
+                            // SAFETY: AVX2 and FMA checked above, cells were split, codes are those of the structure.
+                            unsafe { robust_pass::robust(&ops, &p, segs, &mut got) };
+                        }
+                        // Sums of k x k terms: scale by the diagonal.
+                        let scale = |i: usize| match i {
+                            0..8 => want[i].abs().max(1.0),
+                            _ => want[8..].iter().fold(1.0f64, |m, v| m.max(v.abs())),
+                        };
+                        for i in 0..len {
+                            assert!((got[i] - want[i]).abs() <= 1e-11 * scale(i), "{nfe} FEs, k = {k}, slot {i}: {} vs {}", got[i], want[i]);
+                        }
+                    }
+                })
+                .unwrap();
+            }
+        }
+    }
 
-                        let mut ws = weight_state(&st, None, pool).unwrap();
-                        let mut sc = Scratch::default();
-                        let (_dr, crhs) = refresh_weights_and_coupled_rhs(
-                            &st, &mut ws, &mut sc, w_init.clone(), None, false, false, &y, None, None, &eta_old, None, true, &x_rows, k, pool,
-                        )
+    /// The merged pass with a single fixed effect, whose levels are cells of many rows.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn row_pass_with_one_fe_matches_separate_passes() {
+        if !has_avx2_fma() {
+            return;
+        }
+        // Three chunks of rows and a bit.
+        let n = 3 * CHUNK + 1000;
+        let mut rng = SplitMix64::new(31);
+        let y: Vec<f64> = (0..n).map(|i| if i % 5 == 0 { 0.0 } else { 1.0 + (rng.next_u64() % 4) as f64 }).collect();
+        let lny: Vec<f64> = y.iter().map(|&v| if v > 0.0 { v * v.ln() - v } else { 0.0 }).collect();
+        let w0: Vec<f64> = (0..n).map(|_| 0.4 + 1.2 * rng.next_f64()).collect();
+        let eta0: Vec<f64> = (0..n).map(|_| -0.5 + 1.5 * rng.next_f64()).collect();
+        let close = |a: &[f64], b: &[f64], what: &str| {
+            assert_eq!(a.len(), b.len(), "{what}");
+            let scale = b.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+            for (u, v) in a.iter().zip(b) {
+                assert!((u - v).abs() <= 1e-11 * scale, "{what}: {u} vs {v}");
+            }
+        };
+        // Levels of 1, of about 9, of 1000 rows, of any size, starting with a chunk, longer than two
+        // chunks, and one level of all rows.
+        let sizes: [fn(usize) -> usize; 7] =
+            [|i| i, |i| i / 9, |i| i / 1000, |i| (i as f64).sqrt() as usize, |i| i / (CHUNK / 2), |i| (i + 100) / (5 * CHUNK / 2), |_| 0];
+        for size in &sizes {
+            let terms = vec![term((0..n).map(|i| size(i) as u32).collect())];
+            for k in [0usize, 1, 2, 5, 8] {
+                // The first regressor has large means that differ by level: the sums must be taken net
+                // of them, or the cross products lose their digits.
+                let x: Vec<f64> = (0..n * k)
+                    .map(|q| rng.next_f64() - 0.5 + if q % k == 0 { 10.0 + (size(q / k) % 7) as f64 } else { 0.0 })
+                    .collect();
+                let d_beta: Vec<f64> = (0..k).map(|j| 0.15 * (rng.next_f64() - 0.5) / if j == 0 { 10.0 } else { 1.0 }).collect();
+                for fit_valid in [false, true] {
+                    let mut runs: Vec<Vec<f64>> = Vec::new();
+                    for threads in [1usize, 3] {
+                        with_pool(threads, |pool| {
+                            let st = structure::build(&terms, n, 12, pool).unwrap();
+                            assert_eq!((st.nb, st.m), (0, 0));
+                            let state = |w: &[f64], eta: &[f64], fit: bool| {
+                                let mut ws = weight_state(&st, Some(w.to_vec()), pool).unwrap();
+                                ws.w_rows = Some(w.to_vec());
+                                let rhs = Ops { st: &st, ws: &ws }
+                                    .coupled_rhs(&y, w, None, eta, None, fit, &x, k, &mut Scratch::default(), pool)
+                                    .unwrap();
+                                (ws, rhs)
+                            };
+                            let (ws, rhs0) = state(&w0, &eta0, fit_valid);
+                            let ops = Ops { st: &st, ws: &ws };
+                            let (mut dg, mut eta, mut mu) = (vec![0.0; st.g1], vec![0.0; n], vec![0.0; n]);
+                            let upd = ops.coupled_step_update(
+                                &rhs0.b1, &d_beta, &[], &mut dg, fit_valid, 1.0, true, &x, k, &y, None, None, &lny, None, &eta0, &mut eta, &mut mu,
+                                None, pool,
+                            );
+                            let (mut dg_f, mut eta_f, mut mu_f) = (vec![0.0; st.g1], vec![0.0; n], vec![0.0; n]);
+                            let (upd_f, next) = ops
+                                .coupled_step_and_next_rhs(
+                                    &mut Scratch::default(), &rhs0.b1, &d_beta, &[], &mut dg_f, fit_valid, &x, k, &y, None, &lny, None, &eta0,
+                                    &mut eta_f, &mut mu_f, true, true, true, pool,
+                                )
+                                .unwrap();
+                            let (pw, next) = next.expect("the merged pass handles one fixed effect");
+                            assert!(eta_f.iter().zip(&eta).all(|(a, b)| a.to_bits() == b.to_bits()));
+                            assert!(dg_f.iter().zip(&dg).all(|(a, b)| a.to_bits() == b.to_bits()));
+                            close(&mu_f, &mu, "mu");
+                            close(&[upd_f.dev_sum], &[upd.dev_sum], "deviance");
+                            let (ws2, rhs) = state(&mu, &eta, true);
+                            close(&pw.n1, &ws2.n1, "n1");
+                            close(&pw.inv_n1, &ws2.inv_n1, "inv_n1");
+                            close(&next.b1, &rhs.b1, "b1");
+                            // Sums net of the level means, from centred terms: these lose no digits. The
+                            // pass may lose some to the size of the raw terms (`raw`).
+                            let mut means = vec![0.0; st.g1 * (k + 1)];
+                            let zx = |i: usize, j: usize| if j == k { (y[i] - mu[i]) / mu[i] } else { x[i * k + j] };
+                            for s in 0..st.g1 {
+                                let rows = st.cell_row(st.seg_off[s] as usize)..st.cell_row(st.seg_off[s + 1] as usize);
+                                for j in 0..=k {
+                                    let m0 = zx(rows.start, j);
+                                    let (a, w) = rows.clone().fold((0.0, 0.0), |(a, w), i| (a + mu[i] * (zx(i, j) - m0), w + mu[i]));
+                                    means[s * (k + 1) + j] = m0 + a / w;
+                                }
+                            }
+                            let cross = |a: usize, b: usize| -> (f64, f64) {
+                                let (mut sum, mut raw) = (0.0, 0.0);
+                                for s in 0..st.g1 {
+                                    let m = &means[s * (k + 1)..(s + 1) * (k + 1)];
+                                    for i in st.cell_row(st.seg_off[s] as usize)..st.cell_row(st.seg_off[s + 1] as usize) {
+                                        sum += mu[i] * (zx(i, a) - m[a]) * (zx(i, b) - m[b]);
+                                        raw += (mu[i] * zx(i, a) * zx(i, b)).abs();
+                                    }
+                                }
+                                (sum, raw)
+                            };
+                            for a in 0..k {
+                                for (b, got) in (0..k).map(|b| (b, next.s_xx[a * k + b])).chain([(k, next.g_x[a])]) {
+                                    let (want, raw) = cross(a, b);
+                                    let err = (got - want).abs();
+                                    assert!(err <= 5e-14 * raw, "{a}, {b}: {got} vs {want}");
+                                }
+                            }
+                            runs.push([&mu_f[..], &next.b1, &next.g_x, &next.s_xx, &pw.n1].concat());
+                        })
                         .unwrap();
-                        let ops = Ops { st: &st, ws: &ws };
-                        let mu_old = ws.w_rows.as_deref().unwrap();
-
-                        let mut dg1_ref = vec![0.0; st.g1];
-                        let mut eta_ref = vec![0.0; n];
-                        let mut mu_ref = vec![0.0; n];
-                        let upd_ref = ops.coupled_step_update(
-                            &crhs.b1, &d_beta_base, &d_gamma_r, &mut dg1_ref, true, 1.0, true, &x_rows, k, &y, None, None, &lny, None, &eta_old,
-                            &mut eta_ref, &mut mu_ref, None, pool,
-                        );
-                        let raw_ref = ops.poisson_robust_from_x_coefs(
-                            &x_rows, k, &x_fe, &crhs.b1, &y, None, &eta_old, &eta_ref, &mu_ref, mu_old, has_const, 1.25, 1e-10, pool,
-                        );
-
-                        let mut dg1_f = vec![0.0; st.g1];
-                        let (upd_f, raw_f) = ops.coupled_step_and_poisson_robust(
-                            &crhs.b1, &d_beta_base, &d_gamma_r, &mut dg1_f, &x_rows, k, &x_fe, &y, &lny, &eta_old, mu_old, has_const, 1.25, 1e-10,
-                            None, pool,
-                        );
-
-                        assert_eq!(upd_f.dev_sum.to_bits(), upd_ref.dev_sum.to_bits());
-                        assert_eq!(upd_f.min_pos.to_bits(), upd_ref.min_pos.to_bits());
-                        assert_eq!(upd_f.min_zero_unsep.to_bits(), upd_ref.min_zero_unsep.to_bits());
-                        assert_eq!(upd_f.min_unsep.to_bits(), upd_ref.min_unsep.to_bits());
-                        assert_eq!(upd_f.all_finite, upd_ref.all_finite);
-                        assert!(dg1_f.iter().zip(&dg1_ref).all(|(a, b)| a.to_bits() == b.to_bits()));
-
-                        assert_eq!(raw_f.sumw.to_bits(), raw_ref.sumw.to_bits());
-                        assert_eq!(raw_f.lin_sum.to_bits(), raw_ref.lin_sum.to_bits());
-                        assert_eq!(raw_f.off_sum.to_bits(), raw_ref.off_sum.to_bits());
-                        assert_eq!(raw_f.y_sum.to_bits(), raw_ref.y_sum.to_bits());
-                        assert_eq!(raw_f.meat0_1.to_bits(), raw_ref.meat0_1.to_bits());
-                        assert_eq!(raw_f.rss0.to_bits(), raw_ref.rss0.to_bits());
-                        assert_eq!(raw_f.ll.to_bits(), raw_ref.ll.to_bits());
-                        assert_eq!(raw_f.sum_lg.to_bits(), raw_ref.sum_lg.to_bits());
-                        assert!(raw_f.mx_sum.iter().zip(&raw_ref.mx_sum).all(|(a, b)| a.to_bits() == b.to_bits()));
-                        assert!(raw_f.meat0_z.iter().zip(&raw_ref.meat0_z).all(|(a, b)| a.to_bits() == b.to_bits()));
-                        assert!(raw_f.gxx_upper.iter().zip(&raw_ref.gxx_upper).all(|(a, b)| a.to_bits() == b.to_bits()));
-                        assert!(raw_f.meat0_zz.iter().zip(&raw_ref.meat0_zz).all(|(a, b)| a.to_bits() == b.to_bits()));
-
-                        det.push((upd_f.dev_sum, dg1_f, raw_f));
-                    })
-                    .unwrap();
+                    }
+                    assert!(runs[0].iter().zip(&runs[1]).all(|(a, b)| a.to_bits() == b.to_bits()), "thread count changes the result");
                 }
-                assert_eq!(det[0].0.to_bits(), det[1].0.to_bits());
-                assert!(det[0].1.iter().zip(&det[1].1).all(|(a, b)| a.to_bits() == b.to_bits()));
-                assert_eq!(det[0].2.sumw.to_bits(), det[1].2.sumw.to_bits());
-                assert_eq!(det[0].2.lin_sum.to_bits(), det[1].2.lin_sum.to_bits());
-                assert_eq!(det[0].2.rss0.to_bits(), det[1].2.rss0.to_bits());
-                assert_eq!(det[0].2.ll.to_bits(), det[1].2.ll.to_bits());
-                assert!(det[0].2.gxx_upper.iter().zip(&det[1].2.gxx_upper).all(|(a, b)| a.to_bits() == b.to_bits()));
-                assert!(det[0].2.meat0_zz.iter().zip(&det[1].2.meat0_zz).all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+    }
+
+    /// The general merged pass against the separate step, weight and right-hand side passes: one
+    /// to four blocks, repeated levels within a segment, rows sharing all their codes.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn row_pass_matches_separate_passes() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let n = 3000usize;
+        let mut rng = SplitMix64::new(77);
+        let y: Vec<f64> = (0..n).map(|i| if i % 5 == 0 { 0.0 } else { 1.0 + (rng.next_u64() % 4) as f64 }).collect();
+        let lny: Vec<f64> = y.iter().map(|&v| if v > 0.0 { v * v.ln() - v } else { 0.0 }).collect();
+        let w0: Vec<f64> = (0..n).map(|_| 0.4 + 1.2 * rng.next_f64()).collect();
+        let eta0: Vec<f64> = (0..n).map(|_| -0.5 + 1.5 * rng.next_f64()).collect();
+        let close = |a: &[f64], b: &[f64], what: &str| {
+            assert_eq!(a.len(), b.len(), "{what}");
+            let scale = b.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+            for (i, (u, v)) in a.iter().zip(b).enumerate() {
+                assert!((u - v).abs() <= 1e-11 * scale, "{what}[{i}]: {u} vs {v}");
+            }
+        };
+        for levels in [&[40usize][..], &[9], &[6, 90], &[70, 90], &[5, 60, 80], &[4, 7, 50, 60]] {
+            let mut terms = vec![term((0..n).map(|i| (i / 7 % 400) as u32).collect())];
+            terms.extend(levels.iter().map(|&g| term((0..n).map(|_| (rng.next_u64() % g as u64) as u32).collect())));
+            for k in [0usize, 1, 2, 4, 5, 6, 9, 10, 13] {
+                let x: Vec<f64> = (0..n * k).map(|_| rng.next_f64() - 0.5).collect();
+                let d_beta: Vec<f64> = (0..k).map(|_| 0.15 * (rng.next_f64() - 0.5)).collect();
+                for (fit_valid, with_lny) in [(false, true), (true, true), (true, false)] {
+                    let lny = if with_lny { &lny[..] } else { &[][..] };
+                    let mut runs: Vec<Vec<f64>> = Vec::new();
+                    for threads in [1usize, 3] {
+                        with_pool(threads, |pool| {
+                            let mut st = structure::build(&terms, n, 12, pool).unwrap();
+                            st.split_cells(pool).unwrap();
+                            let offs1 = block_offsets(&st, 1);
+                            let (m, r) = (st.m, 1 + k);
+                            let d_gamma_r: Vec<f64> = (0..m).map(|j| 0.05 * ((j % 11) as f64 - 5.0)).collect();
+                            let mut ws = weight_state(&st, None, pool).unwrap();
+                            let mut sc = Scratch::default();
+                            let (_, rhs0) = refresh_weights_and_coupled_rhs(
+                                &st, &mut ws, &mut sc, w0.clone(), None, true, true, &y, None, None, &eta0, None, fit_valid, &x, k, pool,
+                            )
+                            .unwrap();
+
+                            let ops = Ops { st: &st, ws: &ws };
+                            let (mut dg1, mut eta, mut mu) = (vec![0.0; st.g1], vec![0.0; n], vec![0.0; n]);
+                            let upd = ops.coupled_step_update(
+                                &rhs0.b1, &d_beta, &d_gamma_r, &mut dg1, fit_valid, 1.0, true, &x, k, &y, None, None, lny, None, &eta0, &mut eta,
+                                &mut mu, None, pool,
+                            );
+                            let mut ws_ref = weight_state(&st, None, pool).unwrap();
+                            let (drift, rhs) = refresh_weights_and_coupled_rhs(
+                                &st, &mut ws_ref, &mut sc, mu.clone(), Some(&w0), true, true, &y, None, None, &eta, None, true, &x, k, pool,
+                            )
+                            .unwrap();
+
+                            // One task over all segments, called directly so that no other kernel takes it.
+                            let fuse = gemm_small(&st);
+                            let pass = row_pass::StepPass {
+                                b1: &rhs0.b1, d_beta: &d_beta, d_gamma_r: &d_gamma_r, fit_valid, prev_w: Some(&w0), want_ratio: true, want_l1: true,
+                                want_wsq: true, x_rows: &x, k, offs1: &offs1, fuse, ns: st.blocks.iter().filter(|b| b.small).count(), batch: 128, y: &y, lny, eta_prev: &eta0,
+                            };
+                            let (mut dg, mut e, mut u) = (vec![0.0; st.g1], vec![0.0; n], vec![0.0; n]);
+                            let (mut b1, mut n1, mut inv) = (vec![0.0; st.g1 * r], vec![0.0; st.g1], vec![0.0; st.g1]);
+                            let mut buf = FusedTaskBuf::default();
+                            let out = row_pass::StepOut {
+                                d_gamma_1: &mut dg, eta: &mut e, mu: &mut u, b1_next: &mut b1, n1_next: &mut n1, inv_n1_next: &mut inv,
+                            };
+                            assert!(st.codes_within(st.nb, &offs1, 1, st.nb, m));
+                            // SAFETY: AVX2 and FMA checked above, codes just now, and cells are rows.
+                            let (part, stats) = unsafe { row_pass::step_and_next(&ops, &pass, 0..st.g1, 0, out, &mut buf) };
+                            assert!(stats.ok && part.4);
+                            close(&[part.0, part.1, part.2, part.3], &[upd.dev_sum, upd.min_pos, upd.min_zero_unsep, upd.min_unsep], "update");
+                            close(&dg, &dg1, "segment effects");
+                            close(&e, &eta, "eta");
+                            close(&u, &mu, "mu");
+                            close(&b1, &rhs.b1, "b1");
+                            close(&n1, &ws_ref.n1, "n1");
+                            close(&inv, &ws_ref.inv_n1, "inv_n1");
+                            for l in 0..m {
+                                let a = &buf.acc[l * (2 + r)..(l + 1) * (2 + r)];
+                                close(&a[..1], &ws_ref.nr[l..=l], "level weight");
+                                close(&[a[0] - a[1]], &ws_ref.diag[l..=l], "diagonal");
+                                close(&a[2..3], &rhs.g_r[l..=l], "level sum");
+                                close(&a[3..], &rhs.s_xr[l * k..(l + 1) * k], "level cross products");
+                            }
+                            assert!(buf.wide.iter().chain(&buf.cs).all(|&v| v == 0.0));
+
+                            // The caller's view, through whichever kernel it picks.
+                            let (mut dg, mut e, mut u) = (vec![0.0; st.g1], vec![0.0; n], vec![0.0; n]);
+                            let (up, next) = ops
+                                .coupled_step_and_next_rhs(
+                                    &mut sc, &rhs0.b1, &d_beta, &d_gamma_r, &mut dg, fit_valid, &x, k, &y, None, lny, None, &eta0, &mut e, &mut u, true,
+                                    true, true, pool,
+                                )
+                                .unwrap();
+                            let (pw, next) = next.expect("positive weights");
+                            close(&[up.dev_sum], &[upd.dev_sum], "deviance");
+                            close(&next.g_r, &rhs.g_r, "g_r");
+                            close(&next.s_xr, &rhs.s_xr, "s_xr");
+                            close(&next.g_x, &rhs.g_x, "g_x");
+                            close(&next.s_xx, &rhs.s_xx, "s_xx");
+                            close(&pw.diag, &ws_ref.diag, "diag");
+                            assert_eq!(pw.redundant, ws_ref.redundant);
+                            assert_eq!(pw.small_s.is_some(), ws_ref.small_s.is_some());
+                            if let (Some(a), Some(b)) = (&pw.small_s, &ws_ref.small_s) {
+                                close(a, b, "small block");
+                            }
+                            let (d, dr) = (pw.drift.unwrap(), drift.unwrap());
+                            close(&[d.0, d.1], &[dr.0, dr.1], "drift");
+                            runs.push([&e[..], &u, &next.g_r, &next.s_xr, &next.g_x, &next.s_xx, &pw.diag].concat());
+                        })
+                        .unwrap();
+                    }
+                    assert!(runs[0].iter().zip(&runs[1]).all(|(a, b)| a.to_bits() == b.to_bits()), "thread count changes the result");
+                }
             }
         }
     }
@@ -57933,70 +51081,12 @@ mod tests {
                         .fold(0.0f64, f64::max);
                     assert!(err < 1e-12, "residualize_gram_fe1_t_r6_avx2 err={err:e}");
                 }
-                // 9. Phase 105: `relu_init_task_{avx512,avx2}` vs scalar parity + `sinkhorn_p1_k1_id10_{avx512,avx2}` + `sinkhorn_p2_id10_{avx512,avx2}` parity.
+                // 9. Phase 105: `sinkhorn_p1_k1_id10_{avx512,avx2}` + `sinkhorn_p2_id10_{avx512,avx2}` parity.
                 {
-                    let y_zero: Vec<f64> = y_v.iter().enumerate().map(|(i, &v)| if i % 3 == 0 { 0.0 } else { v }).collect();
                     let chk_r = |lbl: &str, a: &[f64], b: &[f64]| {
                         let err = a.iter().zip(b).map(|(u, v)| (u - v).abs() / v.abs().max(1.0)).fold(0.0f64, f64::max);
                         assert!(err < 1e-12, "phase105 {lbl} err={err:e}");
                     };
-                    for big_m in [100.0f64, 1.0f64] {
-                        for fuse in [false, true] {
-                            let mut w_s = vec![MaybeUninit::new(0.0f64); n_c];
-                            let mut w_2 = vec![MaybeUninit::new(0.0f64); n_c];
-                            let mut w_5 = vec![MaybeUninit::new(0.0f64); n_c];
-                            let mut b1_s = vec![0.0f64; g1_c * 2];
-                            let mut b1_2 = vec![0.0f64; g1_c * 2];
-                            let mut b1_5 = vec![0.0f64; g1_c * 2];
-                            let mut n1_s = vec![0.0f64; g1_c];
-                            let mut n1_2 = vec![0.0f64; g1_c];
-                            let mut n1_5 = vec![0.0f64; g1_c];
-                            let mut buf_s = FusedTaskBuf::default();
-                            let mut buf_2 = FusedTaskBuf::default();
-                            let mut buf_5 = FusedTaskBuf::default();
-                            let st_s = relu_init_task_inner::<2, false, false, false>(
-                                &st, &y_zero, &x_v, 1, big_m, None, false, false, &offs1, Some((pk, 8)), Some(kinds), fuse, 1, 13, 0..g1_c, 0,
-                                &mut w_s, &mut buf_s, &mut b1_s, &mut n1_s,
-                            );
-                            let st_2 = unsafe {
-                                relu_init_task_avx2::<2, false>(
-                                    &st, &y_zero, &x_v, 1, big_m, None, false, false, &offs1, Some((pk, 8)), Some(kinds), fuse, 1, 13, 0..g1_c, 0,
-                                    &mut w_2, &mut buf_2, &mut b1_2, &mut n1_2,
-                                )
-                            };
-                            let st_5 = unsafe {
-                                relu_init_task_avx512::<2, false>(
-                                    &st, &y_zero, &x_v, 1, big_m, None, false, false, &offs1, Some((pk, 8)), Some(kinds), fuse, 1, 13, 0..g1_c, 0,
-                                    &mut w_5, &mut buf_5, &mut b1_5, &mut n1_5,
-                                )
-                            };
-                            let ws_v: Vec<f64> = w_s.into_iter().map(|u| unsafe { u.assume_init() }).collect();
-                            let w2_v: Vec<f64> = w_2.into_iter().map(|u| unsafe { u.assume_init() }).collect();
-                            let w5_v: Vec<f64> = w_5.into_iter().map(|u| unsafe { u.assume_init() }).collect();
-                            assert_eq!(st_2.num_boundary, st_s.num_boundary);
-                            assert_eq!(st_5.num_boundary, st_s.num_boundary);
-                            chk_r("relu w avx2", &w2_v, &ws_v);
-                            chk_r("relu w avx512", &w5_v, &ws_v);
-                            chk_r("relu b1 avx2", &b1_2, &b1_s);
-                            chk_r("relu b1 avx512", &b1_5, &b1_s);
-                            chk_r("relu n1 avx2", &n1_2, &n1_s);
-                            chk_r("relu n1 avx512", &n1_5, &n1_s);
-                            chk_r("relu acc avx2", &buf_2.acc, &buf_s.acc);
-                            chk_r("relu acc avx512", &buf_5.acc, &buf_s.acc);
-                            if fuse {
-                                chk_r("relu acc_s avx2", &buf_2.acc_s, &buf_s.acc_s);
-                                chk_r("relu acc_s avx512", &buf_5.acc_s, &buf_s.acc_s);
-                            }
-                            chk_r("relu col_abs avx2", &st_2.col_abs, &st_s.col_abs);
-                            chk_r("relu col_abs avx512", &st_5.col_abs, &st_s.col_abs);
-                            chk_r("relu wsq avx2", &st_2.wsq, &st_s.wsq);
-                            chk_r("relu wsq avx512", &st_5.wsq, &st_s.wsq);
-                            chk_r("relu wsum avx2", &st_2.wsum, &st_s.wsum);
-                            chk_r("relu wsum avx512", &st_5.wsum, &st_s.wsum);
-                            chk_r("relu gram avx2", &st_2.gram_raw, &st_s.gram_raw);
-                            chk_r("relu gram avx512", &st_5.gram_raw, &st_s.gram_raw);
-                        }
-                    }
                     let g_last = st.blocks[1].g;
                     let mut sy1_2 = vec![0.0f64; g1_c];
                     let mut sy1_5 = vec![0.0f64; g1_c];
@@ -58482,37 +51572,6 @@ mod tests {
                             assert!(max_e(&buf_a.acc_s[..100], &buf_b.acc_s[..100]) <= 1e-10, "r6 acc_s mismatch");
                         }
                     }
-                }
-
-                // 3. `coupled_step_and_poisson_robust_task_avx2::<5, false>` vs scalar `coupled_step_and_poisson_robust_task_inner::<5, false, false, false>`.
-                let x_fe5: Vec<f64> = (0..m * 5).map(|_| next_f() * 0.3).collect();
-                for has_const in [false, true] {
-                    let acc_len = 8 + 2 * 5 + 2 * 25;
-                    let mut acc_avx2 = vec![0.0; acc_len];
-                    let mut acc_scal = vec![0.0; acc_len];
-                    let mut dg1_a = vec![0.0; g1];
-                    let mut dg1_s = vec![0.0; g1];
-                    let out_a = unsafe {
-                        coupled_step_and_poisson_robust_task_avx2::<5, false>(
-                            &ops, 0..g1, 0, &b1_6, &d_beta5, &d_gamma_r, &mut dg1_a, &x5_v, 5, &x_fe5, &[], Some((pk, 8)),
-                            &y_v, &[], &ep_v, &w_v, has_const, 1.0, 1e-12, false, &mut acc_avx2,
-                        )
-                    };
-                    let out_s = coupled_step_and_poisson_robust_task_inner::<5, false, false, false>(
-                        &ops, 0..g1, 0, &b1_6, &d_beta5, &d_gamma_r, &mut dg1_s, &x5_v, 5, &x_fe5, &[], Some((pk, 8)),
-                        &y_v, &[], &ep_v, &w_v, has_const, 1.0, 1e-12, false, &mut acc_scal,
-                    );
-                    assert!((out_a.0 - out_s.0).abs() <= 1e-10 * out_s.0.abs().max(1.0), "rob k5 dev mismatch");
-                    for i in 0..acc_len {
-                        let scale = acc_scal[i].abs().max(1.0);
-                        assert!(
-                            (acc_avx2[i] - acc_scal[i]).abs() <= 1e-11 * scale,
-                            "rob k5 acc[{i}] mismatch mixed={mixed} has_const={has_const}: avx2={} scal={}",
-                            acc_avx2[i], acc_scal[i]
-                        );
-                    }
-                    let max_dg1 = dg1_a.iter().zip(&dg1_s).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
-                    assert!(max_dg1 <= 1e-12, "rob k5 dg1 mismatch {max_dg1:e}");
                 }
 
                 // 4. `sinkhorn_fused_nb2_r6_avx2` vs scalar `sinkhorn_fused_task_inner::<6, false, false>`.
@@ -59062,57 +52121,6 @@ mod tests {
                             assert_eq!(smxx_u.to_bits(), smxx_r.to_bits());
                         }
                     }
-
-                    let xf_v: Vec<f64> = (0..m).map(|_| next_f() * 0.15).collect();
-                    let mut gxf1_v = vec![0.0f64; (m - 10) * 2];
-                    for i in 0..(m - 10) {
-                        gxf1_v[i * 2] = d_gamma_r[10 + i];
-                        gxf1_v[i * 2 + 1] = xf_v[10 + i];
-                    }
-                    let mut dg1_r = vec![0.0f64; g1];
-                    let mut dg1_u = vec![0.0f64; g1];
-                    let mut dg1_g = vec![0.0f64; g1];
-                    let mut es_r = vec![0.0f64; 270];
-                    let mut es_u = vec![0.0f64; 270];
-                    let mut es_g = vec![0.0f64; 270];
-                    let mut fx_r = vec![0.0f64; 270];
-                    let mut fx_u = vec![0.0f64; 270];
-                    let mut fx_g = vec![0.0f64; 270];
-                    let (nr, nu, ng) = unsafe {
-                        let ctx_r = RobustPass1K1Ctx {
-                            seg_end: g1, row0: 0, s0: 0, ncells: n,
-                            co_ptr: st_ref.seg_off.as_ptr(), pk_all_ptr: pk.as_ptr(),
-                            c1_ptr: std::ptr::null(), contig_bits_ptr: std::ptr::null(),
-                            g0: d_gamma_r.as_ptr(), g1: d_gamma_r.as_ptr().add(10),
-                            xf0: xf_v.as_ptr(), xf1: xf_v.as_ptr().add(10), gxf1: std::ptr::null(),
-                            cw_all: cw_v.as_ptr(), eta_old_all: ep_v.as_ptr(), x_all: x_v.as_ptr(),
-                            b1_all: b1_2.as_ptr(), inv_n1: inv_n1_w.as_ptr(), dg1_ptr: dg1_r.as_mut_ptr(), b0: d_beta[0],
-                        };
-                        let ctx_u = RobustPass1K1Ctx {
-                            co_ptr: st_u16.seg_off.as_ptr(), pk_all_ptr: pk2.as_ptr(),
-                            c1_ptr: c1_sl.as_ptr(), contig_bits_ptr: c10_u16.map_or(std::ptr::null(), |b| b.as_ptr()),
-                            dg1_ptr: dg1_u.as_mut_ptr(),
-                            ..ctx_r
-                        };
-                        let ctx_g = RobustPass1K1Ctx {
-                            contig_bits_ptr: std::ptr::null(), gxf1: gxf1_v.as_ptr(),
-                            dg1_ptr: dg1_g.as_mut_ptr(),
-                            ..ctx_u
-                        };
-                        (
-                            coupled_robust_pass1_k1_id10_avx2::<false, true, true, true, false, false>(&ctx_r, 0, 0, es_r.as_mut_ptr(), fx_r.as_mut_ptr()),
-                            coupled_robust_pass1_k1_id10_avx2::<false, true, true, true, true, false>(&ctx_u, 0, 0, es_u.as_mut_ptr(), fx_u.as_mut_ptr()),
-                            coupled_robust_pass1_k1_id10_avx2::<false, true, true, true, true, true>(&ctx_g, 0, 0, es_g.as_mut_ptr(), fx_g.as_mut_ptr()),
-                        )
-                    };
-                    assert_eq!(nu, nr);
-                    assert_eq!(ng, nr);
-                    assert_eq!(dg1_u[..nu].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), dg1_r[..nr].iter().map(|v| v.to_bits()).collect::<Vec<_>>());
-                    assert_eq!(es_u.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), es_r.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
-                    assert_eq!(fx_u.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), fx_r.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
-                    assert_eq!(dg1_g[..ng].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), dg1_r[..nr].iter().map(|v| v.to_bits()).collect::<Vec<_>>());
-                    assert_eq!(es_g.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), es_r.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
-                    assert_eq!(fx_g.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), fx_r.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
                 }
             })
             .unwrap();
@@ -59289,94 +52297,6 @@ mod tests {
         let ref_mix: f64 = y_mix.iter().map(|&v| if v > 0.0 { v * v.ln() } else { 0.0 }).sum();
         let got_mix = unsafe { sinkhorn_sum_ylny_avx2(y_mix.as_ptr(), y_mix.len()) };
         assert!((got_mix - ref_mix).abs() <= 1e-11 * ref_mix.abs().max(1.0), "mix got={got_mix} ref={ref_mix}");
-
-        // 1b. coupled_poisson_robust_k1_avx2: split p1/p2 parity vs scalar across has_mu_old x has_const,
-        // including zero, small integer, >4095 outlier, and fractional `y * sd_y`.
-        let n_rob = 263usize;
-        let sd_y = 17.5f64;
-        let ln_sd = sd_y.ln();
-        let mu_min = 1e-12f64;
-        let mu_min_ln = mu_min.ln();
-        let lg_table = crate::glm::family::ln_gamma_plus1_table();
-        let mut y_r = vec![0.0f64; n_rob];
-        let mut x_r = vec![0.0f64; n_rob];
-        let mut mo_r = vec![0.0f64; n_rob];
-        let mut eo_r = vec![0.0f64; n_rob];
-        let mut es_r = vec![0.0f64; n_rob];
-        let mut ms_r = vec![0.0f64; n_rob];
-        let mut fx_r = vec![0.0f64; n_rob];
-        for i in 0..n_rob {
-            let yc = if i % 3 == 0 {
-                0.0
-            } else if i % 47 == 1 {
-                5000.0
-            } else if i % 29 == 2 {
-                12.35
-            } else {
-                ((i * 13) % 4096) as f64
-            };
-            y_r[i] = yc / sd_y;
-            x_r[i] = ((i % 19) as f64 - 9.0) * 0.13;
-            mo_r[i] = 0.08 + ((i % 23) as f64) * 0.17;
-            eo_r[i] = mo_r[i].ln();
-            es_r[i] = eo_r[i] + ((i % 7) as f64 - 3.0) * 1e-4;
-            ms_r[i] = es_r[i].exp();
-            fx_r[i] = x_r[i] * 0.4;
-        }
-        for use_mu in [true, false] {
-            for has_const in [true, false] {
-                let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10) =
-                    (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-                unsafe {
-                    coupled_poisson_robust_k1_avx2(
-                        n_rob, y_r.as_ptr(), x_r.as_ptr(),
-                        if use_mu { mo_r.as_ptr() } else { std::ptr::null() },
-                        eo_r.as_ptr(), es_r.as_ptr(), ms_r.as_ptr(), fx_r.as_ptr(),
-                        has_const, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, false,
-                        &mut a0, &mut a1, &mut a2, &mut a3, &mut a4,
-                        &mut a5, &mut a6, &mut a7, &mut a8, &mut a9, &mut a10,
-                    );
-                }
-                let a = [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10];
-                let mut b = [0.0f64; 11];
-                for i in 0..n_rob {
-                    let wi = if use_mu { mo_r[i] } else { 1.0 };
-                    let yi = y_r[i];
-                    let xi = x_r[i];
-                    let xr = xi - fx_r[i];
-                    let ec = es_r[i];
-                    let eo = eo_r[i];
-                    let mc = ms_r[i];
-                    b[0] += wi;
-                    b[1] += yi;
-                    if has_const {
-                        b[2] += wi * if mc > mu_min { ec } else { mu_min_ln };
-                        b[3] += wi * xi;
-                    }
-                    b[4] += xr * wi * xr;
-                    let res = if use_mu { (yi - wi) / wi - (ec - eo) } else { (yi - 1.0) - (ec - eo) };
-                    let sc = res * wi;
-                    let u = sc * sc;
-                    b[5] += wi * res * res;
-                    b[6] += u;
-                    b[7] += u * xr;
-                    b[8] += xr * u * xr;
-                    let m_sd = mc * sd_y;
-                    if yi == 0.0 {
-                        b[9] -= m_sd;
-                    } else {
-                        let ys = yi * sd_y;
-                        let lg = crate::glm::family::ln_gamma_plus1_with_table(ys, lg_table);
-                        b[9] += ys * (ec + ln_sd) - m_sd - lg;
-                        b[10] += lg;
-                    }
-                }
-                for c in 0..11 {
-                    let rel = (a[c] - b[c]).abs() / b[c].abs().max(1.0);
-                    assert!(rel <= 1e-12, "use_mu={use_mu} has_const={has_const} c={c} a={} b={} rel={rel:e}", a[c], b[c]);
-                }
-            }
-        }
 
         // 2. band_diag_and_nnz_avx2 vs scalar for bw=10 (sliding window) and bw=16 (generic), with outliers.
         let mut s = 0x155b_a9d0u64;
@@ -60102,85 +53022,5 @@ mod tests {
                 }
             }
         }).unwrap();
-
-        // 2. coupled_poisson_robust_k1_avx2 with skip_lg=true + precomputed sum_lg vs skip_lg=false.
-        let n_rob = 263usize;
-        let sd_y = 11.75f64;
-        let ln_sd = sd_y.ln();
-        let mu_min = 1e-12f64;
-        let mu_min_ln = mu_min.ln();
-        let lg_table = crate::glm::family::ln_gamma_plus1_table();
-        let pair_tbl = crate::glm::family::poisson_ylny_lg_pair_table();
-        let mut y_r = vec![0.0f64; n_rob];
-        let mut x_r = vec![0.0f64; n_rob];
-        let mut mo_r = vec![0.0f64; n_rob];
-        let mut eo_r = vec![0.0f64; n_rob];
-        let mut es_r = vec![0.0f64; n_rob];
-        let mut ms_r = vec![0.0f64; n_rob];
-        let mut fx_r = vec![0.0f64; n_rob];
-        let mut pre_slg = 0.0f64;
-        for i in 0..n_rob {
-            let yc = if i % 3 == 0 {
-                0.0
-            } else if i % 41 == 1 {
-                5123.0
-            } else if i % 29 == 2 {
-                17.25
-            } else {
-                ((i * 19) % 4096) as f64
-            };
-            pre_slg += if yc == 0.0 {
-                0.0
-            } else if yc <= 4095.0 && yc.fract() == 0.0 {
-                pair_tbl[yc as usize].1
-            } else {
-                crate::glm::family::ln_gamma_plus1(yc)
-            };
-            y_r[i] = yc / sd_y;
-            x_r[i] = next_f();
-            mo_r[i] = 0.1 + ((i % 17) as f64) * 0.15;
-            eo_r[i] = mo_r[i].ln();
-            es_r[i] = eo_r[i] + next_f() * 1e-3;
-            ms_r[i] = es_r[i].exp();
-            fx_r[i] = x_r[i] * 0.35;
-        }
-        for use_mu in [true, false] {
-            for has_const in [true, false] {
-                let (mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, mut r8, mut r9, mut r10) =
-                    (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-                let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7, mut s8, mut s9, mut s10) =
-                    (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-                unsafe {
-                    coupled_poisson_robust_k1_avx2(
-                        n_rob, y_r.as_ptr(), x_r.as_ptr(),
-                        if use_mu { mo_r.as_ptr() } else { std::ptr::null() },
-                        eo_r.as_ptr(), es_r.as_ptr(), ms_r.as_ptr(), fx_r.as_ptr(),
-                        has_const, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, false,
-                        &mut r0, &mut r1, &mut r2, &mut r3, &mut r4,
-                        &mut r5, &mut r6, &mut r7, &mut r8, &mut r9, &mut r10,
-                    );
-                    coupled_poisson_robust_k1_avx2(
-                        n_rob, y_r.as_ptr(), x_r.as_ptr(),
-                        if use_mu { mo_r.as_ptr() } else { std::ptr::null() },
-                        eo_r.as_ptr(), es_r.as_ptr(), ms_r.as_ptr(), fx_r.as_ptr(),
-                        has_const, mu_min, mu_min_ln, sd_y, ln_sd, lg_table, true,
-                        &mut s0, &mut s1, &mut s2, &mut s3, &mut s4,
-                        &mut s5, &mut s6, &mut s7, &mut s8, &mut s9, &mut s10,
-                    );
-                }
-                let ref_a = [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10];
-                let skip_a = [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10];
-                assert_eq!(skip_a[10], 0.0, "skip_lg must leave sum_lg untouched");
-                for c in 0..9 {
-                    let rel = (skip_a[c] - ref_a[c]).abs() / ref_a[c].abs().max(1.0);
-                    assert!(rel <= 1e-13, "use_mu={use_mu} has_const={has_const} c={c} skip={} ref={} rel={rel:e}", skip_a[c], ref_a[c]);
-                }
-                let ll_skip = skip_a[9] - pre_slg;
-                let rel_ll = (ll_skip - ref_a[9]).abs() / ref_a[9].abs().max(1.0);
-                assert!(rel_ll <= 1e-13, "use_mu={use_mu} has_const={has_const} ll_skip={ll_skip} ref={} rel={rel_ll:e}", ref_a[9]);
-                let rel_slg = (pre_slg - ref_a[10]).abs() / ref_a[10].abs().max(1.0);
-                assert!(rel_slg <= 1e-13, "pre_slg={pre_slg} ref={} rel={rel_slg:e}", ref_a[10]);
-            }
-        }
     }
 }

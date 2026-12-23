@@ -683,6 +683,7 @@ impl Session {
                     glm_tol: 1e-10,
                     glm_maxiter: 10_000,
                     collin_tol: crate::fit::FitSpec::default().collin_tol,
+                    separation: crate::api::Separation::default(),
                 };
                 let augment = |_: &[u32], _: usize, betas: Vec<f64>| -> Vec<f64> {
                     betas.chunks_exact(skip + k1 + k2_nc).flat_map(|b| {

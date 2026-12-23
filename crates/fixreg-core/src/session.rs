@@ -16,6 +16,7 @@ use crate::gather;
 use crate::par::{self, Pool};
 use crate::reference::DenseAbsorber;
 use crate::sample::{self, DropCounts, SepRule, TermCodes};
+use crate::solve::Purpose;
 
 /// One factor already encoded as 0-based codes with optional monotonicity and pass-1 state.
 #[derive(Clone, Debug)]
@@ -129,6 +130,8 @@ pub struct Session {
     pub(crate) num_singletons: u64,
     pub(crate) num_fe_separated: u64,
     pub(crate) kind: AbsorberKind,
+    /// What the absorber is built for.
+    pub(crate) purpose: Purpose,
     pub(crate) absorber: Box<dyn Absorber>,
     pub(crate) vdata: VceData,
 }
@@ -371,6 +374,7 @@ impl Session {
             drop_singletons,
             sep_fe,
             counts,
+            purpose: Purpose::Newton,
         };
         let mut session = Session::from_parts_with_y_flags(parts, y_flags, kind, pool, ctx)?;
         if let Some((factors, src)) = boot_strata_raw {
@@ -697,8 +701,7 @@ impl Session {
         self.num_singletons += counts.singletons;
         self.num_fe_separated += counts.fe_separated;
         ctx.check()?;
-        let defer_weights = self.family != Family::Gaussian && self.weights.is_none();
-        self.absorber = build_absorber(self.kind, &self.terms, Some(&self.term_sorted), self.weights.as_deref(), self.n(), defer_weights, pool, ctx)?;
+        self.absorber = build_absorber(self.kind, &self.terms, Some(&self.term_sorted), self.weights.as_deref(), self.n(), self.purpose, pool, ctx)?;
         Ok(DropReport { requested, singletons: counts.singletons, fe_separated: counts.fe_separated })
     }
 }
@@ -1220,6 +1223,7 @@ fn prepare_in_pool(p: &Prep, y_flags: Option<Vec<u8>>, ctx: &Ctx, kind: Absorber
         drop_singletons: p.drop_singletons,
         sep_fe: p.sep_fe,
         counts,
+        purpose: Purpose::Newton,
     };
     let mut session = Session::from_parts_with_y_flags(parts, y_flags, kind, pool, ctx)?;
     if let Some((factors, src)) = boot_strata_raw {
@@ -1290,6 +1294,8 @@ pub(crate) struct Parts<'a> {
     pub drop_singletons: bool,
     pub sep_fe: bool,
     pub counts: DropCounts,
+    /// What a Poisson fit without weights needs the absorber for (ignored otherwise).
+    pub purpose: Purpose,
 }
 
 impl Session {
@@ -1320,6 +1326,7 @@ impl Session {
             drop_singletons,
             sep_fe,
             counts,
+            purpose,
         } = parts;
         let (all_kept, keep_explicit, kept_index_explicit, n) = if dropped {
             let ki = kept_indices(&alive, true, pool)?;
@@ -1392,11 +1399,16 @@ impl Session {
             None => y_sep.map(|y| gather_y_sep_flags(y, &kept_index_explicit, dropped, pool)).transpose()?,
         };
         crate::solve::log_phase(ctx, &mut t, "compact");
-        let defer_weights = family != Family::Gaussian && weights.is_none();
+        let purpose = match family {
+            _ if weights.is_some() => Purpose::Linear,
+            Family::Gaussian => Purpose::Linear,
+            Family::Logit => Purpose::Glm,
+            Family::Poisson => purpose,
+        };
         let terms_sorted: Vec<bool> = (0..terms.len())
             .map(|q| term_sorted.as_deref().and_then(|v| v.get(q).copied()).unwrap_or(false))
             .collect();
-        let absorber = build_absorber(kind, &terms, Some(&terms_sorted), weights.as_deref(), n, defer_weights, pool, ctx)?;
+        let absorber = build_absorber(kind, &terms, Some(&terms_sorted), weights.as_deref(), n, purpose, pool, ctx)?;
         Ok(Session {
             n_input,
             n_kept: n,
@@ -1420,6 +1432,7 @@ impl Session {
             num_singletons: counts.singletons,
             num_fe_separated: counts.fe_separated,
             kind,
+            purpose,
             absorber,
             vdata: VceData::default(),
         })
@@ -1432,13 +1445,13 @@ fn build_absorber(
     known_sorted: Option<&[bool]>,
     weights: Option<&[f64]>,
     n: usize,
-    defer_weights: bool,
+    purpose: Purpose,
     pool: &Pool,
     ctx: &Ctx,
 ) -> Result<Box<dyn Absorber>, RfError> {
     match kind {
         AbsorberKind::Dense => Ok(Box::new(DenseAbsorber::new(terms, weights, n)?)),
-        AbsorberKind::Fast => crate::solve::build_with_opts_sorted(terms, known_sorted, weights, n, defer_weights, pool, ctx),
+        AbsorberKind::Fast => crate::solve::build_with_opts_sorted(terms, known_sorted, weights, n, purpose, pool, ctx),
     }
 }
 

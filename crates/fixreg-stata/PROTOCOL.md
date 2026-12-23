@@ -3,7 +3,7 @@
 The ado files in `stata/` drive the plugin through `plugin call`. This file is the contract
 between them; change both sides together.
 
-Version: `fixreg_core::VERSION` (`0.6.3`). Every ado sets `local rf_version 0.6.3`, and
+Version: `fixreg_core::VERSION` (`0.6.4`). Every ado sets `local rf_version 0.6.4`, and
 `_rf_load` (no arguments) compares it with `cmd=version`.
 
 ## Calling convention
@@ -222,9 +222,9 @@ counts, and for Poisson `df`. Counting follows ppmlhdfe: Poisson num_singletons 
 fe-rule drops and num_separated the relu and mu drops; logit num_separated includes the fe
 rule. VCE: Poisson unadjusted is robust (N/(N−1)); logit default is oim; clusters
 G/(G−1); multiway gets the PSD fix. Errors: Poisson y < 0 r(459), no convergence r(430),
-everything separated r(2001). Scalar `separation_complete` is 0 when the ReLU check stopped
-without certifying its result (no convergence; the `mu` rule then runs as a fallback and a
-warning note is printed), else 1.
+everything separated r(2001). Scalar `separation_complete` is 0 when it could not be
+settled whether some observations are separated (they stay in the sample and a warning note is
+printed), else 1.
 Every `vce=` of prepare is accepted (section "Variance estimators"); unadjusted means
 Poisson robust and logit oim, as before.
 
@@ -295,9 +295,8 @@ matrices, touse unchanged, and only the outputs `sep=<pos>` (1 = separated, 0 = 
 prepared sample) and `zsep=<pos>` (certificate of separation: positive on separated
 observations, 0 elsewhere) are allowed. The check is the `fe` rule (all-zero FE groups,
 iterated with singleton removal; only when prepare ran with `sep=none`; its
-rows get certificate 1) and ReLU rounds repeated on the remaining sample until one finds
-nothing. Scalars: `N` (prepared sample), `num_separated`, `separation_complete`,
-`relu_iterations` (summed over the rounds).
+rows get certificate 1) and the certified check of the fit (`relu`) on the remaining sample. Scalars: `N` (prepared sample), `num_separated`, `separation_complete`,
+`relu_iterations` (iterations of the fit behind the check).
 
 #### Wild bootstrap (`wb_*` keys on `cmd=ols`, `cmd=iv`, `cmd=glm`)
 Optional wild bootstrap inference paired with the estimation call (mutually exclusive with

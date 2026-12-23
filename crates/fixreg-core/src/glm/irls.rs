@@ -28,6 +28,9 @@ pub(crate) const START_INNER_TOL: f64 = 1e-4;
 pub(crate) const MU_TOL: f64 = 1e-6;
 /// Logit step halving: at most this many halvings per iteration.
 const MAX_HALVINGS: usize = 25;
+/// Least fitted mean (in standard deviations of y) with [`IrlsCfg::low_means`]. Lower ones are nothing to
+/// the coefficients, but trouble for the solver.
+const LOW_MEAN: f64 = 1e-20;
 /// Safety factor on the error of a residualized column, tol_in * its W-norm (see `cg`), when
 /// the first iteration certifies the fixest / pyfixest collinearity outcome: the CG stopping
 /// estimate is a lower bound (the error drop over its window; within 10x for a contraction of
@@ -56,6 +59,10 @@ pub(crate) struct IrlsCfg {
     pub check_sep: bool,
     /// fixest stopping rule and cap ([`crate::api::GlmConvention::Fixest`]).
     pub fixest: bool,
+    /// Largest last step of a converged Poisson fit ([`super::separation::LAST_STEP`]).
+    /// `None`: no such rule, for fixest fits of samples that were not checked for separation and
+    /// may therefore have rows that fall forever.
+    pub last_step: Option<f64>,
     /// fixest / pyfixest collinearity rule, applied in the first iteration (`Ppmlhdfe`: the
     /// columns were checked before IRLS).
     pub collinear: GlmCollinear,
@@ -71,6 +78,30 @@ pub(crate) struct IrlsCfg {
     pub has_const: bool,
     pub want_coefs: bool,
     pub lean_poisson_robust: bool,
+    /// Newton solver: look for separated observations in the steps ([`super::separation::scan_step`])
+    /// once the steps of the other rows are below this level, and at convergence. The run then
+    /// ends either certified free of separation ([`IrlsOut::sep_certified`]) or with candidates
+    /// ([`IrlsOut::sep_candidates`]) for the caller to verify. `None`: no check.
+    pub step_sep: Option<f64>,
+    /// Newton solver: continue from the `mu`/`eta` passed in (a former run's, possibly on fewer rows).
+    pub resume: Option<Resume>,
+    /// IRLS: start from the `eta` passed in (a former run's) rather than from `mu`, whose smallest
+    /// values are censored.
+    pub from_eta: bool,
+    /// IRLS: let Poisson means get as low as [`LOW_MEAN`]. Where the coefficients depend on observations
+    /// with means not far above [`MU_MIN`], that bound moves them. Only for samples without separated
+    /// observations, whose means would fall all the way.
+    pub low_means: bool,
+}
+
+/// State of an interrupted Newton run that a new run continues from.
+#[derive(Clone, Debug)]
+pub(crate) struct Resume {
+    /// Coefficients behind `eta`; `None` when they are unknown or the FE coefficients are also
+    /// wanted (the first iteration then solves for the whole linear predictor).
+    pub beta: Option<Vec<f64>>,
+    pub eps: f64,
+    pub tol_in: f64,
 }
 
 /// Fused post-convergence statistics for `Poisson + Robust + ResultOnly` without materializing
@@ -85,6 +116,11 @@ pub(crate) struct RobustStats {
     pub rss: f64,
     pub ll: f64,
     pub ll_0: f64,
+    /// For [`super::check::coef_gap`]: the cross products of the scores X~(y - mu) (`meat` has them for
+    /// X~ plus the means of X, and scaled), and see [`crate::operator::PoissonRobustRaw`].
+    pub meat_net: Vec<f64>,
+    pub score: Vec<f64>,
+    pub drift: Vec<f64>,
 }
 
 pub(crate) struct IrlsOut {
@@ -110,10 +146,24 @@ pub(crate) struct IrlsOut {
     pub n_sep: usize,
     /// Inner tolerance after the last iteration's update (the next run's `start_tol`).
     pub tol_in: f64,
-    /// False only in fixest mode when `maxiter` was reached first.
+    /// The stopping rule was met; without that, ppmlhdfe conventions make `maxiter` an error instead.
     pub converged: bool,
     /// Columns of X excluded by the fixest / pyfixest collinearity rule (coefficient 0).
     pub excluded: Vec<bool>,
+    /// Rows still moving towards mu = 0 when the run stopped (`step_sep`; row order, else empty):
+    /// minus their last step in eta, 0 for the other rows.
+    pub sep_candidates: Vec<f64>,
+    /// The verdict on the candidates, when the run could already give it.
+    pub sep_verdict: Option<super::separation::Certified>,
+    /// The last step proves that no observation of the sample is separated (`step_sep`).
+    pub sep_certified: bool,
+    /// Observations with y = 0 fell on the way: one of them may only seem to be at rest, once its weight
+    /// is lost in rounding (Newton solver).
+    pub fell: bool,
+    /// The last step, where it was too large for [`IrlsCfg::last_step`]; else 0.
+    pub unsettled: f64,
+    /// Relative deviance change of the last iteration.
+    pub eps: f64,
 }
 
 /// Mata `x :<= lb ... ub` with missing (NaN) bounds treated as +inf (ftools `inrange`).
@@ -1685,7 +1735,7 @@ pub(crate) fn mu_dev_slices(
 /// mu from eta with the separated observations pinned to the boundary, and the deviance of the new
 /// mu (standardized scale) in the same pass. Each fixed chunk sums its rows in order and the chunk
 /// sums are added in chunk order, so the result does not depend on the thread count.
-fn update_mu_deviance(fam: Family, d: &GlmData, eta: &[f64], sep: Option<&[bool]>, lny: &[f64], mu: &mut [f64], pool: &Pool) -> f64 {
+pub(crate) fn update_mu_deviance(fam: Family, d: &GlmData, eta: &[f64], sep: Option<&[bool]>, lny: &[f64], mu: &mut [f64], pool: &Pool) -> f64 {
     let chunk = |(c, mc): (usize, &mut [f64])| {
         let base = c * CHUNK;
         mu_dev_chunk(fam, d, base, &eta[base..base + mc.len()], sep.map(|s| &s[base..base + mc.len()]), lny, mc)
@@ -1698,6 +1748,28 @@ fn update_mu_deviance(fam: Family, d: &GlmData, eta: &[f64], sep: Option<&[bool]
     };
     finish_deviance(total, d.n)
 }
+
+/// Largest step of a Poisson iteration in the linear predictor, over all rows but the zero rows
+/// that fall by more than 1/2 (separated ones). The new eta is z - `resid`, with z = eta +
+/// (y - mu) / mu and mu from the iteration's weights `w`.
+fn poisson_max_step(d: &GlmData, w: &[f64], resid: &[f64], pool: &Pool) -> f64 {
+    par::map_chunks(pool, d.n, CHUNK, |_, range| {
+        let mut top = 0.0f64;
+        for i in range {
+            let mu = d.tw.as_deref().map_or(w[i], |t| w[i] / t[i]);
+            let step = (d.y[i] - mu) / mu - resid[i];
+            if d.y[i] > 0.0 || step >= -0.5 {
+                top = top.max(step.abs());
+            }
+        }
+        top
+    })
+    .into_iter()
+    .fold(0.0, f64::max)
+}
+
+/// Tightest inner tolerance that IRLS falls back on when its last step does not settle.
+const TIGHTEST_INNER_TOL: f64 = 1e-14;
 
 /// Runs IRLS from `mu` (updated in place, as are `eta`) until convergence.
 pub(crate) fn irls(
@@ -1714,7 +1786,9 @@ pub(crate) fn irls(
     let k = d.k;
     let r = 1 + k;
     let do_censor = fam == Family::Poisson && !c.fixest && c.ml_ltol.is_none();
-    if n <= CHUNK || pool.threads() <= 1 {
+    if c.from_eta {
+        // `mu` follows below.
+    } else if n <= CHUNK || pool.threads() <= 1 {
         if do_censor {
             censor_mu(mu, &d.y);
         }
@@ -1742,17 +1816,19 @@ pub(crate) fn irls(
         GlmCollinear::Pyfixest { tol } => Some((tol, false)),
     };
     let mut tol_in = c.start_tol;
+    // Final inner tolerance: tightened when the last step does not settle for its noise.
+    let mut highest = c.highest;
     let mut alt_tol = f64::NAN;
     let mut hist = [f64::NAN; 3];
     let mut eps = f64::NAN;
     let mut dev = f64::NAN;
     let mut ok = 0usize;
-    let need_old_eta = c.fixest || fam == Family::Logit || c.ml_ltol.is_some();
     let mut sep = if c.check_sep { vec![false; n] } else { Vec::new() };
     let mut n_sep = 0usize;
     let mut subiter = 0usize;
+    let (mut unsettled, mut waited) = (0.0f64, 0usize);
     let mut warm: Option<FeCoefs> = None;
-    let mut old_eta = if need_old_eta { par::alloc_par(n, 0.0, pool)? } else { Vec::new() };
+    let mut old_eta = par::alloc_par(n, 0.0, pool)?;
     let mut z = par::alloc_par(n, 0.0, pool)?;
     let mut w = par::alloc_par(n, 0.0, pool)?;
     let mut block = par::alloc_par(n * r, 0.0, pool)?;
@@ -1768,6 +1844,9 @@ pub(crate) fn irls(
     // and the first step halves toward fitted values 1e-5 (plus the offset); on the
     // standardized scale eta shifts by -ln sd_y.
     let shift0 = if c.fixest { 1e-5 - c.sd_y.ln() } else { 0.0 };
+    if c.from_eta {
+        update_mu_deviance(fam, d, eta, None, &lny, mu, pool);
+    }
     let dev0 = if c.fixest {
         let parts = par::map_chunks(pool, n, CHUNK, |_, range| {
             let mut acc = 0.0;
@@ -1801,6 +1880,12 @@ pub(crate) fn irls(
             && tol_in > c.tol * 11.0
             && (eps.is_nan() || eps >= c.tol)
             && (predicted.is_nan() || predicted > c.tol);
+
+        if c.low_means && fam == Family::Poisson {
+            pool.install(|| {
+                mu.par_iter_mut().zip(eta.par_iter()).filter(|(m, _)| **m <= MU_MIN).for_each(|(m, e)| *m = family::exp(*e).max(LOW_MEAN));
+            });
+        }
 
         // (a) weights, (b) working variable, written with X into the [z, X] block (values within
         // ztol of 0 edited to 0, Mata `_edittozerotol`). Fixed chunks of plain loops.
@@ -1980,29 +2065,20 @@ pub(crate) fn irls(
         };
         let (fused_sum, min_pos, max_zero) = if n <= CHUNK || pool.threads() <= 1 {
             let (mut total, mut mp, mut mz) = (0.0, f64::INFINITY, f64::NEG_INFINITY);
-            if need_old_eta {
-                for (ci, (((rc, ec), oc), mc)) in resid
-                    .chunks_mut(CHUNK)
-                    .zip(eta.chunks_mut(CHUNK))
-                    .zip(old_eta.chunks_mut(CHUNK))
-                    .zip(mu.chunks_mut(CHUNK))
-                    .enumerate()
-                {
-                    let (s, lmp, lmz) = step_chunk(ci * CHUNK, rc, ec, Some(oc), mc);
-                    total += s;
-                    mp = mp.min(lmp);
-                    mz = mz.max(lmz);
-                }
-            } else {
-                for (ci, ((rc, ec), mc)) in resid.chunks_mut(CHUNK).zip(eta.chunks_mut(CHUNK)).zip(mu.chunks_mut(CHUNK)).enumerate() {
-                    let (s, lmp, lmz) = step_chunk(ci * CHUNK, rc, ec, None, mc);
-                    total += s;
-                    mp = mp.min(lmp);
-                    mz = mz.max(lmz);
-                }
+            for (ci, (((rc, ec), oc), mc)) in resid
+                .chunks_mut(CHUNK)
+                .zip(eta.chunks_mut(CHUNK))
+                .zip(old_eta.chunks_mut(CHUNK))
+                .zip(mu.chunks_mut(CHUNK))
+                .enumerate()
+            {
+                let (s, lmp, lmz) = step_chunk(ci * CHUNK, rc, ec, Some(oc), mc);
+                total += s;
+                mp = mp.min(lmp);
+                mz = mz.max(lmz);
             }
             (total, mp, mz)
-        } else if need_old_eta {
+        } else {
             let parts: Vec<(f64, f64, f64)> = pool.install(|| {
                 resid
                     .par_chunks_mut(CHUNK)
@@ -2011,17 +2087,6 @@ pub(crate) fn irls(
                     .zip(mu.par_chunks_mut(CHUNK))
                     .enumerate()
                     .map(|(ci, (((rc, ec), oc), mc))| step_chunk(ci * CHUNK, rc, ec, Some(oc), mc))
-                    .collect()
-            });
-            parts.into_iter().fold((0.0, f64::INFINITY, f64::NEG_INFINITY), |a, p| (a.0 + p.0, a.1.min(p.1), a.2.max(p.2)))
-        } else {
-            let parts: Vec<(f64, f64, f64)> = pool.install(|| {
-                resid
-                    .par_chunks_mut(CHUNK)
-                    .zip(eta.par_chunks_mut(CHUNK))
-                    .zip(mu.par_chunks_mut(CHUNK))
-                    .enumerate()
-                    .map(|(ci, ((rc, ec), mc))| step_chunk(ci * CHUNK, rc, ec, None, mc))
                     .collect()
             });
             parts.into_iter().fold((0.0, f64::INFINITY, f64::NEG_INFINITY), |a, p| (a.0 + p.0, a.1.min(p.1), a.2.max(p.2)))
@@ -2124,15 +2189,30 @@ pub(crate) fn irls(
                     halved = true;
                 }
             }
-        } else if fam == Family::Logit && iter > 1 {
+        } else if iter > 1 || fam == Family::Poisson {
+            // Poisson steps are only pulled back when they overshoot badly (ppmlhdfe never does),
+            // which a few of them can do on their way when y, the weights or the offset are very
+            // uneven. The first step starts from the initial guess, whose deviance is of the order
+            // of the sum of the weights: it is worked out only where the step may have gone wrong.
+            let old_dev = if iter > 1 {
+                old_dev
+            } else if dev.is_finite() && dev <= 100.0 * d.tw.as_deref().map_or(n as f64, |t| t.iter().sum()) {
+                dev
+            } else {
+                update_mu_deviance(fam, d, &old_eta, sep_ref, &lny, &mut vec![0.0; n], pool)
+            };
             let mut h = 0;
-            let worse = |dev: f64| dev.is_nan() || dev > old_dev + 1e-9 * old_dev.abs().max(1.0);
+            let allowed = if fam == Family::Logit { 1e-9 * old_dev.abs().max(1.0) } else { old_dev.abs().max(1.0) };
+            let worse = |dev: f64| !dev.is_finite() || dev > old_dev + allowed;
             while h < MAX_HALVINGS && worse(dev) {
                 pool.install(|| eta.par_iter_mut().zip(old_eta.par_iter()).for_each(|(e, o)| *e = 0.5 * (*e + o)));
                 dev = update_mu_deviance(fam, d, eta, sep_ref, &lny, mu, pool);
                 h += 1;
                 halved = true;
             }
+        }
+        if !dev.is_finite() {
+            return Err(RfError::Code(430, format!("Failed to converge: the deviance is not finite after iteration {iter}")));
         }
         dev_trace.push(dev * c.sd_y);
         crate::solve::log_phase(ctx, &mut t_phase, "irls: mu, deviance");
@@ -2213,18 +2293,38 @@ pub(crate) fn irls(
                 let denom = dev.min(old_dev).max(0.1);
                 eps = delta.abs() / denom;
             }
+            let limit = c.last_step.filter(|_| fam == Family::Poisson);
+            let mut settles = || {
+                let Some(limit) = limit else { return true };
+                let step = poisson_max_step(d, &w, &resid, pool);
+                if step <= limit {
+                    unsettled = 0.0;
+                    return true;
+                }
+                unsettled = step;
+                highest = (0.1 * highest).max(TIGHTEST_INNER_TOL);
+                waited += 1;
+                // A run whose rows are yet to be judged may have some that fall forever.
+                c.step_sep.is_some() || waited > super::separation::LAST_STEP_WAIT
+            };
             let converged = if c.fixest {
                 // fixest: |dev - dev_old| / (0.1 + |dev|) on the original deviance scale; an
                 // iteration with step halving never converges (fixest sets dev_evol = Inf). The
                 // iteration's FE solve must have been exact or at the final inner tolerance, so
                 // the reported beta is as accurate as a fixest fit at fixef.tol = itol.
                 let crit = if halved { f64::INFINITY } else { ((old_dev - dev) * c.sd_y).abs() / (0.1 + (dev * c.sd_y).abs()) };
-                crit < c.tol && (info_exact || c.exact || tol_in <= 1.1 * c.highest)
+                // On samples free of separation the steps must have settled too, unlike in fixest: its
+                // rule alone leaves errors up to 1e-4 in the coefficients of nearly separated ones.
+                crit < c.tol && (info_exact || c.exact || tol_in <= 1.1 * c.highest) && settles()
             } else {
                 // Exact inner solves (SolveInfo::exact) must not shortcut this: the iterations
                 // ppmlhdfe spends tightening tol_in to `highest` also refine beta beyond eps < tol
                 // (stopping at eps < tol moves beta by ~2e-6 relative on fixture p_problem1).
-                eps < c.tol && !fast && (tol_in <= 1.1 * c.highest || c.exact)
+                eps < c.tol
+                    && !fast
+                    && !halved
+                    && (tol_in <= 1.1 * c.highest || c.exact)
+                    && settles()
             };
             if converged {
                 ok += 1;
@@ -2277,21 +2377,30 @@ pub(crate) fn irls(
                 tol_in,
                 converged: ok >= 1,
                 excluded,
+                sep_candidates: Vec::new(),
+                sep_verdict: None,
+                sep_certified: false,
+                fell: false,
+                unsettled,
+                eps,
             });
         }
 
+        if highest < c.highest {
+            tol_in = highest;
+        }
         if c.fixest {
             // Inexact Newton: Delta dev proportional to ||Delta beta||^2, so eps^{1/2} measures the relative step and the next
             // FE solve is asked for eps^{3/2}, a cube of the step. Measured on the bench DGPs
             // (fx_simple/fx_difficult, n = 1e5 and 1e6, 2-3 FEs, glm.tol = 1e-8): 6-8 IRLS
             // iterations, as many as fixest; ppmlhdfe's schedule needs 1-2 more for the same beta.
             if iter > 1 {
-                tol_in = (eps * eps.sqrt()).min(tol_in).max(c.highest);
+                tol_in = (eps * eps.sqrt()).min(tol_in).max(highest);
             }
         } else {
             // Tighten the inner tolerance as IRLS converges (use_heuristic_tol = 1).
             if eps < tol_in {
-                tol_in = (0.1 * tol_in).min(alt_tol).max(c.highest);
+                tol_in = (0.1 * tol_in).min(alt_tol).max(highest);
                 alt_tol = 10f64.powf(-(1.0 / (0.1 * eps).max(EPS1)).log10().ceil());
             }
             if inrange(c.tol, predicted, eps) && inrange(tol_in / c.highest, 1.1, 10.1) {

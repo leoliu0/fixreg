@@ -17,7 +17,7 @@ use crate::api::Ctx;
 use crate::cg::{self, CgSystem};
 use crate::error::RfError;
 use crate::operator::{
-    CoupledRhs, CoupledStepOut, Csr, JointCells, Ops, PreparedWeights, ReluInitOut, Rhs, Scratch, SegAgg, WeightState,
+    CoupledRhs, CoupledStepOut, Csr, JointCells, Ops, PreparedWeights, Rhs, Scratch, SegAgg, WeightState,
     refresh_weights, weight_state,
 };
 use crate::par::{self, CHUNK, Pool, sum_chunks};
@@ -139,6 +139,13 @@ const DEFER_ITERS: f64 = 8.0;
 /// Sparse small-factor path: assembly of the dense S_SS, scan and CSR extraction, per entry
 /// of S_SS (0.058 s at m_s = 4067).
 const C_SCAN: f64 = 3.5e-9;
+
+/// Unweighted Newton fits keep one cell per row when at least this share of the rows are distinct
+/// cells. Their pass over the rows then does the work of the step and of the next normal
+/// equations at once ([`Ops::coupled_step_and_next_rhs`]), while the solver iterations cost at
+/// most 1/share as much. Measured on panels of 1e6 rows, fits gain at shares from 0.18 up (15 to
+/// 40%) and break even at 0.08.
+const SPLIT_SHARE: f64 = 0.25;
 
 /// Structural statistics of the joint factor (weight independent), filled stage by stage.
 #[derive(Clone, Copy, Debug, Default)]
@@ -268,7 +275,7 @@ fn small_apply_cost(st: &Structure, work: SmallWork, r: usize) -> f64 {
 const STALE_GAIN: f64 = 0.30;
 
 /// A stale small factor is always refactored once the weights moved by more than this ratio
-/// range since its factorization (e.g. the switch to and from the ReLU separation weights,
+/// range since its factorization (e.g. the switch to and from the weights of a separation check,
 /// 1 vs ~7e7): PCG would need on the order of sqrt(ratio) iterations, more than any observed count
 /// predicts. Gradual IRLS changes stay far below it between refactorizations.
 const MAX_SMALL_DRIFT: f64 = 1e6;
@@ -471,6 +478,10 @@ struct JointState {
     /// Iterations of the last solve with a stale joint factor (weights changed since its
     /// factorization): the prediction for the next stale solve, kept across refreshes.
     stale_iters: Option<usize>,
+    /// `joint_l1_drift` of that solve.
+    stale_drift: f64,
+    /// Iterations of the last solve without a joint factor.
+    plain_iters: Option<usize>,
     /// Structural lookups and row capacities of the joint matrix (weight independent; kept for
     /// later attempts and refreshes).
     pattern: Option<(JointCells, Vec<u32>)>,
@@ -489,18 +500,29 @@ pub fn build(
     pool: &Pool,
     ctx: &Ctx,
 ) -> Result<Box<dyn Absorber>, RfError> {
-    build_with_opts(terms, weights, n, false, pool, ctx)
+    build_with_opts(terms, weights, n, Purpose::Linear, pool, ctx)
+}
+
+/// What a solver is built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// Least squares: unit weights are set up at once.
+    Linear,
+    /// Weighted steps of an iterated fit, whose weights come later.
+    Glm,
+    /// The same for the coupled Newton solver, whose passes want one cell per row ([`SPLIT_SHARE`]).
+    Newton,
 }
 
 pub(crate) fn build_with_opts(
     terms: &[Term],
     weights: Option<&[f64]>,
     n: usize,
-    defer_weights: bool,
+    purpose: Purpose,
     pool: &Pool,
     ctx: &Ctx,
 ) -> Result<Box<dyn Absorber>, RfError> {
-    build_with_opts_sorted(terms, None, weights, n, defer_weights, pool, ctx)
+    build_with_opts_sorted(terms, None, weights, n, purpose, pool, ctx)
 }
 
 pub(crate) fn build_with_opts_sorted(
@@ -508,7 +530,7 @@ pub(crate) fn build_with_opts_sorted(
     known_sorted: Option<&[bool]>,
     weights: Option<&[f64]>,
     n: usize,
-    defer_weights: bool,
+    purpose: Purpose,
     pool: &Pool,
     ctx: &Ctx,
 ) -> Result<Box<dyn Absorber>, RfError> {
@@ -521,7 +543,7 @@ pub(crate) fn build_with_opts_sorted(
         weights,
         n,
         SolverConfig::default(),
-        defer_weights,
+        purpose,
         pool,
         ctx,
     )?))
@@ -590,7 +612,7 @@ pub(crate) fn log_phase(ctx: &Ctx, t: &mut Instant, what: &str) {
 impl FeSolver {
     /// Builds the solver for session `terms` (kept order codes) and kept-order `weights`.
     pub fn new(terms: &[Term], weights: Option<&[f64]>, n: usize, cfg: SolverConfig, pool: &Pool, ctx: &Ctx) -> Result<FeSolver, RfError> {
-        Self::new_with_opts(terms, weights, n, cfg, false, pool, ctx)
+        Self::new_with_opts(terms, weights, n, cfg, Purpose::Linear, pool, ctx)
     }
 
     pub(crate) fn new_with_opts(
@@ -598,11 +620,11 @@ impl FeSolver {
         weights: Option<&[f64]>,
         n: usize,
         cfg: SolverConfig,
-        defer_weights: bool,
+        purpose: Purpose,
         pool: &Pool,
         ctx: &Ctx,
     ) -> Result<FeSolver, RfError> {
-        Self::new_with_opts_sorted(terms, None, weights, n, cfg, defer_weights, pool, ctx)
+        Self::new_with_opts_sorted(terms, None, weights, n, cfg, purpose, pool, ctx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -612,7 +634,7 @@ impl FeSolver {
         weights: Option<&[f64]>,
         n: usize,
         cfg: SolverConfig,
-        defer_weights: bool,
+        purpose: Purpose,
         pool: &Pool,
         ctx: &Ctx,
     ) -> Result<FeSolver, RfError> {
@@ -623,7 +645,16 @@ impl FeSolver {
         if terms.iter().any(|t| t.codes.len() != n) {
             return Err(RfError::InvalidInput("term codes length differs from the kept sample".into()));
         }
+        let defer_weights = purpose != Purpose::Linear;
         let small_cap = if cfg.small_limit == structure::SMALL_LIMIT { 32 } else { cfg.small_limit };
+        let build_structure = || -> Result<Structure, RfError> {
+            let mut st = structure::build_with_large_cap_sorted(terms, known_sorted, n, cfg.small_limit, small_cap, pool)?;
+            st.acc_bytes_max = cfg.acc_bytes_max;
+            if purpose == Purpose::Newton && weights.is_none() && st.ncells < n && st.ncells as f64 >= SPLIT_SHARE * n as f64 {
+                st.split_cells(pool)?;
+            }
+            Ok(st)
+        };
         let (st, ws, ws_ready) = if !defer_weights && weights.is_none() {
             if let Some((st, ws)) = crate::operator::try_build_nb2_id10_unit_fused(
                 terms,
@@ -638,8 +669,7 @@ impl FeSolver {
                 ctx.check()?;
                 (st, ws, true)
             } else {
-                let mut st = structure::build_with_large_cap_sorted(terms, known_sorted, n, cfg.small_limit, small_cap, pool)?;
-                st.acc_bytes_max = cfg.acc_bytes_max;
+                let st = build_structure()?;
                 log_phase(ctx, &mut t, "structure");
                 ctx.check()?;
                 let ws = crate::operator::unit_weight_state_and_pack(&st, pool)?;
@@ -658,16 +688,13 @@ impl FeSolver {
             )? {
                 st
             } else {
-                let mut st = structure::build_with_large_cap_sorted(terms, known_sorted, n, cfg.small_limit, small_cap, pool)?;
-                st.acc_bytes_max = cfg.acc_bytes_max;
-                st
+                build_structure()?
             };
             log_phase(ctx, &mut t, "structure");
             ctx.check()?;
             (st, WeightState::empty(), false)
         } else {
-            let mut st = structure::build_with_large_cap_sorted(terms, known_sorted, n, cfg.small_limit, small_cap, pool)?;
-            st.acc_bytes_max = cfg.acc_bytes_max;
+            let st = build_structure()?;
             log_phase(ctx, &mut t, "structure");
             ctx.check()?;
             let (ws, ws_ready) = {
@@ -2462,7 +2489,11 @@ impl CgSystem for System<'_> {
             return Ok(None);
         }
         let st = self.ops.st;
-        let pcg_est = p.remaining * (matvec_cost(st, self.w) + block_precond_cost(st, self.pre, self.w));
+        // Without any contraction so far the projection is `maxiter`, which is no evidence: go by
+        // what earlier solves took, and only from the second probe on.
+        let blind = if p.rho_hat >= 1.0 { self.joint.plain_iters } else { None };
+        let projected = blind.map_or(p.remaining, |it| p.remaining.min(8.0 * it as f64));
+        let pcg_est = projected * (matvec_cost(st, self.w) + block_precond_cost(st, self.pre, self.w));
         let without = REM_SCALE * pcg_est;
         let nl = self.pre.large.len();
         let skip_joint_after_esc = !self.can_escalate && self.joint.stats.nnz.is_some() && p.remaining < 300.0;
@@ -2472,6 +2503,7 @@ impl CgSystem for System<'_> {
             || p.k == cg::EARLY_PROBE_AT
             || p.k == cg::PROBE_AT)
             && joint_allowed(self.cfg, self.joint)
+            && !(blind.is_some() && p.k < cg::PROBE_AT)
             && !skip_joint_after_esc
             && !skip_joint_single_large
         {
@@ -3754,6 +3786,9 @@ impl FeSolver {
         crate::par::recycle_f64(old_inv_n1);
         crate::par::recycle_f64(old_nr);
         crate::par::recycle_f64(old_diag);
+        if self.st.cell_obs_off.is_some() {
+            self.ws.set_cells_from_levels(&self.st);
+        }
         self.ws.redundant = pw.redundant;
         self.ws.sw = pw.sw;
         self.ws.small_s = pw.small_s;
@@ -3892,8 +3927,22 @@ impl FeSolver {
         } else if self.pre.joint.is_some() && !self.large_fresh {
             let (mv, sol) = (matvec_cost(&self.st, r_cost), joint_solve_cost(&self.joint.stats, r_cost));
             let fresh = joint_refresh_cost(&self.st, &self.joint.stats) + 2.0 * (mv + sol);
-            let stale_loss = self.joint.stale_iters.is_some_and(|prev| (prev as f64) * (mv + sol) >= fresh);
-            if self.joint_l1_drift > 0.5 || stale_loss {
+            // A count seen at a much larger drift says little about this solve; if it turns out
+            // slow after all, its probes refresh the factor.
+            let stale_loss = self.joint.stale_iters.is_some_and(|prev| (prev as f64) * (mv + sol) >= fresh)
+                && self.joint_l1_drift >= 0.5 * self.joint.stale_drift;
+            let refresh = self.joint_l1_drift > 0.5 || stale_loss;
+            if refresh && self.cfg.joint == JointPolicy::Auto && self.joint.plain_iters.is_some_and(|it| 2.0 * it as f64 * mv < fresh) {
+                // Solves without the factor are cheaper than its refresh; the probes build it
+                // again if that changes.
+                if ctx.verbose >= 2 {
+                    ctx.log(&format!("fixreg: stale joint factor dropped (l1_drift={:.3}, plain iters={:?})", self.joint_l1_drift, self.joint.plain_iters));
+                }
+                self.pre.joint = None;
+                self.escalated = false;
+                self.basic_fresh = false;
+                self.large_fresh = true;
+            } else if refresh {
                 if ctx.verbose >= 2 {
                     ctx.log(&format!(
                         "fixreg: stale joint factor upfront refresh (l1_drift={:.3}, stale_iters={:?})",
@@ -3956,6 +4005,9 @@ impl FeSolver {
         joint_now: &mut bool,
     ) -> bool {
         self.last_iters = Some(iterations);
+        if self.pre.joint.is_none() && !joint_refreshed {
+            self.joint.plain_iters = Some(iterations);
+        }
         self.small_upfront |= small_built;
         if small_built {
             self.small_fresh = true;
@@ -4002,6 +4054,7 @@ impl FeSolver {
         } else if self.pre.joint.is_some() {
             if !self.large_fresh {
                 self.joint.stale_iters = Some(iterations);
+                self.joint.stale_drift = self.joint_l1_drift;
             }
         } else if self.escalated {
             if !self.large_fresh {
@@ -4216,7 +4269,7 @@ impl FeSolver {
 
         let r_est = if want_x_fe { 1 + k } else { 1 };
         let (mut joint_now, defer) = self.prepare_precond(r_est, tol, pool, ctx)?;
-        // When a combinatorial separation certificate bypassed ReLU on a banded `contig10` graph
+        // When a combinatorial certificate ruled separation out on a banded `contig10` graph
         // (e.g. `fx_difficult`), Newton Iter 1 would otherwise run un-escalated PCG before escalating
         // to `band-chol`. Eagerly build `BandBorderChol + Woodbury` once up front so Iter 1 enters
         // the 1-shot exact Schur path directly.
@@ -4669,6 +4722,7 @@ impl FeSolver {
         &self,
         x_rows: &[f64],
         k: usize,
+        beta: &[f64],
         crhs: &CoupledRhs,
         x_fe: &[f64],
         y: &[f64],
@@ -4688,6 +4742,7 @@ impl FeSolver {
         let raw = Ops { st: &self.st, ws: &self.ws }.poisson_robust_from_x_coefs(
             x_rows,
             k,
+            beta,
             &x_fe[..m * k],
             &crhs.b1,
             y,
@@ -4706,55 +4761,11 @@ impl FeSolver {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn coupled_step_and_poisson_robust(
-        &self,
-        b1: &[f64],
-        d_beta: &[f64],
-        d_gamma_r: &[f64],
-        d_gamma_1: &mut [f64],
-        x_rows: &[f64],
-        k: usize,
-        x_fe: &[f64],
-        y: &[f64],
-        lny: &[f64],
-        eta_old: &[f64],
-        has_const: bool,
-        sd_y: f64,
-        mu_min: f64,
-        pre_sum_lg: Option<f64>,
-        pool: &Pool,
-        ctx: &Ctx,
-    ) -> (crate::operator::CoupledStepOut, crate::operator::PoissonRobustRaw) {
-        let mut t = Instant::now();
-        let m = self.st.m;
-        let mu_old = self.ws.w_rows.as_deref().unwrap_or(&[]);
-        let out = Ops { st: &self.st, ws: &self.ws }.coupled_step_and_poisson_robust(
-            b1,
-            d_beta,
-            d_gamma_r,
-            d_gamma_1,
-            x_rows,
-            k,
-            &x_fe[..m * k],
-            y,
-            lny,
-            eta_old,
-            mu_old,
-            has_const,
-            sd_y,
-            mu_min,
-            pre_sum_lg,
-            pool,
-        );
-        log_phase(ctx, &mut t, "step_update+robust");
-        out
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn residualize_x_poisson_robust(
         &mut self,
         x_rows: &[f64],
         k: usize,
+        beta: &[f64],
         crhs: &CoupledRhs,
         y: &[f64],
         off: Option<&[f64]>,
@@ -4776,6 +4787,7 @@ impl FeSolver {
         let raw = Ops { st: &self.st, ws: &self.ws }.poisson_robust_from_x_coefs(
             x_rows,
             k,
+            beta,
             &coefs_buf[..m * k],
             &crhs.b1,
             y,
@@ -5014,7 +5026,6 @@ impl FeSolver {
                         let w_gram = match w_gram_kind {
                             GramWeight::Unweighted => None,
                             GramWeight::Slice(w) => Some(w),
-                            GramWeight::SelfWeights => self.ws.w_rows.as_deref(),
                         };
                         let out = if want_fe1_t {
                             let (g, s, tm) = ops.residualize_rows_and_gram_fe1_t(z, r, x_slice, &b1, alpha_opt, w_gram, pool);
@@ -5228,21 +5239,6 @@ impl FeSolver {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn residualize_with_own_weights_gram(
-        &mut self,
-        z: &mut [f64],
-        r: usize,
-        o: &SolveOpts,
-        warm: Option<&FeCoefs>,
-        pool: &Pool,
-        ctx: &Ctx,
-    ) -> Result<(SolveInfo, Vec<f64>), RfError> {
-        let (info, _, gram, _, _) =
-            self.residualize_core(z, r, o, warm, false, None, Some((GramWeight::SelfWeights, true, false)), pool, ctx)?;
-        Ok((info, gram))
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn residualize_ols_fe1_t(
         &mut self,
         z: &mut [f64],
@@ -5268,7 +5264,7 @@ impl FeSolver {
         Ok((OlsResidualize { info, col_stats, gram, ss_res }, fe1_t.expect("fe1_t computed")))
     }
 
-    pub(crate) fn can_fuse_relu_iter1(&self, k: usize) -> bool {
+    pub(crate) fn can_rule_out_separation(&self, k: usize) -> bool {
         k <= 32
             && self.st.cell_obs_off.is_none()
             && self.st.nb > 0
@@ -5326,170 +5322,6 @@ impl FeSolver {
             want_l1,
             pool,
         )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn set_relu_weights_and_rhs(
-        &mut self,
-        y: &[f64],
-        x_rows: &[f64],
-        k: usize,
-        big_m: f64,
-        pool: &Pool,
-        ctx: &Ctx,
-    ) -> Result<Option<(Option<Vec<f64>>, ReluInitOut)>, RfError> {
-        ctx.check()?;
-        let mut t = Instant::now();
-        let want_ratio = (self.pre.small.is_some() && self.st.m_small > 64) || self.pre.joint.is_some();
-        let want_l1 = self.escalated || self.pre.joint.is_some();
-        let prev = self.ws.w_rows.take();
-        match crate::operator::refresh_relu_weights_and_rhs(
-            &self.st,
-            &mut self.ws,
-            &mut self.scratch,
-            y,
-            x_rows,
-            k,
-            big_m,
-            prev.as_deref(),
-            want_ratio,
-            want_l1,
-            pool,
-        ) {
-            Ok(Some((w_new, out))) => {
-                self.ws.w_rows = Some(w_new);
-                self.ws_ready = true;
-                if let Some((ratio, l1)) = out.drift {
-                    self.record_drift(ratio, l1);
-                }
-                log_phase(ctx, &mut t, "set_weights+relu_rhs");
-                self.mark_weights_changed();
-                Ok(Some((prev, out)))
-            }
-            Ok(None) => {
-                self.ws.w_rows = prev;
-                Ok(None)
-            }
-            Err(e) => {
-                self.ws.w_rows = prev;
-                Err(e)
-            }
-        }
-    }
-
-    pub(crate) fn solve_rhs_only(&mut self, rhs: &Rhs, r: usize, o: &SolveOpts, pool: &Pool, ctx: &Ctx) -> Result<(SolveInfo, Vec<f64>), RfError> {
-        let (m, g1) = (self.st.m, self.st.g1);
-        ctx.check()?;
-        let mut t = Instant::now();
-        let (mut joint_now, defer) = self.prepare_precond(r, o.tol, pool, ctx)?;
-        log_phase(ctx, &mut t, "preconditioner");
-        let sw = self.ws.sw;
-        let ss0: Vec<f64> = (0..r)
-            .map(|j| {
-                let s = rhs.wsq[j] - rhs.wsum[j] * rhs.wsum[j] / sw;
-                if s > 1e-15 * rhs.wsq[j] { s } else { 0.0 }
-            })
-            .collect();
-        let b1sq = self.wsum_b1sq(&rhs.b1, r, pool);
-        let ss1: Vec<f64> = (0..r).map(|j| rhs.wsq[j] - b1sq[j]).collect();
-        let mut x_fe = par::alloc_par(m * r, 0.0, pool)?;
-        let mut iterations = 1;
-        let mut escalated_now = false;
-        let mut exact = true;
-        if m > 0 {
-            let can_escalate = !self.escalated && self.st.has_large() && self.pre.joint.is_none();
-            let small_fresh = self.small_fresh;
-            let multi_solve = self.is_multi_solve();
-            let (out, joint_built, joint_refreshed, small_built, sys_can_escalate, sys_large_fresh, _) =
-                self.run_cg_pcg(&rhs.rhs, &mut x_fe, r, &ss1, &ss0, o.tol, o.maxiter, multi_solve, can_escalate, defer, false, pool, ctx)?;
-            iterations = out.iterations.max(1);
-            exact = out.exact || ss0.iter().all(|&s| s == 0.0);
-            let escalated_large = out.escalated && !small_built;
-            escalated_now = self.finish_pcg_state(
-                iterations,
-                joint_built,
-                joint_refreshed,
-                escalated_large,
-                small_built,
-                sys_can_escalate,
-                can_escalate,
-                sys_large_fresh,
-                small_fresh,
-                &mut joint_now,
-            );
-            if ctx.verbose >= 2 {
-                ctx.log(&format!("fixreg: pcg {} iterations (escalated: {}, joint: {})", out.iterations, escalated_now, self.pre.joint.is_some()));
-            }
-        }
-        log_phase(ctx, &mut t, "pcg");
-        let coefs = o.want_coefs.then(|| FeCoefs { p: m + g1, r, data: Vec::new() });
-        Ok((SolveInfo { iterations, escalated: escalated_now, coefs, exact }, x_fe))
-    }
-
-    pub(crate) fn schur_gram_from_rhs(&self, gram_raw: &[f64], rhs: &Rhs, x_fe: &[f64], r: usize, pool: &Pool) -> Vec<f64> {
-        let (m, g1) = (self.st.m, self.st.g1);
-        let n1 = &self.ws.n1;
-        let b1 = &rhs.b1;
-        let b1_gram = sum_chunks(pool, g1, CHUNK, r * r, |range, acc| {
-            for s in range {
-                let inv = 1.0 / n1[s];
-                let row = &b1[s * r..(s + 1) * r];
-                for a in 0..r {
-                    let f = row[a] * inv;
-                    for b in a..r {
-                        acc[a * r + b] += f * row[b];
-                    }
-                }
-            }
-        });
-        let rhs_x = if m > 0 {
-            let rv = &rhs.rhs;
-            sum_chunks(pool, m, CHUNK, r * r, |range, acc| {
-                for l in range {
-                    let rr = &rv[l * r..(l + 1) * r];
-                    let xr = &x_fe[l * r..(l + 1) * r];
-                    for a in 0..r {
-                        let rra = rr[a];
-                        for b in 0..r {
-                            acc[a * r + b] += rra * xr[b];
-                        }
-                    }
-                }
-            })
-        } else {
-            vec![0.0; r * r]
-        };
-        let mut gram = vec![0.0f64; r * r];
-        for a in 0..r {
-            for b in a..r {
-                let rx_sym = 0.5 * (rhs_x[a * r + b] + rhs_x[b * r + a]);
-                let v = gram_raw[a * r + b] - b1_gram[a * r + b] - rx_sym;
-                gram[a * r + b] = v;
-                gram[b * r + a] = v;
-            }
-        }
-        gram
-    }
-
-    pub(crate) fn residualize_rows_from_x_fe(&self, z: &mut [f64], r: usize, x_fe: &[f64], b1: &[f64], pool: &Pool) {
-        Ops { st: &self.st, ws: &self.ws }.residualize_rows(z, r, &x_fe[..self.st.m * r], b1, None, pool);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn eval_relu_iter1_readonly(
-        &self,
-        y: &[f64],
-        x_rows: &[f64],
-        k: usize,
-        b: &[f64],
-        x_fe: &[f64],
-        b1: &[f64],
-        delta: f64,
-        zero_tol: f64,
-        pool: &Pool,
-    ) -> (bool, usize, f64, f64, bool) {
-        debug_assert!(self.ws_ready);
-        Ops { st: &self.st, ws: &self.ws }.eval_relu_iter1_readonly(y, x_rows, k, b, x_fe, b1, delta, zero_tol, pool)
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -5964,7 +5796,6 @@ fn compact_mapped_rows(src: &[f64], kept: &[u32], r: usize) -> Result<Vec<f64>, 
 enum GramWeight<'a> {
     Unweighted,
     Slice(&'a [f64]),
-    SelfWeights,
 }
 
 impl Absorber for FeSolver {

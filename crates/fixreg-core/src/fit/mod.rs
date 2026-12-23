@@ -497,11 +497,19 @@ pub struct Dropped {
     pub perfect_fit: usize,
     /// ppmlhdfe `relu` / `mu` separation.
     pub separated: usize,
+    /// The `relu` check could not be completed: separated observations may remain.
+    pub separation_open: bool,
     /// Rows with a missing value per input group (a row may count in several):
     /// y, x, endog, inst, fe (factors and slopes), cluster (every variable of the requested
     /// variance matrix: cluster, time, panel, latitude, longitude; fixest's `vcov` group),
     /// weights, offset, extra drop mask.
     pub na_by: NaCounts,
+}
+
+impl Dropped {
+    pub(crate) fn separation_note(&self) -> Option<String> {
+        self.separation_open.then(|| "The separation check could not be completed: separated observations may remain in the sample.".to_string())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

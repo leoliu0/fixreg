@@ -37,7 +37,7 @@ use std::time::Duration;
 use rayon::prelude::*;
 
 use crate::absorber::SolveOpts;
-use crate::api::Ctx;
+use crate::api::{Ctx, Separation};
 use crate::error::RfError;
 use crate::fit::{self, CoefSource, FactorCol, FeTerm, FitInput, FitOutput, FitSpec, Flavor, FixefRm, Model, VcovKind};
 use crate::gather::{self, Col};
@@ -76,6 +76,9 @@ pub(crate) struct JkProblem<'a> {
     pub glm_maxiter: usize,
     /// Collinearity tolerance of the leave-out fits (fixest `cpp_cholesky` rule, as the full fit).
     pub collin_tol: f64,
+    /// Separation checks of the full fit. A sample without a cluster can have separated observations
+    /// that the full one does not have.
+    pub separation: Separation,
 }
 
 /// beta_(-g) for every cluster g (`g_count` x k row-major, coefficient order of
@@ -528,9 +531,12 @@ fn refit_coefs(out: Result<FitOutput, RfError>, want: &[CoefSource], g: usize, p
     let out = out.map_err(|e| refit_error(e, g))?;
     if p.model != JkModel::Linear && !out.stats.converged {
         return Err(RfError::InvalidInput(format!(
-            "CRV3, refit without cluster {g} (0-based cluster code): no convergence in {} IRLS iterations",
+            "CRV3, refit without cluster {g} (0-based cluster code): no convergence (at most {} IRLS iterations)",
             p.glm_maxiter
         )));
+    }
+    if out.dropped.separation_open {
+        return Err(RfError::Code(430, format!("CRV3, refit without cluster {g} (0-based cluster code): the separation check could not be completed")));
     }
     want.iter().map(|s| out.coef_source.iter().position(|t| t == s).map(|a| out.coef[a]).ok_or_else(|| not_estimable(*s, g))).collect()
 }
@@ -573,6 +579,7 @@ fn refits(p: &JkProblem, cluster: &[u32], g_count: usize, ctx: &Ctx, pool: &Pool
         intercept: p.intercept,
         vcov: VcovKind::Iid,
         fixef_rm: FixefRm::Perfect,
+        separation: p.separation,
         fixef_tol: p.fixef_tol,
         fixef_maxiter: p.fixef_maxiter,
         glm_tol: p.glm_tol,

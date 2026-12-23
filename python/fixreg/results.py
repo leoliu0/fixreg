@@ -300,6 +300,9 @@ class Feols:
                 f"Re-estimation for '{spec.detail}' did not reproduce the original model sample or coefficients; "
                 "check for missing values in cluster/strata columns or changes to the data."
             )
+        for note in refit.notes:
+            if note not in self._out.notes:
+                warnings.warn(note)
         return refit.vcov
 
     # ----------------------------------------------------------------- fit statistics

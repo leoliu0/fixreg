@@ -13,8 +13,9 @@ use super::{
 use crate::absorber::{Absorber, SolveOpts};
 use crate::api::{Ctx, Family, GlmCollinear};
 use crate::error::RfError;
+use crate::glm::check;
 use crate::glm::family;
-use crate::glm::irls::{self, IrlsCfg, START_INNER_TOL};
+use crate::glm::irls::{self, IrlsCfg, START_INNER_TOL, fmt_e};
 use crate::glm::{GlmData, map_exact};
 use crate::par::{self, CHUNK, Pool};
 use crate::session::Term;
@@ -788,7 +789,6 @@ fn restricted_glm_fit<'b, 'obj>(
             off: Some(off_new),
             tw: input.tw.map(<[f64]>::to_vec),
             pre_const_lny: None,
-            pre_sum_lg: None,
         };
         let highest = 1e-12_f64.max((0.1 * input.glm_tol).min(input.fixef_tol));
         let cfg = IrlsCfg {
@@ -802,6 +802,7 @@ fn restricted_glm_fit<'b, 'obj>(
             sd_y: 1.0,
             check_sep: false,
             fixest: false,
+            last_step: Some(crate::glm::separation::LAST_STEP),
             collinear: GlmCollinear::Ppmlhdfe,
             partial_out: !input.terms.is_empty(),
             ml_ltol: None,
@@ -810,9 +811,17 @@ fn restricted_glm_fit<'b, 'obj>(
             has_const: false,
             want_coefs: false,
             lean_poisson_robust: false,
+            step_sep: None,
+            resume: None,
+            from_eta: false,
+            low_means: false,
         };
         let abs = absorber.ok_or_else(|| RfError::Internal("wildboot GLM restricted fit requires absorber when FEs exist".into()))?;
         let out = irls::irls(abs, &d, &mut mu, &mut eta, &cfg, pool, ctx)?;
+        let gap = check::total_gap(&d, &mu, &eta, input.terms, abs.row_order(), false, pool);
+        if !(out.converged && gap <= check::TOTAL_GAP) {
+            return Err(RfError::Code(430, format!("wild bootstrap: the fit under the null hypothesis has not converged (its fitted totals are off by {})", fmt_e(gap, 1))));
+        }
         w_irls = out.w;
         // Re-residualize raw full k columns under final restricted IRLS weights w_irls.
         let mut x_tilde = par::copy_into(None, input.x_raw, pool)?;

@@ -865,6 +865,7 @@ impl Session {
                         glm_tol: 1e-10,
                         glm_maxiter: 10_000,
                         collin_tol: crate::fit::FitSpec::default().collin_tol,
+                        separation: crate::api::Separation::default(),
                     };
                     let target: Vec<f64> = beta.iter().copied().chain(report_constant.then_some(b0_raw)).collect();
                     let wk = self.weights.as_deref();

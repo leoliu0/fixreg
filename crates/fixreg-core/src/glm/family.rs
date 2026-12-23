@@ -806,6 +806,32 @@ pub(crate) fn mean(f: Family, eta: f64) -> f64 {
     }
 }
 
+/// Whether the fitted mean `mu` is at (or below) a bound of [`mean`], so that the true one is another.
+#[inline(always)]
+pub(crate) fn at_bound(f: Family, mu: f64) -> bool {
+    mu <= MU_MIN || f == Family::Logit && mu >= 1.0 - MU_MIN
+}
+
+/// [`irls_weight`] at the true mean of the linear predictor `eta`.
+pub(crate) fn true_weight(f: Family, eta: f64) -> f64 {
+    match f {
+        Family::Logit => invlogit(eta) * invlogit(-eta),
+        _ => exp(eta),
+    }
+}
+
+/// y less its fitted mean `mu`, or, where `mu` is at a bound of [`mean`], less the true one at `eta`.
+#[inline]
+pub(crate) fn residual(f: Family, y: f64, mu: f64, eta: f64) -> f64 {
+    if mu <= MU_MIN {
+        y - if f == Family::Logit { invlogit(eta) } else { exp(eta) }
+    } else if f == Family::Logit && mu >= 1.0 - MU_MIN {
+        (y - 1.0) + invlogit(-eta)
+    } else {
+        y - mu
+    }
+}
+
 /// Link function eta = g(mu).
 #[inline]
 pub(crate) fn link(f: Family, mu: f64) -> f64 {
@@ -1018,6 +1044,13 @@ mod tests {
         // The same bits as the two-division form.
         assert_eq!(working(Family::Logit, 0.1, 0.0, mu), 0.1 - 1.0 / (1.0 - mu));
         assert_eq!(mean(Family::Poisson, f64::NAN), MU_MIN);
+        // Without the bound.
+        let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-15 * b.abs(), "{a} vs {b}");
+        close(residual(Family::Poisson, 0.0, MU_MIN, -50.0), -(-50.0f64).exp());
+        close(residual(Family::Logit, 0.0, MU_MIN, -50.0), -(-50.0f64).exp());
+        close(residual(Family::Logit, 1.0, 1.0 - MU_MIN, 50.0), (-50.0f64).exp());
+        assert_eq!(residual(Family::Poisson, 3.0, 2.5, 2.5f64.ln()), 0.5);
+        assert_eq!(residual(Family::Logit, 1.0, 0.25, 0.0), 0.75);
     }
 
     #[cfg(target_arch = "x86_64")]

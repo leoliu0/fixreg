@@ -1,4 +1,4 @@
-*! version 0.6.3  fixreg: estimation engine shared by fixppml (Poisson) and fixlogit (logit)
+*! version 0.6.4  fixreg: estimation engine shared by fixppml (Poisson) and fixlogit (logit)
 *! Syntax, messages and e() of fixppml mirror ppmlhdfe 2.3.3 (Correia, Guimaraes, Zylkin).
 *
 * Usage (from fixppml.ado / fixlogit.ado):  _rf_glm poisson|logit <command arguments>
@@ -772,7 +772,7 @@ program _rf_glm, eclass
 	}
 
 // --------------------------------------------------------------------------
-// tagsep(): the ReLU separation check alone; tag the separated observations and exit (ppmlhdfe)
+// tagsep(): the separation check alone; tag the separated observations and exit (ppmlhdfe)
 // --------------------------------------------------------------------------
 	if (`is_tagsep') {
 		* As ppmlhdfe, an existing variable of that exact name is replaced, unless the model uses it
@@ -806,11 +806,11 @@ program _rf_glm, eclass
 			capture drop `outvars'
 			exit `rc'
 		}
-		label variable `tagsep' "[fixppml: ReLU] Obs. is separated"
+		label variable `tagsep' "[fixppml: separation] Obs. is separated"
 		format %1.0f `tagsep'
 		if ("`zvarname'" != "") {
 			mata: _rf_prettify_z("`zvarname'", "`touse'")
-			label variable `zvarname' "[fixppml: ReLU] Certificate of separation"
+			label variable `zvarname' "[fixppml: separation] Certificate of separation"
 			format %10.2g `zvarname'
 		}
 		if (`verbose' > -1) {
@@ -819,7 +819,7 @@ program _rf_glm, eclass
 			di as text "(tagged {res}`nsep_s'{txt} separated observation`=cond(`nsep' == 1, "", "s")' in {res}`tagsep'{txt}" ///
 				`"`=cond("`zvarname'" != "", "; certificate of separation in {res}`zvarname'{txt}", "")')"'
 			if (scalar(__rf_separation_complete) == 0) {
-				di as err "warning: the ReLU separation check stopped before certifying its result; more observations may be separated"
+				di as err "warning: the separation check could not be completed; more observations may be separated"
 			}
 		}
 		c_local rf_tagsep 1

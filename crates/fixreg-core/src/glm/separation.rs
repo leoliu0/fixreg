@@ -1,16 +1,15 @@
-//! ReLU separation check (ppmlhdfe 2.3.3 `relu_fix_separation`,
-//! ppmlhdfe_separation_relu.mata, with `solve_lse` from ppmlhdfe_functions.mata).
+//! Separated observations of a Poisson fit: rows with y = 0 whose fitted mean goes to 0, along a
+//! direction z of the regressors and fixed effects that is 0 where y > 0 and nowhere negative
+//! (Correia, Guimaraes and Zylkin; ppmlhdfe `relu`, of which `simplex` is an alias here).
 //!
-//! Iteratively solves the least-squares problem with equality constraints (method of weighting:
-//! weight M = ceil(eps^{-1/2}) on y > 0, 1 on y = 0) of the ReLU working variable u on the regressors
-//! and the fixed effects, until the prediction is non-negative on the boundary sample.
-//! Deviation: ppmlhdfe aborts after 100 iterations and keeps every observation; here the
-//! iteration continues while it makes progress (see [`RELU_MAXITER`]), and a check that still
-//! stops uncertified is reported ([`ReluOut::complete`]). One check finds a certificate, not
-//! necessarily one of maximal support; the caller repeats it on the remaining sample
-//! (`Session::glm_separate`).
-//! The `simplex` method is accepted as an alias of this one; the IRLS-step `mu` rule lives in
-//! [`super::irls`].
+//! No check runs over the whole sample before the fit, except [`rule_out`], which may prove in one
+//! pass that there is nothing to find. The fit starts with every row, and its own steps show the
+//! rows that keep falling ([`scan_step`], [`vanishing`]) or, once it has converged, that none does
+//! ([`judge_fit`]). A row is dropped only with such a direction as its certificate, computed in
+//! [`certify_candidates`] and valid far beyond rounding ([`super::levels`] finds the certificates
+//! that shift levels of the fixed effects). What stays undecided is reported, not guessed.
+//!
+//! The rule `mu` for small fitted means lives in [`super::irls`].
 
 use std::time::Instant;
 
@@ -19,122 +18,877 @@ use rayon::prelude::*;
 use super::GlmData;
 use super::family::EPS1;
 use super::wls;
-use crate::absorber::{Absorber, FeCoefs, SolveOpts};
+use crate::absorber::{Absorber, SolveOpts};
 use crate::api::Ctx;
 use crate::error::RfError;
 use crate::par::{self, CHUNK, Pool};
 use crate::structure::Structure;
 
-/// ppmlhdfe `relu_tol`.
-const RELU_TOL: f64 = 1e-4;
-/// ppmlhdfe `relu_zero_tol`.
-const RELU_ZERO_TOL: f64 = 1e-8;
-/// ppmlhdfe `relu_maxiter`: ppmlhdfe aborts here. The iteration converges linearly (each step
-/// shrinks the negative predictions on the boundary sample by a roughly constant factor, ~=0.94
-/// on a 36k-row panel that needed 138 iterations), so past this point it continues while that
-/// shrinkage continues ([`RELU_STALL`]), up to [`RELU_HARD_MAXITER`].
-const RELU_MAXITER: usize = 100;
-const RELU_HARD_MAXITER: usize = 2000;
-/// Past [`RELU_MAXITER`], stop (incomplete) when the sum of the negative boundary predictions
-/// did not fall below this share of its value [`RELU_STALL_SPAN`] iterations earlier.
-const RELU_STALL: f64 = 0.99;
-const RELU_STALL_SPAN: usize = 10;
+/// Relative deviance change below which [`scan_step`] is worth its pass over the rows.
+pub(crate) const STEP_EPS: f64 = 1e-3;
+/// The same for a look at the moving levels only ([`super::levels`]).
+pub(crate) const STEP_EPS_EARLY: f64 = 1e-2;
+/// Loosest tolerance of the FE solve behind a step that [`scan_step`] may judge.
+pub(crate) const STEP_CG_TOL: f64 = 1e-2;
+/// Largest last step (in the linear predictor of any row that is not separated) of a Poisson fit
+/// that counts as converged. The deviance rule alone also accepts fits where a few rows with small
+/// means still move, and with them the coefficients; the VCE uses the weights before that step.
+pub(crate) const LAST_STEP: f64 = 1e-6;
 
-/// The sum of the negative boundary predictions (history `hist`, one entry per iteration) has
-/// not fallen below [`RELU_STALL`] times its value [`RELU_STALL_SPAN`] iterations earlier.
-fn stalled(hist: &[f64]) -> bool {
-    let n = hist.len();
-    n > RELU_STALL_SPAN && hist[n - 1] > RELU_STALL * hist[n - 1 - RELU_STALL_SPAN]
-}
+/// Iterations that a fit whose deviance has settled goes on for the sake of that rule. They are
+/// plenty where the steps shrink at all; where they do not, rounding keeps them up, or separated
+/// observations that were not looked for.
+pub(crate) const LAST_STEP_WAIT: usize = 50;
+/// First level of [`super::irls::IrlsCfg::step_sep`].
+pub(crate) const STEP_LEVEL: f64 = 5e-2;
+/// Largest prediction on the rows that are not candidates (relative to the maximum) that counts as
+/// 0 in a certificate: what rounding leaves of it. It must be that small. A single zero row whose
+/// regressor is a million times as large as in all others has a direction that is 1 there and
+/// 1e-6 elsewhere, and yet the likelihood has a maximum, which depends on that row.
+const CERT_ZERO: f64 = 1e-11;
+/// The same for negative predictions on candidates, which the search removes step by step.
+pub(crate) const CERT_NEGATIVE: f64 = 1e-6;
+/// Regressors that are smaller than this on the rows that are not candidates, relative to their
+/// size on the separated ones, could hide such a direction behind [`CERT_ZERO`].
+const CERT_APART: f64 = 1e-6;
+/// Times that a certificate is worked out more accurately to settle the rows that it leaves open.
+const CERT_MORE: usize = 5;
+/// Most projections in a search. It also ends when [`CERT_SPAN`] of them have neither brought it
+/// closer to a certificate by a fifth, nor shrunk it by as much (toward the verdict that there is
+/// none).
+const CERT_MAXITER: usize = 2000;
+const CERT_SPAN: usize = 300;
+/// Most projections in the application of one operator ([`CertSpace::settle`]).
+const CERT_INNER: usize = 100;
+/// Up to this many candidates the program is solved exactly ([`CertSpace::solve_small`]).
+const CERT_SMALL: usize = 150;
+/// Step of the search where a bound becomes active (convergent below 2).
+const CERT_STEP: f64 = 1.9;
+/// Eigenvalues of I - A ([`CertSpace::settle`]) below this are 0 but for rounding.
+const CERT_NOISE: f64 = 1e-10;
+/// Accuracy of its solves.
+const CERT_TOL: f64 = 1e-11;
 
-/// Outcome of [`relu`].
-pub(crate) struct ReluOut {
-    /// Separated observations (row order), when any were found.
-    pub separated: Option<Vec<bool>>,
-    /// The check certified its result: false when it stopped at the iteration cap or for lack
-    /// of progress (separated observations may remain in the sample).
-    pub complete: bool,
-    /// Certificate of separation (row order): the final prediction x'b + d on the boundary
-    /// sample, positive exactly on the separated observations, 0 elsewhere (ppmlhdfe `zvarname`).
-    pub certificate: Vec<f64>,
-    pub iterations: usize,
-}
-
-/// Guard returning large pooled `f64` buffers to `par::BUF_POOL` on drop (including early returns).
-struct PooledF64(Vec<f64>);
-
-impl PooledF64 {
-    fn take_uninit(n: usize) -> Result<Vec<std::mem::MaybeUninit<f64>>, RfError> {
-        par::take_f64_uninit(n)
+/// `None` when a solve that only serves the separation check has not converged, which leaves the
+/// question open but is no reason to give up the fit.
+pub(crate) fn unless_stuck<T>(r: Result<T, RfError>) -> Result<Option<T>, RfError> {
+    match r {
+        Err(RfError::Convergence(_) | RfError::Code(430, _)) => Ok(None),
+        r => r.map(Some),
     }
+}
 
-    unsafe fn from_written(v: Vec<std::mem::MaybeUninit<f64>>) -> Self {
-        // SAFETY: caller guarantees every element was initialized.
-        Self(unsafe { par::assume_init(v) })
+/// The last Newton step of a Poisson fit, seen by the separation check.
+///
+/// A step `s` solves the weighted normal equations `Z'M(r - s) = 0` (Z = regressors and fixed
+/// effects, M = diag(mu), r = (y - mu)/mu, which is -1 where y = 0). A certificate of separation
+/// z = Zg is 0 where y > 0 and >= 0 where y = 0, so `sum_{y=0} mu_i z_i (1 + s_i) = 0`: some row
+/// with z_i > 0 has s_i <= -1. When every zero row has s_i > -1, no certificate exists and no
+/// observation is separated. Conversely the means of separated rows fall by a factor of about e
+/// per iteration forever, while the steps of all other rows vanish.
+pub(crate) struct StepScan {
+    /// Largest -s_i over the rows with y = 0.
+    pub max_zero: f64,
+    /// Largest |s_i| over the rows with y > 0.
+    pub max_pos: f64,
+    /// Largest |s_i| over all rows but those with y = 0 and s_i < -1/2 (falling).
+    pub max_rest: f64,
+    /// Rows with y = 0 that are neither at rest nor clearly falling: level < |s_i| <= 10 level, or rising.
+    pub unclear: usize,
+    /// Rows with y = 0 and s_i < -1/2.
+    pub falling: usize,
+}
+
+impl StepScan {
+    /// Every row is either at rest (below `level`) or a zero row that is clearly falling.
+    pub fn gap(&self, level: f64) -> bool {
+        self.max_zero >= 0.5 && self.max_pos <= level && self.unclear == 0
     }
 }
 
-impl Drop for PooledF64 {
-    fn drop(&mut self) {
-        if !self.0.is_empty() {
-            par::recycle_f64(std::mem::take(&mut self.0));
+pub(crate) fn scan_step(y: &[f64], eta_old: &[f64], eta_new: &[f64], level: f64, pool: &Pool) -> StepScan {
+    let parts = par::map_chunks(pool, y.len(), CHUNK, |_, range| {
+        let (y, eo, en) = (&y[range.clone()], &eta_old[range.clone()], &eta_new[range]);
+        #[cfg(target_arch = "x86_64")]
+        if par::has_avx2_fma() {
+            // SAFETY: `has_avx2_fma()` verified AVX2 on this CPU.
+            return unsafe { scan_step_avx2(y, eo, en, level) };
+        }
+        scan_step_chunk(y, eo, en, level)
+    });
+    parts.into_iter().fold(StepScan { max_zero: f64::NEG_INFINITY, max_pos: 0.0, max_rest: 0.0, unclear: 0, falling: 0 }, |a, p| StepScan {
+        max_zero: a.max_zero.max(p.max_zero),
+        max_pos: a.max_pos.max(p.max_pos),
+        max_rest: a.max_rest.max(p.max_rest),
+        unclear: a.unclear + p.unclear,
+        falling: a.falling + p.falling,
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn scan_step_avx2(y: &[f64], eta_old: &[f64], eta_new: &[f64], level: f64) -> StepScan {
+    scan_step_chunk(y, eta_old, eta_new, level)
+}
+
+/// [`scan_step`] over a chunk of rows, in independent lanes so that it vectorizes.
+#[inline(always)]
+fn scan_step_chunk(y: &[f64], eta_old: &[f64], eta_new: &[f64], level: f64) -> StepScan {
+    const L: usize = 16;
+    let max = |a: f64, b: f64| if b > a { b } else { a };
+    let (mut zero, mut pos, mut rest) = ([f64::NEG_INFINITY; L], [0.0f64; L], [0.0f64; L]);
+    let (mut unclear, mut falling) = ([0u64; L], [0u64; L]);
+    let mut row = |l: usize, yi: f64, eo: f64, en: f64| {
+        let q = eo - en;
+        let a = q.abs();
+        let is_zero = yi == 0.0;
+        zero[l] = max(zero[l], if is_zero { q } else { f64::NEG_INFINITY });
+        pos[l] = max(pos[l], if is_zero { 0.0 } else { a });
+        rest[l] = max(rest[l], if q <= 0.5 { a } else { 0.0 });
+        unclear[l] += u64::from(is_zero & ((q < -level) | ((q > level) & (q <= 10.0 * level))));
+        falling[l] += u64::from(is_zero & (q > 0.5));
+    };
+    let whole = y.len() / L * L;
+    for ((yc, oc), nc) in y[..whole].chunks_exact(L).zip(eta_old[..whole].chunks_exact(L)).zip(eta_new[..whole].chunks_exact(L)) {
+        for l in 0..L {
+            row(l, yc[l], oc[l], nc[l]);
         }
     }
-}
-
-impl std::ops::Deref for PooledF64 {
-    type Target = [f64];
-    fn deref(&self) -> &[f64] {
-        &self.0
+    for i in whole..y.len() {
+        row(i - whole, y[i], eta_old[i], eta_new[i]);
+    }
+    let max_pos = pos.into_iter().fold(0.0, max);
+    StepScan {
+        max_zero: zero.into_iter().fold(f64::NEG_INFINITY, max),
+        max_pos,
+        max_rest: rest.into_iter().fold(max_pos, max),
+        unclear: unclear.into_iter().sum::<u64>() as usize,
+        falling: falling.into_iter().sum::<u64>() as usize,
     }
 }
 
-impl std::ops::DerefMut for PooledF64 {
-    fn deref_mut(&mut self) -> &mut [f64] {
-        &mut self.0
-    }
+/// Minus the step of the zero rows that fell by more than `floor`, 0 for the other rows.
+pub(crate) fn step_candidates(y: &[f64], eta_old: &[f64], eta_new: &[f64], floor: f64, pool: &Pool) -> Vec<f64> {
+    par::map_chunks(pool, y.len(), CHUNK, |_, range| {
+        range
+            .map(|i| {
+                let q = eta_old[i] - eta_new[i];
+                if y[i] == 0.0 && q > floor { q } else { 0.0 }
+            })
+            .collect::<Vec<f64>>()
+    })
+    .concat()
 }
 
-/// Outcome of [`relu_with_collinear_cert`] when an optional initial collinearity check may be
-/// deferred and discharged via Loewner comparison on the ReLU Iter-1 unweighted Gram.
-pub(crate) enum ReluOutcome {
-    Done(ReluOut),
-    NeedCollinear,
+/// Outcome of [`certify_candidates`].
+pub(crate) enum Certified {
+    /// Rows with a certificate of separation, and the certificate (0 elsewhere).
+    Separated(Vec<bool>, Vec<f64>),
+    /// No certificate is supported on the candidates.
+    Nothing,
+    /// Neither was established (a near-separation, within the solver's precision).
+    Unclear,
 }
 
-fn loewner_full_rank(gram: &[f64], r: usize, k: usize, big_m: f64, x_sumsq: &[f64], margin: f64) -> bool {
-    if k == 0 {
-        return true;
+/// Looks for a certificate of separation supported on the candidate rows (`cand` > 0, the start
+/// value): a direction in the span of the regressors and fixed effects that is 0 on every other
+/// row, whatever its outcome, and nonnegative on the candidates. Leaves its own weights in the
+/// absorber. `partial_out`: the model has fixed effects or a constant.
+///
+/// The certificates (and 0) form a cone: the directions that are 0 on the other rows
+/// ([`CertSpace::settle`]) and nonnegative on the candidates. The search looks for the point of the
+/// cone next to `cand`, as the ReLU iteration of Correia, Guimaraes and Zylkin does, but with a
+/// strict 0 in place of a tolerance, which would accept directions that are only nearly 0 where
+/// y > 0 and so drop observations that are not separated. That point is `P(cand + l)`, with P the
+/// projection on those directions and l >= 0 the solution of a quadratic program with bounds,
+/// min |P(cand + l)|^2 ([`CertSpace::step`]). For any l >= 0 and any certificate z the sum of
+/// `P(cand + l)_i z_i` is at least that of `cand_i z_i`; so once every value is below that of `cand`,
+/// there is no certificate.
+///
+/// The other rows are held by a large weight. Next to it a direction that rests on few candidates
+/// (a slope in a level whose values are nearly equal) can look redundant to the solvers, so without
+/// a certificate the search is repeated with more moderate weights.
+///
+/// A search can also end near a direction that is almost a certificate. With the means `mu` of a
+/// converged fit, [`at_rest_along`] tells whether it is one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn certify_candidates(
+    abs: &mut dyn Absorber,
+    d: &GlmData,
+    cand: &[f64],
+    mu: Option<&[f64]>,
+    inner_maxiter: usize,
+    partial_out: bool,
+    pool: &Pool,
+    ctx: &Ctx,
+) -> Result<Certified, RfError> {
+    let mut verdict = Certified::Nothing;
+    for hold in [EPS1.powf(-0.5).ceil(), 1e5, 1e3] {
+        match certify_holding(abs, d, cand, hold, CERT_SMALL, inner_maxiter, partial_out, pool, ctx)? {
+            (Certified::Unclear, near) if !mu.is_some_and(|mu| at_rest_along(d, mu, &near, ctx)) => verdict = Certified::Unclear,
+            (v @ Certified::Separated(..), _) => return Ok(v),
+            _ => {}
+        }
     }
-    debug_assert_eq!(x_sumsq.len(), k);
-    let mut inv_scale = Vec::with_capacity(k);
+    Ok(verdict)
+}
+
+/// The converged fit has an optimum along `q`, a direction in the span of the regressors and fixed
+/// effects where the search for a certificate has ended, so that it is not one.
+///
+/// At the optimum the score vanishes: `sum_i w_i (y_i - mu_i) q_i = 0` over all rows. Were `q` a
+/// certificate z >= 0 but for a remainder that the search has not removed yet, the sum would be
+/// that of z alone, `-sum_{y=0} w_i mu_i z_i`, and so at least as large as the term of any of its
+/// rows, among them those where `q` is largest.
+fn at_rest_along(d: &GlmData, mu: &[f64], q: &[f64], ctx: &Ctx) -> bool {
+    let weight = |i: usize| d.tw.as_deref().map_or(1.0, |t| t[i]);
+    let score: f64 = (0..d.n).map(|i| weight(i) * (d.y[i] - mu[i]) * q[i]).sum();
+    let zero_rows = || (0..d.n).filter(|&i| d.y[i] == 0.0);
+    let top = zero_rows().map(|i| q[i]).fold(0.0, f64::max);
+    let term = zero_rows().filter(|&i| q[i] >= 0.5 * top).map(|i| weight(i) * mu[i] * q[i]).fold(f64::INFINITY, f64::min);
+    if ctx.verbose >= 2 {
+        ctx.log(&format!("fixreg: the search for a certificate ended near one: score {score:.3e}, least term {term:.3e}"));
+    }
+    score.abs() < 0.1 * term
+}
+
+/// Orthonormal basis (weights `w`) of the columns of `x` (n x k row-major): the basis vectors, and
+/// each as a combination of the columns (k coefficients). Columns of which next to nothing, relative
+/// to `size`, is left net of the earlier ones are redundant.
+fn weighted_basis(x: &[f64], k: usize, w: &[f64], size: &[f64], pool: &Pool) -> Vec<(Vec<f64>, Vec<f64>)> {
+    let n = w.len();
+    let mut basis: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
     for j in 0..k {
-        let xs = x_sumsq[j];
-        let dg = gram[(1 + j) * r + (1 + j)];
-        if !(xs.is_finite() && xs > 0.0 && dg.is_finite() && dg > margin * big_m * xs) {
-            return false;
-        }
-        inv_scale.push(1.0 / (big_m * xs).sqrt());
-    }
-    let mut l = vec![0.0f64; k * k];
-    for i in 0..k {
-        for j in 0..i {
-            let mut sum = gram[(1 + i) * r + (1 + j)] * inv_scale[i] * inv_scale[j];
-            for t in 0..j {
-                sum -= l[i * k + t] * l[j * k + t];
+        let mut v: Vec<f64> = (0..n).map(|i| x[i * k + j]).collect();
+        let mut t = vec![0.0; k];
+        t[j] = 1.0;
+        for _ in 0..2 {
+            for (q, tq) in &basis {
+                let c = weighted_dot(q, &v, w, pool);
+                add_multiple(&mut v, -c, q, pool);
+                t.iter_mut().zip(tq).for_each(|(t, tq)| *t -= c * tq);
             }
-            l[i * k + j] = sum / l[j * k + j];
         }
-        let mut diag = gram[(1 + i) * r + (1 + i)] * inv_scale[i] * inv_scale[i];
-        for t in 0..i {
-            diag -= l[i * k + t] * l[i * k + t];
+        let norm = weighted_dot(&v, &v, w, pool).sqrt();
+        if norm > 1e-12 * size[j] {
+            v.iter_mut().chain(&mut t).for_each(|v| *v /= norm);
+            basis.push((v, t));
         }
-        if !(diag.is_finite() && diag > margin) {
-            return false;
-        }
-        l[i * k + i] = diag.sqrt();
     }
-    true
+    basis
+}
+
+fn weighted_dot(a: &[f64], b: &[f64], w: &[f64], pool: &Pool) -> f64 {
+    par::map_chunks(pool, w.len(), CHUNK, |_, r| r.map(|i| w[i] * a[i] * b[i]).sum::<f64>()).into_iter().sum()
+}
+
+/// y += a*x
+fn add_multiple(y: &mut [f64], a: f64, x: &[f64], pool: &Pool) {
+    let add = |(y, x): (&mut [f64], &[f64])| y.iter_mut().zip(x).for_each(|(y, x)| *y += a * x);
+    if y.len() <= CHUNK || pool.threads() <= 1 {
+        add((y, x));
+    } else {
+        pool.install(|| y.par_chunks_mut(CHUNK).zip(x.par_chunks(CHUNK)).for_each(add));
+    }
+}
+
+/// The span of the regressors and fixed effects, for the search for certificates on the candidates
+/// `cand` (> 0) with the weight `hold` on all other rows.
+struct CertSpace<'a> {
+    abs: &'a mut dyn Absorber,
+    cand: &'a [f64],
+    w: Vec<f64>,
+    /// Of the regressors net of the fixed effects ([`weighted_basis`]).
+    basis: Vec<(Vec<f64>, Vec<f64>)>,
+    opts: SolveOpts,
+    partial_out: bool,
+    /// Projections so far.
+    count: usize,
+    pool: &'a Pool<'a>,
+    ctx: &'a Ctx<'a>,
+}
+
+impl CertSpace<'_> {
+    /// Replaces `u` by its projection on the span, and returns the coefficients on the basis.
+    /// `None` when the solver does not get there.
+    ///
+    /// Done twice, the second time on what the first has left: a direction that rests on few
+    /// candidates weighs next to nothing beside the rows held, so that the solver stops with an error
+    /// in it far above its tolerance (1e-8), which [`CertSpace::settle`] would magnify.
+    fn project(&mut self, u: &mut [f64], e: &mut [f64]) -> Result<Option<Vec<f64>>, RfError> {
+        self.ctx.check()?;
+        self.count += 1;
+        e.copy_from_slice(u);
+        let Some(part) = self.clear(e, 1)? else { return Ok(None) };
+        add_multiple(u, -1.0, e, self.pool);
+        Ok(u.iter().sum::<f64>().is_finite().then_some(part))
+    }
+
+    /// Takes the projection on the span out of the r columns of `e` (row-major); returns its
+    /// coefficients on the basis (one row per basis vector).
+    fn clear(&mut self, e: &mut [f64], r: usize) -> Result<Option<Vec<f64>>, RfError> {
+        let mut part = vec![0.0; self.basis.len() * r];
+        for _ in 0..2 {
+            if self.partial_out && unless_stuck(self.abs.residualize(e, r, &self.opts, None, self.pool, self.ctx))?.is_none() {
+                return Ok(None);
+            }
+            for ((q, _), part) in self.basis.iter().zip(part.chunks_exact_mut(r)) {
+                let c = par::sum_chunks(self.pool, q.len(), CHUNK, r, |range, c| {
+                    for i in range {
+                        let wq = self.w[i] * q[i];
+                        c.iter_mut().zip(&e[i * r..(i + 1) * r]).for_each(|(c, e)| *c += wq * e);
+                    }
+                });
+                self.pool.install(|| {
+                    e.par_chunks_mut(CHUNK * r).zip(q.par_chunks(CHUNK)).for_each(|(e, q)| {
+                        for (e, q) in e.chunks_exact_mut(r).zip(q) {
+                            e.iter_mut().zip(&c).for_each(|(e, c)| *e -= c * q);
+                        }
+                    });
+                });
+                part.iter_mut().zip(&c).for_each(|(p, c)| *p += c);
+            }
+        }
+        Ok(Some(part))
+    }
+
+    /// Projects `u` (0 on the rows held) on the directions of the span that are 0 on those rows.
+    ///
+    /// With A the projection of values on the candidates (weights 1) followed by dropping the rows
+    /// held, these are the directions with A u = u, and I - A is symmetric and nonnegative. So
+    /// `v` with (I - A) v = (I - A) u from the conjugate gradient method leaves `u - v`. Directions
+    /// that are only nearly 0 on the rows held have small eigenvalues of their own, a few at most,
+    /// and cost a step each. `false` when a solve fails.
+    fn settle(&mut self, u: &mut [f64], e: &mut [f64]) -> Result<bool, RfError> {
+        let n = u.len();
+        // r = (I - A) of a vector on the candidates.
+        let mut rest = |space: &mut Self, p: &[f64], out: &mut Vec<f64>| -> Result<bool, RfError> {
+            out.clear();
+            out.extend_from_slice(p);
+            if space.project(out, e)?.is_none() {
+                return Ok(false);
+            }
+            for ((o, &p), &c) in out.iter_mut().zip(p).zip(space.cand) {
+                *o = if c > 0.0 { p - *o } else { 0.0 };
+            }
+            Ok(true)
+        };
+        let ones = vec![1.0; n];
+        let mut r = Vec::with_capacity(n);
+        if !rest(self, u, &mut r)? {
+            return Ok(false);
+        }
+        let mut p = r.clone();
+        let mut ap = Vec::with_capacity(n);
+        let mut rr = weighted_dot(&r, &r, &ones, self.pool);
+        let top = u.iter().fold(0.0f64, |t, v| t.max(v.abs()));
+        let floor = 1e-15 * top;
+        let (mut best, mut since) = (rr, 0);
+        for _ in 0..CERT_INNER {
+            if rr <= floor * floor || since > 6 {
+                break;
+            }
+            if !rest(self, &p, &mut ap)? {
+                return Ok(false);
+            }
+            let pap = weighted_dot(&p, &ap, &ones, self.pool);
+            // What the rows held say about `p` is lost in rounding: a certificate as far as one can
+            // tell here.
+            if !(pap > CERT_NOISE * weighted_dot(&p, &p, &ones, self.pool)) {
+                break;
+            }
+            add_multiple(u, -rr / pap, &p, self.pool);
+            add_multiple(&mut r, -rr / pap, &ap, self.pool);
+            let next = weighted_dot(&r, &r, &ones, self.pool);
+            let beta = next / rr;
+            rr = next;
+            since = if rr < 0.25 * best { 0 } else { since + 1 };
+            best = best.min(rr);
+            for (p, &r) in p.iter_mut().zip(&r) {
+                *p = r + beta * *p;
+            }
+        }
+        Ok(true)
+    }
+
+    /// A step toward the `l` >= 0 that minimizes |P(cand + l)|^2, with P the projection
+    /// [`CertSpace::settle`] and `z` = P(cand + l), which is also the gradient: at the minimum it is
+    /// nonnegative, and 0 where `l` > 0. The method is that of Dostal and Schoeberl (2005): conjugate
+    /// gradients (`p`, from the step before) on the coordinates where `l` > 0, as long as they
+    /// violate the conditions the most, with a projected step where a bound comes in the way.
+    fn step(&mut self, l: &mut [f64], z: &mut Vec<f64>, p: &mut Option<Vec<f64>>, e: &mut [f64]) -> Result<bool, RfError> {
+        let pool = self.pool;
+        let ones = vec![1.0; l.len()];
+        let free = |l: &[f64], z: &[f64]| -> Vec<f64> { l.iter().zip(z).map(|(&l, &z)| if l > 0.0 { z } else { 0.0 }).collect() };
+        let bound: Vec<f64> = l.iter().zip(&*z).map(|(&l, &z)| if l > 0.0 { 0.0 } else { z.min(0.0) }).collect();
+        let phi = free(l, z);
+        let reduced: Vec<f64> = l.iter().zip(&phi).map(|(&l, &f)| f.min(l / CERT_STEP)).collect();
+        if weighted_dot(&bound, &bound, &ones, pool) > weighted_dot(&reduced, &phi, &ones, pool) {
+            // Coordinates at their bound have to leave it.
+            let mut ad = bound.clone();
+            if !self.settle(&mut ad, e)? {
+                return Ok(false);
+            }
+            let curve = weighted_dot(&bound, &ad, &ones, pool);
+            let a = if curve > 0.0 { weighted_dot(z, &bound, &ones, pool) / curve } else { CERT_STEP };
+            add_multiple(l, -a, &bound, pool);
+            add_multiple(z, -a, &ad, pool);
+            *p = None;
+            return Ok(true);
+        }
+        let dir = p.take().unwrap_or(phi);
+        let mut ap = dir.clone();
+        if !self.settle(&mut ap, e)? {
+            return Ok(false);
+        }
+        let curve = weighted_dot(&dir, &ap, &ones, pool);
+        let a = if curve > 0.0 { weighted_dot(z, &dir, &ones, pool) / curve } else { f64::INFINITY };
+        let room = l.iter().zip(&dir).filter(|&(_, &p)| p > 0.0).map(|(&l, &p)| l / p).fold(f64::INFINITY, f64::min);
+        if a <= room {
+            add_multiple(l, -a, &dir, pool);
+            add_multiple(z, -a, &ap, pool);
+            let next = free(l, z);
+            let b = weighted_dot(&next, &ap, &ones, pool) / curve;
+            *p = Some(next.iter().zip(&dir).map(|(f, p)| f - b * p).collect());
+            return Ok(true);
+        }
+        if room.is_finite() {
+            add_multiple(l, -room, &dir, pool);
+            add_multiple(z, -room, &ap, pool);
+        }
+        for (l, &z) in l.iter_mut().zip(&*z) {
+            if *l > 0.0 {
+                *l = (*l - CERT_STEP * z).max(0.0);
+            }
+        }
+        z.iter_mut().zip(self.cand).zip(&*l).for_each(|((z, c), l)| *z = c + l);
+        self.settle(z, e)
+    }
+
+    /// The `l` that [`CertSpace::step`] works toward, in finitely many steps, for few candidates: the
+    /// directions that are 0 on the rows held are the eigenvectors with eigenvalue 1 of A (see
+    /// [`CertSpace::settle`]), and the program in their coordinates is a least-squares problem with
+    /// nonnegative coefficients (Lawson and Hanson 1974). `None` without a solution in reasonable time.
+    fn solve_small(&mut self) -> Result<Option<Vec<f64>>, RfError> {
+        const WIDTH: usize = 8;
+        let n = self.cand.len();
+        let rows: Vec<usize> = (0..n).filter(|&i| self.cand[i] > 0.0).collect();
+        let m = rows.len();
+        let mut a = vec![0.0; m * m];
+        for (c, cols) in rows.chunks(WIDTH).enumerate() {
+            self.ctx.check()?;
+            self.count += cols.len();
+            let r = cols.len();
+            let mut e = vec![0.0; n * r];
+            cols.iter().enumerate().for_each(|(j, &i)| e[i * r + j] = 1.0);
+            if self.clear(&mut e, r)?.is_none() {
+                return Ok(None);
+            }
+            for (a, &i) in a.chunks_exact_mut(m).zip(&rows) {
+                a[c * WIDTH..c * WIDTH + r].copy_from_slice(&e[i * r..(i + 1) * r]);
+            }
+        }
+        if !a.iter().all(|v| v.is_finite()) {
+            return Ok(None);
+        }
+        // I - A, whose eigenvalues of 0 stand out.
+        for i in 0..m {
+            for j in 0..i {
+                let v = 0.5 * (a[i * m + j] + a[j * m + i]);
+                (a[i * m + j], a[j * m + i]) = (v, v);
+            }
+        }
+        let (values, vectors) = crate::vcov::sym_eigen(&a, m);
+        let keep: Vec<usize> = (0..m).filter(|&j| values[j] < CERT_NOISE).collect();
+        let s = keep.len();
+        let dir = |i: usize, j: usize| vectors[i * m + keep[j]];
+        // Coordinates of cand + l, and that direction itself.
+        let coords = |l: &[f64]| -> Vec<f64> { (0..s).map(|j| (0..m).map(|i| dir(i, j) * (self.cand[rows[i]] + l[i])).sum()).collect() };
+        let mut l = vec![0.0; m];
+        let mut free: Vec<usize> = Vec::new();
+        let start = coords(&l);
+        let top = rows.iter().map(|&i| self.cand[i]).fold(0.0, f64::max);
+        for _ in 0..10 * m {
+            let q = coords(&l);
+            let z = |i: usize| (0..s).map(|j| dir(i, j) * q[j]).sum::<f64>();
+            let worst = (0..m).filter(|i| !free.contains(i)).map(|i| (z(i), i)).fold((0.0, m), |a, b| if b.0 < a.0 { b } else { a });
+            if worst.0 > -1e-12 * top {
+                let mut full = vec![0.0; n];
+                rows.iter().zip(&l).for_each(|(&i, &l)| full[i] = l);
+                return Ok(Some(full));
+            }
+            free.push(worst.1);
+            loop {
+                let r = free.len() + 1;
+                let mut block = vec![0.0; s * r];
+                for (j, row) in block.chunks_exact_mut(r).enumerate() {
+                    row[0] = -start[j];
+                    row[1..].iter_mut().zip(&free).for_each(|(v, &i)| *v = dir(i, j));
+                }
+                let t = wls::qr_coefs(&block, r, 0, &(1..r).collect::<Vec<_>>(), None, self.pool);
+                let part = free.iter().zip(&t).filter(|&(_, &t)| t <= 0.0).map(|(&i, t)| l[i] / (l[i] - t)).fold(1.0, f64::min);
+                free.iter().zip(&t).for_each(|(&i, &t)| l[i] += part * (t - l[i]));
+                if part >= 1.0 {
+                    break;
+                }
+                free.retain(|&i| {
+                    let stays = l[i] > 1e-14 * top;
+                    if !stays {
+                        l[i] = 0.0;
+                    }
+                    stays
+                });
+            }
+        }
+        Ok(None)
+    }
+
+    /// Some candidate has not lost ground since the start: there may be a certificate.
+    fn above(&self, u: &[f64]) -> bool {
+        u.iter().zip(self.cand).any(|(&u, &start)| start > 0.0 && u >= (1.0 - 1e-6) * start)
+    }
+}
+
+/// [`certify_candidates`] with the weight `hold` on the rows that are not candidates, and the exact
+/// method for up to `small` candidates; also returns the direction where an unclear search ended.
+#[allow(clippy::too_many_arguments)]
+fn certify_holding(
+    abs: &mut dyn Absorber,
+    d: &GlmData,
+    cand: &[f64],
+    hold: f64,
+    small: usize,
+    inner_maxiter: usize,
+    partial_out: bool,
+    pool: &Pool,
+    ctx: &Ctx,
+) -> Result<(Certified, Vec<f64>), RfError> {
+    let (n, k) = (d.n, d.k);
+    let stuck = || Ok((Certified::Unclear, vec![0.0; n]));
+    let w: Vec<f64> = cand.iter().map(|&c| if c > 0.0 { 1.0 } else { hold }).collect();
+    let opts = SolveOpts { tol: CERT_TOL, maxiter: inner_maxiter, want_coefs: false };
+    let size: Vec<f64> = (0..k).map(|j| (0..n).map(|i| w[i] * d.x[i * k + j] * d.x[i * k + j]).sum::<f64>().sqrt()).collect();
+    let mut x = d.x.clone();
+    if partial_out {
+        abs.set_weights(Some(&w), pool, ctx)?;
+        // Twice: what the first solve leaves of a regressor that the fixed effects span on the rows
+        // held is error, which the second removes.
+        for _ in 0..if k > 0 { 2 } else { 0 } {
+            if unless_stuck(abs.residualize(&mut x, k, &opts, None, pool, ctx))?.is_none() {
+                return stuck();
+            }
+        }
+    }
+    let basis = weighted_basis(&x, k, &w, &size, pool);
+    drop(x);
+    let mut space = CertSpace { abs, cand, w, basis, opts, partial_out, count: 0, pool, ctx };
+    let mut e = vec![0.0; n];
+    let mut found = vec![0.0; n];
+    // l, the direction P(cand + l), and the direction of the next step.
+    let mut l = vec![0.0; n];
+    let mut z = cand.to_vec();
+    if !space.settle(&mut z, &mut e)? {
+        return stuck();
+    }
+    if z.iter().any(|&v| v < 0.0) && space.above(&z) && cand.iter().filter(|&&c| c > 0.0).count() <= small {
+        if let Some(solved) = space.solve_small()? {
+            l = solved;
+            z.iter_mut().zip(cand).zip(&l).for_each(|((z, c), l)| *z = c + l);
+            if !space.settle(&mut z, &mut e)? {
+                return stuck();
+            }
+        }
+    }
+    let mut p: Option<Vec<f64>> = None;
+    let mut accuracy = CERT_NEGATIVE;
+    let mut more = CERT_MORE;
+    let (mut next, mut gap_before, mut top_before) = (CERT_SPAN, f64::INFINITY, f64::INFINITY);
+    loop {
+        // The search, up to the accuracy wanted, ...
+        loop {
+            let (top, low) = z.iter().fold((0.0f64, 0.0f64), |(t, b), &v| (t.max(v), b.min(v)));
+            if -low < 0.5 * accuracy * top || !space.above(&z) {
+                break;
+            }
+            if space.count >= next {
+                let gap = -low / top;
+                if space.count >= CERT_MAXITER || (gap > 0.8 * gap_before && top > 0.8 * top_before) {
+                    return Ok((Certified::Unclear, z));
+                }
+                (next, gap_before, top_before) = (space.count + CERT_SPAN, gap, top);
+            }
+            if !space.step(&mut l, &mut z, &mut p, &mut e)? {
+                return stuck();
+            }
+        }
+        // ... and the projection of its result, which is what counts, whatever led to it.
+        found.iter_mut().zip(cand).zip(&l).for_each(|((u, c), l)| *u = c + l);
+        if !space.settle(&mut found, &mut e)? {
+            return stuck();
+        }
+        let Some(part) = space.project(&mut found, &mut e)? else { return stuck() };
+        let (mut top, mut low, mut viol) = (0.0f64, 0.0f64, 0.0f64);
+        for (&z, &c) in found.iter().zip(cand) {
+            if c > 0.0 {
+                top = top.max(z);
+                low = low.min(z);
+            } else {
+                viol = viol.max(z.abs());
+            }
+        }
+        if ctx.verbose >= 2 {
+            ctx.log(&format!("fixreg: separation certificate after {} projections: max {top:.3e} min {low:.3e} violation {viol:.3e}", space.count));
+        }
+        if !space.above(&found) {
+            return Ok((Certified::Nothing, Vec::new()));
+        }
+        // Rows above 0 by more than the error are separated for sure: what is left of directions
+        // that are no certificates is larger on no row than `-low / CERT_NEGATIVE` or
+        // `viol / CERT_ZERO`. More accuracy settles the others.
+        let least = 10.0 * CERT_NEGATIVE * top;
+        let floor = least.max(-low / CERT_NEGATIVE).max(viol / CERT_ZERO);
+        let open = found.iter().zip(cand).any(|(&v, &c)| c > 0.0 && v > least && v <= floor);
+        if floor < top && (!open || more == 0) {
+            let sep: Vec<bool> = found.iter().zip(cand).map(|(&v, &c)| c > 0.0 && v > floor).collect();
+            if hides_direction(space.abs, d, &sep, &space.basis, &part, top) {
+                break;
+            }
+            for (v, &s) in found.iter_mut().zip(&sep) {
+                if !s {
+                    *v = 0.0;
+                }
+            }
+            return Ok((Certified::Separated(sep, found), Vec::new()));
+        }
+        if more == 0 {
+            break;
+        }
+        more -= 1;
+        // From here on with this projection: the updates of `z` may have drifted from it.
+        if -low < accuracy * top {
+            accuracy *= 0.01;
+        }
+        z.copy_from_slice(&found);
+        p = None;
+    }
+    Ok((Certified::Unclear, found))
+}
+
+/// The regressors (or slopes) behind the certificate of the rows `sep`, with maximum `top`, are so
+/// much smaller on the other rows that it could be a direction that is not 0 there, but too small
+/// to tell from rounding.
+fn hides_direction(abs: &dyn Absorber, d: &GlmData, sep: &[bool], basis: &[(Vec<f64>, Vec<f64>)], part: &[f64], top: f64) -> bool {
+    let k = d.k;
+    // Largest contribution of each regressor to the rows held, and to those separated.
+    let (mut held, mut own) = (vec![0.0f64; k], vec![0.0f64; k]);
+    for (row, &s) in d.x.chunks_exact(k.max(1)).zip(sep) {
+        let to = if s { &mut own } else { &mut held };
+        to.iter_mut().zip(row).for_each(|(t, x)| *t = t.max(x.abs()));
+    }
+    let mut most = 0.0f64;
+    for j in 0..k {
+        let b = basis.iter().zip(part).map(|((_, t), c)| c * t[j]).sum::<f64>().abs();
+        // Regressors that do not matter, and values of 1e-15 of the largest: zeros that were computed.
+        if b * own[j] > CERT_APART * top && held[j] > 1e-15 * own[j] {
+            most = most.max(b * held[j]);
+        }
+    }
+    (most > 0.0 && most < CERT_APART * top) || abs.slopes_stand_out(sep, 1.0 / CERT_APART)
+}
+
+/// Smallest weight (on the scale of y / sd(y)) in [`judge_fit`]'s step.
+const JUDGE_MIN_MU: f64 = 1e-8;
+
+/// Relative weight below which a zero row has vanished next to the other rows of its levels
+/// ([`vanishing`]): for a fit of the intercept-only Newton solver in which no zero row fell, and for any
+/// other one (slopes make a level's block far more sensitive).
+pub(crate) const VANISHED_NEWTON: f64 = 1e-4;
+pub(crate) const VANISHED: f64 = 1e-3;
+/// Relative weight given to the vanished rows by [`judge_fit`]'s second step.
+const REVIVED: f64 = 1e-2;
+/// Smallest fall in that step that makes a row a candidate.
+const MOVES: f64 = 1e-3;
+
+/// What [`judge_fit`] found.
+pub(crate) enum Judged {
+    /// No observation is separated.
+    Free,
+    /// Candidates for [`certify_candidates`] (minus their step, 0 for the other rows).
+    Candidates(Vec<f64>),
+    /// The same, with the verdict on them.
+    Settled(Vec<f64>, Certified),
+}
+
+/// The zero rows whose weight is below `rel` times that of the heaviest row of each of their
+/// levels (`levels`: codes in row order and number of levels, per FE; without FEs, of the sample),
+/// with that heaviest weight; empty when there is none.
+pub(crate) fn vanishing(d: &GlmData, mu: &[f64], levels: impl FnOnce() -> Vec<(Vec<u32>, usize)>, rel: f64, pool: &Pool) -> Vec<(usize, f64)> {
+    let weight = |i: usize| d.tw.as_deref().map_or(mu[i], |t| mu[i] * t[i]);
+    let ends = par::map_chunks(pool, d.n, CHUNK, |_, range| {
+        range.fold((f64::INFINITY, 0.0f64), |(lo, hi), i| (if d.y[i] == 0.0 { lo.min(weight(i)) } else { lo }, hi.max(weight(i))))
+    });
+    let (lo, hi) = ends.into_iter().fold((f64::INFINITY, 0.0f64), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+    if lo >= rel * hi {
+        return Vec::new();
+    }
+    let levels = levels();
+    let tops: Vec<Vec<f64>> = levels
+        .iter()
+        .map(|(codes, g)| {
+            let mut top = vec![0.0f64; *g];
+            for (i, &c) in codes.iter().enumerate() {
+                top[c as usize] = top[c as usize].max(weight(i));
+            }
+            top
+        })
+        .collect();
+    (0..d.n)
+        .filter(|&i| d.y[i] == 0.0)
+        .filter_map(|i| {
+            let top = levels.iter().zip(&tops).map(|((codes, _), top)| top[codes[i] as usize]).fold(hi, f64::min);
+            (weight(i) < rel * top).then_some((i, top))
+        })
+        .collect()
+}
+
+/// Judges a finished fit, whatever solver produced it, by its last step (`last`, minus the change of
+/// eta) and, where the solver did not keep it or rows have vanished, by one more weighted step from its `mu`.
+///
+/// The proof that no observation is separated ([`StepScan`]) holds for any positive weights as long
+/// as the working response of the zero rows is -1, so in that extra step means that have already
+/// vanished are given a small weight instead of none. In floating point it needs more: the solvers
+/// treat a direction as redundant when it carries next to no weight, and a separated row whose weight
+/// has vanished then seems to be at rest. If rows have vanished ([`vanishing`]), the step is therefore repeated with
+/// weights for them that the solvers can resolve; if a row falls then, only the search for a
+/// certificate among all zero rows can tell.
+/// Leaves its own weights in the absorber.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn judge_fit(
+    abs: &mut dyn Absorber,
+    d: &GlmData,
+    mu: &[f64],
+    last: Option<Vec<f64>>,
+    levels: impl FnOnce() -> Vec<(Vec<u32>, usize)>,
+    inner_maxiter: usize,
+    partial_out: bool,
+    pool: &Pool,
+    ctx: &Ctx,
+) -> Result<Judged, RfError> {
+    let m: Vec<f64> = mu.iter().map(|m| m.max(JUDGE_MIN_MU)).collect();
+    let z: Vec<f64> = (0..d.n).map(|i| if d.y[i] == 0.0 { -1.0 } else { (d.y[i] - mu[i]) / m[i] }).collect();
+    let mut w: Vec<f64> = match d.tw.as_deref() {
+        Some(tw) => m.iter().zip(tw).map(|(m, t)| m * t).collect(),
+        None => m,
+    };
+    // Every zero row is a candidate where a step cannot be worked out.
+    let every = || d.y.iter().map(|&y| if y == 0.0 { 1.0 } else { 0.0 }).collect::<Vec<f64>>();
+    // The candidates in a step (minus the change of eta), if a zero row falls in it.
+    let falling = |fall: Option<Vec<f64>>| -> Option<Vec<f64>> {
+        let Some(fall) = fall.filter(|f| f.iter().all(|v| v.is_finite())) else {
+            return Some(every());
+        };
+        let (mut max_zero, mut max_pos) = (f64::NEG_INFINITY, 0.0f64);
+        for (&f, &y) in fall.iter().zip(&d.y) {
+            if y == 0.0 {
+                max_zero = max_zero.max(f);
+            } else {
+                max_pos = max_pos.max(f.abs());
+            }
+        }
+        if ctx.verbose >= 2 {
+            ctx.log(&format!("fixreg: separation judged after the fit: zero rows fall by up to {max_zero:.3e}, the others move by up to {max_pos:.3e}"));
+        }
+        let floor = (10.0 * max_pos).clamp(1e-5, 0.1);
+        (max_zero >= 0.5).then(|| fall.iter().zip(&d.y).map(|(&f, &y)| if y == 0.0 && f > floor { f } else { 0.0 }).collect())
+    };
+    // That every row was at rest in the last step is enough if none has vanished: such a row can seem to be.
+    let gone = vanishing(d, mu, levels, VANISHED, pool);
+    let own_step = last.is_none() || !gone.is_empty();
+    if let Some(cand) = last.and_then(|fall| falling(Some(fall))) {
+        return Ok(Judged::Candidates(cand));
+    }
+    if own_step {
+        if let Some(cand) = falling(weighted_fall(abs, d, &z, &w, inner_maxiter, partial_out, pool, ctx)?) {
+            return Ok(Judged::Candidates(cand));
+        }
+    }
+    if gone.is_empty() {
+        return Ok(Judged::Free);
+    }
+    for &(i, top) in &gone {
+        w[i] = REVIVED * top;
+    }
+    let Some(fall) = weighted_fall(abs, d, &z, &w, inner_maxiter, partial_out, pool, ctx)?.filter(|f| f.iter().all(|v| v.is_finite())) else {
+        return Ok(Judged::Candidates(every()));
+    };
+    let worst = fall.iter().zip(&d.y).filter(|&(_, &y)| y == 0.0).map(|(&f, _)| f).fold(f64::NEG_INFINITY, f64::max);
+    if ctx.verbose >= 2 {
+        ctx.log(&format!("fixreg: {} zero rows have vanished; with more weight for them, zero rows fall by up to {worst:.3e}", gone.len()));
+    }
+    if worst < 0.5 {
+        return Ok(Judged::Free);
+    }
+    // The rows that fall or have vanished first, from which a certificate is near; then all.
+    let mut cand: Vec<f64> = fall.iter().zip(&d.y).map(|(&f, &y)| if y == 0.0 && f > MOVES { f } else { 0.0 }).collect();
+    for &(i, _) in &gone {
+        cand[i] = cand[i].max(MOVES);
+    }
+    let first = certify_candidates(abs, d, &cand, Some(mu), inner_maxiter, partial_out, pool, ctx)?;
+    if matches!(first, Certified::Separated(..)) {
+        return Ok(Judged::Settled(cand, first));
+    }
+    cand = every();
+    Ok(match certify_candidates(abs, d, &cand, Some(mu), inner_maxiter, partial_out, pool, ctx)? {
+        Certified::Nothing => Judged::Free,
+        verdict => Judged::Settled(cand, verdict),
+    })
+}
+
+/// Minus the fit (FEs and regressors, weights `w`) of the working response `z`: positive where a
+/// row falls. `None` when the solver does not get there.
+#[allow(clippy::too_many_arguments)]
+fn weighted_fall(abs: &mut dyn Absorber, d: &GlmData, z: &[f64], w: &[f64], inner_maxiter: usize, partial_out: bool, pool: &Pool, ctx: &Ctx) -> Result<Option<Vec<f64>>, RfError> {
+    let k = d.k;
+    let r = 1 + k;
+    let mut block = vec![0.0; d.n * r];
+    for (i, row) in block.chunks_exact_mut(r).enumerate() {
+        row[0] = z[i];
+        row[1..].copy_from_slice(&d.x[i * k..(i + 1) * k]);
+    }
+    if partial_out {
+        abs.set_weights(Some(w), pool, ctx)?;
+        let opts = SolveOpts { tol: 1e-10, maxiter: inner_maxiter, want_coefs: false };
+        if unless_stuck(abs.residualize(&mut block, r, &opts, None, pool, ctx))?.is_none() {
+            return Ok(None);
+        }
+    }
+    let xcols: Vec<usize> = (1..r).collect();
+    let b = wls::qr_coefs(&block, r, 0, &xcols, Some(w), pool);
+    Ok(Some(block.chunks_exact(r).zip(z).map(|(row, z)| row[0] - b.iter().zip(&row[1..]).map(|(b, x)| b * x).sum::<f64>() - z).collect()))
+}
+
+/// Outcome of [`rule_out`].
+pub(crate) enum RuledOut {
+    /// No observation is separated (and the regressors have full rank, if that was asked).
+    Yes,
+    /// The collinearity check must run first.
+    NeedCollinear,
+    /// Not settled: the fit has to tell.
+    Undecided,
+}
+
+/// Tries to prove before the fit that no observation is separated ([`try_combinatorial_no_sep_cert`]);
+/// with `x_sumsq_defer`, also that no regressor is collinear.
+pub(crate) fn rule_out(abs: &mut dyn Absorber, d: &GlmData, x_sumsq_defer: Option<&[f64]>, pool: &Pool, ctx: &Ctx) -> Result<RuledOut, RfError> {
+    if let Some(fe) = abs.as_fe_solver_mut().filter(|fe| fe.can_rule_out_separation(d.k)) {
+        if d.tw.is_none() && try_combinatorial_no_sep_cert(fe.structure(), &d.y, &d.x, d.k, x_sumsq_defer, pool, ctx)? {
+            if fe.weights().is_some() {
+                abs.set_weights(None, pool, ctx)?;
+            }
+            return Ok(RuledOut::Yes);
+        }
+    }
+    Ok(if x_sumsq_defer.is_some() { RuledOut::NeedCollinear } else { RuledOut::Undecided })
 }
 
 /// Minimum squared diagonal pivot of `D^{-1/2} G D^{-1/2}` via Cholesky (`0.0` if non-SPD or non-finite),
@@ -317,7 +1071,7 @@ fn schur_complement_bb(m: &[f64], dim_y: usize, k: usize) -> Option<Vec<f64>> {
 ///    satisfies `min_i L_lb[i,i]^2 / xs[i] > 2e-5` (>= 20x above `ols::collinear_tol` and
 ///    >= 2e7x above `INVSYM_TOL`), guaranteeing zero absorbed/collinear regressors.
 ///
-/// Whenever any guard or check is uncertain, returns `false` so the caller runs standard ReLU.
+/// Whenever any guard or check is uncertain, returns `false` so that the fit itself has to tell.
 /// Completely thread-count invariant (all parallel reductions use fixed partitions / fixed slices).
 #[inline(always)]
 fn find_w(mut a: usize, dim: usize, parent: &mut [i32], phi: &mut [f64], path_buf: &mut Vec<usize>) -> usize {
@@ -2682,929 +3436,9 @@ fn try_combinatorial_no_sep_cert(
     Ok(true)
 }
 
-/// Runs the ReLU check on the current sample. When `restore_weights` is true, the absorber
-/// weights are restored to `d.tw` before returning.
-#[cfg(test)]
-pub(crate) fn relu(abs: &mut dyn Absorber, d: &GlmData, inner_maxiter: usize, restore_weights: bool, pool: &Pool, ctx: &Ctx) -> Result<ReluOut, RfError> {
-    match relu_with_collinear_cert(abs, d, inner_maxiter, restore_weights, None, pool, ctx)? {
-        ReluOutcome::Done(out) => Ok(out),
-        ReluOutcome::NeedCollinear => unreachable!("NeedCollinear without x_sumsq_defer"),
-    }
-}
-
-/// Variant of [`relu`] that can defer initial collinearity checking when `x_sumsq_defer` is
-/// supplied (`Some(x_sumsq)`), certifying full rank from the ReLU Iter-1 Gram via
-/// [`loewner_full_rank`] or returning [`ReluOutcome::NeedCollinear`] if uncertain.
-pub(crate) fn relu_with_collinear_cert(
-    abs: &mut dyn Absorber,
-    d: &GlmData,
-    inner_maxiter: usize,
-    restore_weights: bool,
-    x_sumsq_defer: Option<&[f64]>,
-    pool: &Pool,
-    ctx: &Ctx,
-) -> Result<ReluOutcome, RfError> {
-    let n = d.n;
-    let k = d.k;
-    let r = 1 + k;
-    // Van Loan's rule of thumb (solve_lse: M = ceil(epsilon(1)^(-1/2))).
-    let big_m = EPS1.powf(-0.5).ceil();
-    let regtol = (RELU_TOL * RELU_TOL).max(1e-13);
-
-    let mut fused_state: Option<(Vec<bool>, PooledF64, usize, Vec<f64>, Vec<f64>, usize)> = None;
-    let can_fuse = abs.as_fe_solver_mut().is_some_and(|fe| fe.can_fuse_relu_iter1(k));
-    if x_sumsq_defer.is_some() && !can_fuse {
-        return Ok(ReluOutcome::NeedCollinear);
-    }
-    if can_fuse {
-        let fe = abs.as_fe_solver_mut().expect("checked");
-        if d.tw.is_none() && try_combinatorial_no_sep_cert(fe.structure(), &d.y, &d.x, k, x_sumsq_defer, pool, ctx)? {
-            if restore_weights && fe.weights().is_some() {
-                abs.set_weights(None, pool, ctx)?;
-            }
-            return Ok(ReluOutcome::Done(ReluOut { separated: None, complete: true, certificate: Vec::new(), iterations: 1 }));
-        }
-        let Some((prev_w, init)) = fe.set_relu_weights_and_rhs(&d.y, &d.x, k, big_m, pool, ctx)? else {
-            if x_sumsq_defer.is_some() {
-                return Ok(ReluOutcome::NeedCollinear);
-            }
-            return Ok(ReluOutcome::Done(ReluOut { separated: None, complete: true, certificate: Vec::new(), iterations: 0 }));
-        };
-        if let Some(prev) = prev_w {
-            par::recycle_f64(prev);
-        }
-        let num_boundary = init.num_boundary;
-        let col_abs = init.col_abs;
-        let ratio = if k == 0 {
-            1.0
-        } else {
-            let max_pos = col_abs[..k].iter().copied().fold(0.0, f64::max);
-            let max_bnd = col_abs[k..].iter().copied().fold(0.0, f64::max);
-            let ratio = max_pos / max_bnd;
-            if ratio.is_finite() { ratio.max(1.0) } else { 1.0 }
-        };
-        let epsilon = ((num_boundary as f64) / big_m * ratio * ratio).max(1e-8);
-        let delta = epsilon + RELU_TOL;
-        let (info, x_fe) = match fe.solve_rhs_only(&init.rhs, r, &SolveOpts { tol: regtol, maxiter: inner_maxiter, want_coefs: false }, pool, ctx) {
-            Ok(v) => v,
-            Err(e) => {
-                par::recycle_f64(init.rhs.rhs);
-                par::recycle_f64(init.rhs.b1);
-                return Err(e);
-            }
-        };
-        let gram = fe.schur_gram_from_rhs(&init.gram_raw, &init.rhs, &x_fe, r, pool);
-        if let Some(x_sumsq) = x_sumsq_defer {
-            if !loewner_full_rank(&gram, r, k, big_m, x_sumsq, 0.06) {
-                par::recycle_f64(init.rhs.rhs);
-                par::recycle_f64(init.rhs.b1);
-                par::recycle_f64(x_fe);
-                if restore_weights {
-                    abs.set_weights(d.tw.as_deref(), pool, ctx)?;
-                }
-                return Ok(ReluOutcome::NeedCollinear);
-            }
-        }
-        let diag_ok = k == 0 || (0..k).all(|j| gram[(1 + j) * r + (1 + j)] > 1e-6 * init.gram_raw[(1 + j) * r + (1 + j)]);
-        let b_opt = if k == 0 {
-            Some(Vec::new())
-        } else if diag_ok {
-            solve_chol_gram(&gram, k)
-        } else {
-            None
-        };
-        let mut fast_done = false;
-        if let Some(ref b) = b_opt {
-            let (all_nonneg, num_sep_pos, _mr, _ns, near_tol) =
-                fe.eval_relu_iter1_readonly(&d.y, &d.x, k, b, &x_fe, &init.rhs.b1, delta, RELU_ZERO_TOL, pool);
-            if !near_tol && all_nonneg && num_sep_pos == 0 {
-                fast_done = true;
-            }
-        }
-        if fast_done {
-            par::recycle_f64(init.rhs.rhs);
-            par::recycle_f64(init.rhs.b1);
-            par::recycle_f64(x_fe);
-            if restore_weights {
-                abs.set_weights(d.tw.as_deref(), pool, ctx)?;
-            }
-            return Ok(ReluOutcome::Done(ReluOut { separated: None, complete: true, certificate: Vec::new(), iterations: 1 }));
-        }
-
-        // Fallback when Iter 1 finds separation or needs Iter 2+: materialize `boundary` and
-        // residualized `block` using `x_fe` and `init.rhs.b1` without re-solving PCG.
-        let mut boundary_uninit = par::alloc_uninit::<bool>(n)?;
-        let mut block_u = match par::take_f64_uninit(n * r) {
-            Ok(v) => v,
-            Err(e) => {
-                par::recycle_f64(init.rhs.rhs);
-                par::recycle_f64(init.rhs.b1);
-                par::recycle_f64(x_fe);
-                return Err(e);
-            }
-        };
-        let mat_chunk = |(yc, xc, (bc_out, block_c)): (&[f64], &[f64], (&mut [std::mem::MaybeUninit<bool>], &mut [std::mem::MaybeUninit<f64>]))| {
-            for (i, &yi) in yc.iter().enumerate() {
-                let bd = yi == 0.0;
-                bc_out[i].write(bd);
-                let row = &mut block_c[i * r..(i + 1) * r];
-                row[0].write(if bd { 1.0 } else { 0.0 });
-                if k > 0 {
-                    let xr = &xc[i * k..(i + 1) * k];
-                    for j in 0..k {
-                        row[1 + j].write(xr[j]);
-                    }
-                }
-            }
-        };
-        if n <= CHUNK || pool.threads() <= 1 {
-            if k == 0 {
-                d.y.chunks(CHUNK)
-                    .zip(boundary_uninit.chunks_mut(CHUNK).zip(block_u.chunks_mut(CHUNK * r)))
-                    .for_each(|(yc, outs)| mat_chunk((yc, &[], outs)));
-            } else {
-                d.y.chunks(CHUNK)
-                    .zip(d.x.chunks(CHUNK * k))
-                    .zip(boundary_uninit.chunks_mut(CHUNK).zip(block_u.chunks_mut(CHUNK * r)))
-                    .for_each(|((yc, xc), outs)| mat_chunk((yc, xc, outs)));
-            }
-        } else if k == 0 {
-            pool.install(|| {
-                d.y.par_chunks(CHUNK)
-                    .zip(boundary_uninit.par_chunks_mut(CHUNK).zip(block_u.par_chunks_mut(CHUNK * r)))
-                    .for_each(|(yc, outs)| mat_chunk((yc, &[], outs)));
-            });
-        } else {
-            pool.install(|| {
-                d.y.par_chunks(CHUNK)
-                    .zip(d.x.par_chunks(CHUNK * k))
-                    .zip(boundary_uninit.par_chunks_mut(CHUNK).zip(block_u.par_chunks_mut(CHUNK * r)))
-                    .for_each(|((yc, xc), outs)| mat_chunk((yc, xc, outs)));
-            });
-        }
-        // SAFETY: every slot of `boundary_uninit` and `block_u` was written above.
-        let boundary = unsafe { par::assume_init(boundary_uninit) };
-        let mut block = unsafe { PooledF64::from_written(block_u) };
-        fe.residualize_rows_from_x_fe(&mut block, r, &x_fe, &init.rhs.b1, pool);
-        let b = match b_opt {
-            Some(bv) => bv,
-            None => {
-                let xcols: Vec<usize> = (1..r).collect();
-                let w_ref = fe.weights();
-                wls::qr_coefs(&block, r, 0, &xcols, w_ref, pool)
-            }
-        };
-        par::recycle_f64(init.rhs.rhs);
-        par::recycle_f64(init.rhs.b1);
-        par::recycle_f64(x_fe);
-        fused_state = Some((boundary, block, num_boundary, col_abs, b, info.iterations));
-    }
-
-    let (boundary, mut block, num_boundary, col_abs, w_hold, owned_w, mut fused_iter1) =
-        if let Some((boundary, block, num_boundary, col_abs, b, iters1)) = fused_state {
-            (boundary, block, num_boundary, col_abs, PooledF64(Vec::new()), true, Some((b, iters1)))
-        } else {
-            let mut boundary_uninit = par::alloc_uninit::<bool>(n)?;
-            let mut w_uninit = PooledF64::take_uninit(n)?;
-            let mut block_u = par::take_f64_uninit(n * r)?;
-
-            let init_chunk = |(yc, xc, (bc_out, (wc_out, block_c))): (
-                &[f64],
-                &[f64],
-                (&mut [std::mem::MaybeUninit<bool>], (&mut [std::mem::MaybeUninit<f64>], &mut [std::mem::MaybeUninit<f64>])),
-            )| -> (usize, Vec<f64>) {
-                let mut nb_loc = 0usize;
-                let mut col_abs = vec![0.0f64; 2 * k];
-                let (pos_acc, bnd_acc) = col_abs.split_at_mut(k);
-                for (i, &yi) in yc.iter().enumerate() {
-                    let bd = yi == 0.0;
-                    bc_out[i].write(bd);
-                    wc_out[i].write(if bd { 1.0 } else { big_m });
-                    let row = &mut block_c[i * r..(i + 1) * r];
-                    row[0].write(if bd { 1.0 } else { 0.0 });
-                    if bd {
-                        nb_loc += 1;
-                    }
-                    if k > 0 {
-                        let dst_abs = if bd { &mut *bnd_acc } else { &mut *pos_acc };
-                        let xr = &xc[i * k..(i + 1) * k];
-                        for j in 0..k {
-                            let xv = xr[j];
-                            row[1 + j].write(xv);
-                            dst_abs[j] += xv.abs();
-                        }
-                    }
-                }
-                (nb_loc, col_abs)
-            };
-
-            let init_parts: Vec<(usize, Vec<f64>)> = if n <= CHUNK || pool.threads() <= 1 {
-                if k == 0 {
-                    d.y.chunks(CHUNK)
-                        .zip(boundary_uninit.chunks_mut(CHUNK).zip(w_uninit.chunks_mut(CHUNK).zip(block_u.chunks_mut(CHUNK * r))))
-                        .map(|(yc, outs)| init_chunk((yc, &[], outs)))
-                        .collect()
-                } else {
-                    d.y.chunks(CHUNK)
-                        .zip(d.x.chunks(CHUNK * k))
-                        .zip(boundary_uninit.chunks_mut(CHUNK).zip(w_uninit.chunks_mut(CHUNK).zip(block_u.chunks_mut(CHUNK * r))))
-                        .map(|((yc, xc), outs)| init_chunk((yc, xc, outs)))
-                        .collect()
-                }
-            } else if k == 0 {
-                pool.install(|| {
-                    d.y.par_chunks(CHUNK)
-                        .zip(boundary_uninit.par_chunks_mut(CHUNK).zip(w_uninit.par_chunks_mut(CHUNK).zip(block_u.par_chunks_mut(CHUNK * r))))
-                        .map(|(yc, outs)| init_chunk((yc, &[], outs)))
-                        .collect()
-                })
-            } else {
-                pool.install(|| {
-                    d.y.par_chunks(CHUNK)
-                        .zip(d.x.par_chunks(CHUNK * k))
-                        .zip(boundary_uninit.par_chunks_mut(CHUNK).zip(w_uninit.par_chunks_mut(CHUNK).zip(block_u.par_chunks_mut(CHUNK * r))))
-                        .map(|((yc, xc), outs)| init_chunk((yc, xc, outs)))
-                        .collect()
-                })
-            };
-
-            // SAFETY: every slot of `boundary_uninit`, `w_uninit`, and `block_u` was written above.
-            let boundary = unsafe { par::assume_init(boundary_uninit) };
-            let w_vec = unsafe { par::assume_init(w_uninit) };
-            let block = unsafe { PooledF64::from_written(block_u) };
-
-            let mut num_boundary = 0usize;
-            let mut col_abs = vec![0.0f64; 2 * k];
-            for (nb_loc, ca) in init_parts {
-                num_boundary += nb_loc;
-                for (a, v) in col_abs.iter_mut().zip(ca) {
-                    *a += v;
-                }
-            }
-            if num_boundary == 0 {
-                par::recycle_f64(w_vec);
-                if x_sumsq_defer.is_some() {
-                    return Ok(ReluOutcome::NeedCollinear);
-                }
-                return Ok(ReluOutcome::Done(ReluOut { separated: None, complete: true, certificate: Vec::new(), iterations: 0 }));
-            }
-
-            let mut w_hold = PooledF64(Vec::new());
-            let owned_w = if let Some(fe) = abs.as_fe_solver_mut() {
-                if let Some(prev) = fe.set_weights_owned(w_vec, pool, ctx)? {
-                    par::recycle_f64(prev);
-                }
-                true
-            } else {
-                let w = PooledF64(w_vec);
-                abs.set_weights(Some(&w), pool, ctx)?;
-                w_hold = w;
-                false
-            };
-            (boundary, block, num_boundary, col_abs, w_hold, owned_w, None)
-        };
-
-    let ratio = if k == 0 {
-        1.0
-    } else {
-        let max_pos = col_abs[..k].iter().copied().fold(0.0, f64::max);
-        let max_bnd = col_abs[k..].iter().copied().fold(0.0, f64::max);
-        let ratio = max_pos / max_bnd;
-        // Mata max() ignores missing values (0/0 and x/0 are missing in Mata).
-        if ratio.is_finite() { ratio.max(1.0) } else { 1.0 }
-    };
-
-    let xcols: Vec<usize> = (1..r).collect();
-    let mut warm: Option<FeCoefs> = None;
-    let mut u: Option<PooledF64> = None;
-    let mut xbd: Option<PooledF64> = None;
-    let mut resid: Option<PooledF64> = None;
-    let nchunks = n.div_ceil(CHUNK);
-    let mut uu_chunks = vec![0.0f64; nchunks];
-    let mut chunk_stats = vec![(true, 0usize, f64::INFINITY, 0.0f64); nchunks];
-    let mut total_iter = 0usize;
-    let mut num_sep = 0usize;
-    let mut found = false;
-    let mut iter = 0usize;
-    // Sum of the negative boundary predictions per iteration (progress past RELU_MAXITER).
-    let mut negsum_hist: Vec<f64> = Vec::new();
-    loop {
-        iter += 1;
-        ctx.check()?;
-        let (uu, info_iters, b) = if let Some((b_ready, iters1)) = fused_iter1.take() {
-            (num_boundary as f64, iters1, b_ready)
-        } else {
-            let uu: f64 = if iter == 1 {
-                num_boundary as f64
-            } else {
-                let u_ref = u.as_ref().expect("u initialized for iter >= 2");
-                let fill_chunk = |(ci, ((bc, uc), uuc)): (usize, ((&mut [f64], &[f64]), &mut f64))| {
-                    let mut sum_u = 0.0;
-                    if k == 0 {
-                        for (row, &ui) in bc.iter_mut().zip(uc) {
-                            *row = ui;
-                            sum_u += ui * ui;
-                        }
-                    } else {
-                        let xc = &d.x[ci * CHUNK * k..];
-                        for (i, row) in bc.chunks_exact_mut(r).enumerate() {
-                            let ui = uc[i];
-                            row[0] = ui;
-                            sum_u += ui * ui;
-                            row[1..].copy_from_slice(&xc[i * k..(i + 1) * k]);
-                        }
-                    }
-                    *uuc = sum_u;
-                };
-                if n <= CHUNK || pool.threads() <= 1 {
-                    block.chunks_mut(CHUNK * r).zip(u_ref.chunks(CHUNK)).zip(&mut uu_chunks).enumerate().for_each(fill_chunk);
-                } else {
-                    pool.install(|| {
-                        block
-                            .par_chunks_mut(CHUNK * r)
-                            .zip(u_ref.par_chunks(CHUNK))
-                            .zip(uu_chunks.par_iter_mut())
-                            .enumerate()
-                            .for_each(fill_chunk)
-                    });
-                }
-                uu_chunks.iter().sum()
-            };
-            let opts = SolveOpts { tol: regtol, maxiter: inner_maxiter, want_coefs: iter > 1 };
-            let (info, b) = if k > 0 && k <= 32 && owned_w {
-                let (info, gram) = abs
-                    .as_fe_solver_mut()
-                    .expect("owned_w implies FeSolver")
-                    .residualize_with_own_weights_gram(&mut block, r, &opts, warm.as_ref(), pool, ctx)?;
-                let b = if let Some(b) = solve_chol_gram(&gram, k) {
-                    b
-                } else {
-                    let w_ref = abs.as_fe_solver_mut().and_then(|fe| fe.weights()).expect("fe owns weights");
-                    wls::qr_coefs(&block, r, 0, &xcols, Some(w_ref), pool)
-                };
-                (info, b)
-            } else {
-                let info = abs.residualize(&mut block, r, &opts, warm.as_ref(), pool, ctx)?;
-                let b = {
-                    let w_ref = if owned_w {
-                        abs.as_fe_solver_mut().and_then(|fe| fe.weights()).expect("fe owns weights")
-                    } else {
-                        &w_hold
-                    };
-                    wls::qr_coefs(&block, r, 0, &xcols, Some(w_ref), pool)
-                };
-                (info, b)
-            };
-            warm = info.coefs;
-            (uu, info.iterations, b)
-        };
-        total_iter += info_iters;
-
-        // solve_lse's implied tolerance (maxiter = 0 refinements).
-        let epsilon = (uu / big_m * ratio * ratio).max(1e-8);
-        let delta = epsilon + RELU_TOL;
-        if iter == 1 {
-            let eval_ro = |(bc, bdc): (&[f64], &[bool])| -> (bool, usize, f64, f64) {
-                let mut an = true;
-                let mut nsp = 0usize;
-                let mut mr = f64::INFINITY;
-                let mut ns = 0.0f64;
-                for i in 0..bdc.len() {
-                    let row = &bc[i * r..(i + 1) * r];
-                    let mut ri = row[0];
-                    for (bi, &xi) in b.iter().zip(&row[1..]) {
-                        ri -= bi * xi;
-                    }
-                    let bd = bdc[i];
-                    let ui = if bd { 1.0 } else { 0.0 };
-                    let mut x_i = ui - ri;
-                    if !bd || (-0.1 * delta <= x_i && x_i <= delta) {
-                        x_i = 0.0;
-                    }
-                    if bd {
-                        if !(x_i >= 0.0) {
-                            an = false;
-                            ns += -x_i;
-                        } else if x_i > 0.0 {
-                            nsp += 1;
-                        }
-                    }
-                    if ri.abs() <= RELU_ZERO_TOL {
-                        ri = 0.0;
-                    }
-                    if bd {
-                        mr = mr.min(ri);
-                    }
-                }
-                (an, nsp, mr, ns)
-            };
-            let parts: Vec<(bool, usize, f64, f64)> = if n <= CHUNK || pool.threads() <= 1 {
-                block.chunks(CHUNK * r).zip(boundary.chunks(CHUNK)).map(eval_ro).collect()
-            } else {
-                pool.install(|| block.par_chunks(CHUNK * r).zip(boundary.par_chunks(CHUNK)).map(eval_ro).collect())
-            };
-            let mut all_nonneg = true;
-            let mut num_sep_pos = 0usize;
-            let mut min_resid = f64::INFINITY;
-            let mut negsum = 0.0f64;
-            for (an, nsp, mr, ns) in parts {
-                all_nonneg &= an;
-                num_sep_pos += nsp;
-                min_resid = min_resid.min(mr);
-                negsum += ns;
-            }
-            if all_nonneg && num_sep_pos == 0 {
-                num_sep = 0;
-                found = true;
-                break;
-            }
-            let mut u_vec = PooledF64::take_uninit(n)?;
-            let mut xbd_vec = PooledF64::take_uninit(n)?;
-            let mut resid_vec = PooledF64::take_uninit(n)?;
-            let fill_eval = |((bc, bdc), (uc, (xc, rc))): (
-                (&[f64], &[bool]),
-                (&mut [std::mem::MaybeUninit<f64>], (&mut [std::mem::MaybeUninit<f64>], &mut [std::mem::MaybeUninit<f64>])),
-            )| {
-                for i in 0..bdc.len() {
-                    let row = &bc[i * r..(i + 1) * r];
-                    let mut ri = row[0];
-                    for (bi, &xi) in b.iter().zip(&row[1..]) {
-                        ri -= bi * xi;
-                    }
-                    let bd = bdc[i];
-                    let ui = if bd { 1.0 } else { 0.0 };
-                    let mut x_i = ui - ri;
-                    if !bd || (-0.1 * delta <= x_i && x_i <= delta) {
-                        x_i = 0.0;
-                    }
-                    if ri.abs() <= RELU_ZERO_TOL {
-                        ri = 0.0;
-                    }
-                    uc[i].write(ui);
-                    xc[i].write(x_i);
-                    rc[i].write(ri);
-                }
-            };
-            if n <= CHUNK || pool.threads() <= 1 {
-                block
-                    .chunks(CHUNK * r)
-                    .zip(boundary.chunks(CHUNK))
-                    .zip(u_vec.chunks_mut(CHUNK).zip(xbd_vec.chunks_mut(CHUNK).zip(resid_vec.chunks_mut(CHUNK))))
-                    .for_each(fill_eval);
-            } else {
-                pool.install(|| {
-                    block
-                        .par_chunks(CHUNK * r)
-                        .zip(boundary.par_chunks(CHUNK))
-                        .zip(u_vec.par_chunks_mut(CHUNK).zip(xbd_vec.par_chunks_mut(CHUNK).zip(resid_vec.par_chunks_mut(CHUNK))))
-                        .for_each(fill_eval)
-                });
-            }
-            // SAFETY: every slot of `u_vec`, `xbd_vec`, `resid_vec` was initialized above.
-            u = Some(unsafe { PooledF64::from_written(u_vec) });
-            xbd = Some(unsafe { PooledF64::from_written(xbd_vec) });
-            resid = Some(unsafe { PooledF64::from_written(resid_vec) });
-            if all_nonneg {
-                num_sep = num_sep_pos;
-                found = true;
-                break;
-            }
-            let xbd_ref = xbd.as_deref_mut().expect("xbd");
-            let resid_ref = resid.as_deref().expect("resid");
-            if min_resid >= 0.0 {
-                if n <= CHUNK || pool.threads() <= 1 {
-                    for ((xc, bdc), rc) in xbd_ref.chunks_mut(CHUNK).zip(boundary.chunks(CHUNK)).zip(resid_ref.chunks(CHUNK)) {
-                        for i in 0..xc.len() {
-                            if bdc[i] && rc[i] > delta {
-                                xc[i] = 0.0;
-                            }
-                        }
-                    }
-                } else {
-                    pool.install(|| {
-                        xbd_ref.par_chunks_mut(CHUNK).zip(boundary.par_chunks(CHUNK)).zip(resid_ref.par_chunks(CHUNK)).for_each(|((xc, bdc), rc)| {
-                            for i in 0..xc.len() {
-                                if bdc[i] && rc[i] > delta {
-                                    xc[i] = 0.0;
-                                }
-                            }
-                        })
-                    });
-                }
-                num_sep = par::map_chunks(pool, n, CHUNK, |_, range| {
-                    range.filter(|&i| boundary[i] && xbd_ref[i] > 0.0).count()
-                })
-                .into_iter()
-                .sum();
-                ctx.log(&format!(
-                    "{{txt}} $$ Stopping (no negative residuals); separation found in {{res}}{num_sep}{{txt}} observations ({iter} iterations and {total_iter} subiterations)"
-                ));
-                found = true;
-                break;
-            }
-            negsum_hist.push(negsum);
-            if iter >= RELU_MAXITER && (stalled(&negsum_hist) || iter >= RELU_HARD_MAXITER) {
-                ctx.log(&format!("{{err}}(ReLU separation check: no convergence in {iter} iterations; separated observations may remain in the sample)"));
-                break;
-            }
-            let u_ref = u.as_deref_mut().expect("u");
-            if n <= CHUNK || pool.threads() <= 1 {
-                for ((uc, bdc), xc) in u_ref.chunks_mut(CHUNK).zip(boundary.chunks(CHUNK)).zip(xbd_ref.chunks(CHUNK)) {
-                    for i in 0..uc.len() {
-                        if bdc[i] {
-                            uc[i] = xc[i].max(0.0);
-                        }
-                    }
-                }
-            } else {
-                pool.install(|| {
-                    u_ref.par_chunks_mut(CHUNK).zip(boundary.par_chunks(CHUNK)).zip(xbd_ref.par_chunks(CHUNK)).for_each(|((uc, bdc), xc)| {
-                        for i in 0..uc.len() {
-                            if bdc[i] {
-                                uc[i] = xc[i].max(0.0);
-                            }
-                        }
-                    })
-                });
-            }
-            continue;
-        }
-
-        let u_ref = u.as_deref_mut().expect("u initialized for iter >= 2");
-        let xbd_ref = xbd.as_deref_mut().expect("xbd initialized for iter >= 2");
-        let resid_ref = resid.as_deref_mut().expect("resid initialized for iter >= 2");
-        let eval_chunk = |(((bc, uc), (bdc, xc)), (rc, st_out)): (
-            ((&[f64], &[f64]), (&[bool], &mut [f64])),
-            (&mut [f64], &mut (bool, usize, f64, f64)),
-        )| {
-            let mut an = true;
-            let mut nsp = 0usize;
-            let mut mr = f64::INFINITY;
-            let mut ns = 0.0f64;
-            for i in 0..uc.len() {
-                let row = &bc[i * r..(i + 1) * r];
-                let mut ri = row[0];
-                for (bi, &xi) in b.iter().zip(&row[1..]) {
-                    ri -= bi * xi;
-                }
-                let bd = bdc[i];
-                let mut x_i = uc[i] - ri;
-                if !bd || (-0.1 * delta <= x_i && x_i <= delta) {
-                    x_i = 0.0;
-                }
-                xc[i] = x_i;
-                if bd {
-                    if !(x_i >= 0.0) {
-                        an = false;
-                        ns += -x_i;
-                    } else if x_i > 0.0 {
-                        nsp += 1;
-                    }
-                }
-                if ri.abs() <= RELU_ZERO_TOL {
-                    ri = 0.0;
-                }
-                rc[i] = ri;
-                if bd {
-                    mr = mr.min(ri);
-                }
-            }
-            *st_out = (an, nsp, mr, ns);
-        };
-        if n <= CHUNK || pool.threads() <= 1 {
-            block
-                .chunks(CHUNK * r)
-                .zip(u_ref.chunks(CHUNK))
-                .zip(boundary.chunks(CHUNK).zip(xbd_ref.chunks_mut(CHUNK)))
-                .zip(resid_ref.chunks_mut(CHUNK).zip(chunk_stats.iter_mut()))
-                .for_each(eval_chunk);
-        } else {
-            pool.install(|| {
-                block
-                    .par_chunks(CHUNK * r)
-                    .zip(u_ref.par_chunks(CHUNK))
-                    .zip(boundary.par_chunks(CHUNK).zip(xbd_ref.par_chunks_mut(CHUNK)))
-                    .zip(resid_ref.par_chunks_mut(CHUNK).zip(chunk_stats.par_iter_mut()))
-                    .for_each(eval_chunk)
-            });
-        }
-        let mut all_nonneg = true;
-        let mut num_sep_pos = 0usize;
-        let mut min_resid = f64::INFINITY;
-        let mut negsum = 0.0f64;
-        for &(an, nsp, mr, ns) in &chunk_stats {
-            all_nonneg &= an;
-            num_sep_pos += nsp;
-            min_resid = min_resid.min(mr);
-            negsum += ns;
-        }
-        // Separation found when the prediction is non-negative on the boundary sample.
-        if all_nonneg {
-            num_sep = num_sep_pos;
-            found = true;
-            break;
-        }
-        // ... or when no boundary residual is negative (normal equations: z'e = 0 with z >= 0).
-        if min_resid >= 0.0 {
-            if n <= CHUNK || pool.threads() <= 1 {
-                for ((xc, bdc), rc) in xbd_ref.chunks_mut(CHUNK).zip(boundary.chunks(CHUNK)).zip(resid_ref.chunks(CHUNK)) {
-                    for i in 0..xc.len() {
-                        if bdc[i] && rc[i] > delta {
-                            xc[i] = 0.0;
-                        }
-                    }
-                }
-            } else {
-                pool.install(|| {
-                    xbd_ref.par_chunks_mut(CHUNK).zip(boundary.par_chunks(CHUNK)).zip(resid_ref.par_chunks(CHUNK)).for_each(|((xc, bdc), rc)| {
-                        for i in 0..xc.len() {
-                            if bdc[i] && rc[i] > delta {
-                                xc[i] = 0.0;
-                            }
-                        }
-                    })
-                });
-            }
-            num_sep = par::map_chunks(pool, n, CHUNK, |_, range| {
-                range.filter(|&i| boundary[i] && xbd_ref[i] > 0.0).count()
-            })
-            .into_iter()
-            .sum();
-            ctx.log(&format!(
-                "{{txt}} $$ Stopping (no negative residuals); separation found in {{res}}{num_sep}{{txt}} observations ({iter} iterations and {total_iter} subiterations)"
-            ));
-            found = true;
-            break;
-        }
-        negsum_hist.push(negsum);
-        if iter >= RELU_MAXITER && (stalled(&negsum_hist) || iter >= RELU_HARD_MAXITER) {
-            ctx.log(&format!("{{err}}(ReLU separation check: no convergence in {iter} iterations; separated observations may remain in the sample)"));
-            break;
-        }
-        // ReLU update of the working variable on the boundary sample.
-        if n <= CHUNK || pool.threads() <= 1 {
-            for ((uc, bdc), xc) in u_ref.chunks_mut(CHUNK).zip(boundary.chunks(CHUNK)).zip(xbd_ref.chunks(CHUNK)) {
-                for i in 0..uc.len() {
-                    if bdc[i] {
-                        uc[i] = xc[i].max(0.0);
-                    }
-                }
-            }
-        } else {
-            pool.install(|| {
-                u_ref.par_chunks_mut(CHUNK).zip(boundary.par_chunks(CHUNK)).zip(xbd_ref.par_chunks(CHUNK)).for_each(|((uc, bdc), xc)| {
-                    for i in 0..uc.len() {
-                        if bdc[i] {
-                            uc[i] = xc[i].max(0.0);
-                        }
-                    }
-                })
-            });
-        }
-    }
-    drop(w_hold);
-    drop(u);
-    drop(block);
-    drop(resid);
-    if restore_weights {
-        abs.set_weights(d.tw.as_deref(), pool, ctx)?;
-    }
-    if !found || num_sep == 0 {
-        return Ok(ReluOutcome::Done(ReluOut { separated: None, complete: found, certificate: Vec::new(), iterations: iter }));
-    }
-    let xbd_ref = xbd.as_deref().expect("xbd initialized when num_sep > 0");
-    ctx.log(&format!("{{txt}}(ReLU method dropped {num_sep} separated observation{} in {iter} iterations)", if num_sep > 1 { "s" } else { "" }));
-    let mut sep_u = par::alloc_uninit::<bool>(n)?;
-    let mut cert_u = par::alloc_uninit::<f64>(n)?;
-    if n <= CHUNK || pool.threads() <= 1 {
-        for (((so, co), &bd), &xv) in sep_u.iter_mut().zip(cert_u.iter_mut()).zip(&boundary).zip(xbd_ref) {
-            let keep = bd && xv > 0.0;
-            so.write(keep);
-            co.write(if keep { xv } else { 0.0 });
-        }
-    } else {
-        pool.install(|| {
-            sep_u
-                .par_chunks_mut(CHUNK)
-                .zip(cert_u.par_chunks_mut(CHUNK))
-                .zip(boundary.par_chunks(CHUNK))
-                .zip(xbd_ref.par_chunks(CHUNK))
-                .for_each(|(((sc, cc), bdc), xc)| {
-                    for (((so, co), &bd), &xv) in sc.iter_mut().zip(cc.iter_mut()).zip(bdc).zip(xc) {
-                        let keep = bd && xv > 0.0;
-                        so.write(keep);
-                        co.write(if keep { xv } else { 0.0 });
-                    }
-                })
-        });
-    }
-    // SAFETY: every slot of `sep_u` and `cert_u` was written above.
-    let separated = unsafe { par::assume_init(sep_u) };
-    let certificate = unsafe { par::assume_init(cert_u) };
-    Ok(ReluOutcome::Done(ReluOut { separated: Some(separated), complete: true, certificate, iterations: iter }))
-}
-
-/// Solves symmetric normal equations `G_xx b = g_xy` extracted from an `r x r` Gram matrix
-/// (`r = 1 + k`, column 0 is response `y`). Returns `None` if `k > 32` or Cholesky is ill-conditioned.
-fn solve_chol_gram(gram: &[f64], k: usize) -> Option<Vec<f64>> {
-    if k == 0 || k > 32 {
-        return None;
-    }
-    let r = 1 + k;
-    if k == 1 {
-        let d = gram[r + 1];
-        if d > 1e-30 && d.is_finite() {
-            let b0 = gram[1] / d;
-            if b0.is_finite() {
-                return Some(vec![b0]);
-            }
-        }
-        return None;
-    }
-    let mut l = [0.0f64; 32 * 32];
-    let mut max_diag = 0.0f64;
-    let mut min_l_diag = f64::INFINITY;
-    for i in 0..k {
-        let d_raw = gram[(1 + i) * r + (1 + i)];
-        if !d_raw.is_finite() {
-            return None;
-        }
-        max_diag = max_diag.max(d_raw);
-        for j in 0..i {
-            let mut s = gram[(1 + i) * r + (1 + j)];
-            for t in 0..j {
-                s -= l[i * 32 + t] * l[j * 32 + t];
-            }
-            l[i * 32 + j] = s / l[j * 32 + j];
-        }
-        let mut d = d_raw;
-        for t in 0..i {
-            let lij = l[i * 32 + t];
-            d -= lij * lij;
-        }
-        if !(d > 0.0) || !d.is_finite() {
-            return None;
-        }
-        let lii = d.sqrt();
-        l[i * 32 + i] = lii;
-        min_l_diag = min_l_diag.min(lii);
-    }
-    if !(max_diag > 0.0) || min_l_diag * min_l_diag < 1e-8 * max_diag {
-        return None;
-    }
-    let mut y = [0.0f64; 32];
-    for i in 0..k {
-        let mut s = gram[(1 + i) * r];
-        for j in 0..i {
-            s -= l[i * 32 + j] * y[j];
-        }
-        y[i] = s / l[i * 32 + i];
-    }
-    let mut b = vec![0.0f64; k];
-    for i in (0..k).rev() {
-        let mut s = y[i];
-        for j in (i + 1)..k {
-            s -= l[j * 32 + i] * b[j];
-        }
-        let bi = s / l[i * 32 + i];
-        if !bi.is_finite() {
-            return None;
-        }
-        b[i] = bi;
-    }
-    Some(b)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stall_rule_follows_linear_convergence() {
-        // Contraction 0.94 per iteration (the field panel): progressing.
-        let h: Vec<f64> = (0..40).map(|i| 0.94f64.powi(i)).collect();
-        assert!(!stalled(&h));
-        // Too short a history to judge.
-        assert!(!stalled(&h[..RELU_STALL_SPAN]));
-        // Contraction 0.9995 per iteration: 0.995 over the span, stalled.
-        let h: Vec<f64> = (0..40).map(|i| 0.9995f64.powi(i)).collect();
-        assert!(stalled(&h));
-        // Flat: stalled.
-        assert!(stalled(&[1.0; 20]));
-    }
-
-    struct NoFuseAbs<'a>(&'a mut crate::solve::FeSolver);
-
-    impl Absorber for NoFuseAbs<'_> {
-        fn n(&self) -> usize {
-            self.0.n()
-        }
-        fn row_order(&self) -> &[u32] {
-            self.0.row_order()
-        }
-        fn weights(&self) -> Option<&[f64]> {
-            self.0.weights()
-        }
-        fn set_weights(&mut self, w: Option<&[f64]>, pool: &Pool, ctx: &Ctx) -> Result<(), RfError> {
-            self.0.set_weights(w, pool, ctx)
-        }
-        fn residualize(&mut self, z: &mut [f64], r: usize, o: &SolveOpts, warm: Option<&FeCoefs>, pool: &Pool, ctx: &Ctx) -> Result<crate::absorber::SolveInfo, RfError> {
-            self.0.residualize(z, r, o, warm, pool, ctx)
-        }
-        fn set_multi_solve(&mut self, v: bool) {
-            self.0.set_multi_solve(v);
-        }
-        fn fit_rows(&self, c: &FeCoefs, col: usize, pool: &Pool) -> Vec<f64> {
-            self.0.fit_rows(c, col, pool)
-        }
-        fn term_values(&self, c: &FeCoefs, col: usize) -> Vec<Vec<f64>> {
-            self.0.term_values(c, col)
-        }
-    }
-
-    fn make_relu_case(k: usize, mode: u8) -> (Vec<crate::session::Term>, GlmData) {
-        let g1 = 40usize;
-        let per = 12usize;
-        let n = g1 * per;
-        let g2 = 23usize;
-        let mut rng = crate::rng::SplitMix64::new(0xfeed_beef_cafe_0001 + mode as u64);
-        let mut c1 = Vec::with_capacity(n);
-        let mut c2 = Vec::with_capacity(n);
-        let mut y = Vec::with_capacity(n);
-        let mut x = vec![0.0f64; n * k];
-        let mut bd_idx = 0usize;
-        for i in 0..g1 {
-            for t in 0..per {
-                let row = i * per + t;
-                c1.push(i as u32);
-                c2.push(((i * 5 + t * 7) % g2) as u32);
-                let is_zero = t % 4 == 3;
-                let yi = if is_zero { 0.0 } else { ((row % 4) + 1) as f64 };
-                y.push(yi);
-                if k == 2 {
-                    match mode {
-                        1 => {
-                            x[row * k] = if is_zero && i < 10 && t == 11 { 1.0 } else { 0.0 };
-                            x[row * k + 1] = rng.next_f64() - 0.5;
-                        }
-                        2 => {
-                            if is_zero {
-                                let (x0, x1) = if bd_idx < 25 {
-                                    (1.0, 1.0)
-                                } else if bd_idx < 35 {
-                                    (0.6, -0.5)
-                                } else if bd_idx < 45 {
-                                    (0.0, -1.0)
-                                } else if bd_idx < 75 {
-                                    (0.0, 0.5)
-                                } else {
-                                    (0.0, 0.0)
-                                };
-                                x[row * k] = x0;
-                                x[row * k + 1] = x1;
-                            }
-                        }
-                        _ => {
-                            for j in 0..k {
-                                x[row * k + j] = rng.next_f64() - 0.5;
-                            }
-                        }
-                    }
-                } else {
-                    for j in 0..k {
-                        x[row * k + j] = rng.next_f64() - 0.5;
-                    }
-                }
-                if is_zero {
-                    bd_idx += 1;
-                }
-            }
-        }
-        if k == 0 && mode == 1 {
-            // Make group 0 all zeros so k == 0 detects separation.
-            for row in 0..per {
-                y[row] = 0.0;
-            }
-        }
-        let terms = vec![
-            crate::session::Term { factors: vec![0], codes: c1.into(), g: g1, intercept: true, slopes: vec![], slope_vars: vec![], save: false },
-            crate::session::Term { factors: vec![1], codes: c2.into(), g: g2, intercept: true, slopes: vec![], slope_vars: vec![], save: false },
-        ];
-        let d = GlmData {
-            family: crate::api::Family::Poisson,
-            n,
-            y,
-            k,
-            x,
-            cols: (0..k).collect(),
-            sd_x: vec![1.0; k],
-            off: None,
-            tw: None,
-            pre_const_lny: None,
-            pre_sum_lg: None,
-        };
-        (terms, d)
-    }
 
     fn permute_glm_data(d: &GlmData, order: &[u32]) -> GlmData {
         let mut y = Vec::with_capacity(d.n);
@@ -3627,180 +3461,121 @@ mod tests {
             off: None,
             tw: None,
             pre_const_lny: None,
-            pre_sum_lg: None,
         }
     }
 
-    #[test]
-    fn relu_fused_iter1_matches_reference_and_determinism() {
-        use crate::absorber::SolveOpts;
-        use crate::solve::{FeSolver, SolverConfig};
+    /// Two crossed fixed effects, `k` regressors, most of which the fixed effects span where y > 0 and
+    /// which lean to one side where y = 0, and starting values for all rows with y = 0.
+    fn random_candidates(seed: u64, n: usize, k: usize) -> (Vec<crate::session::Term>, GlmData, Vec<f64>) {
+        let mut rng = crate::rng::SplitMix64::new(seed);
+        let mut below = |m: usize| (rng.next_f64() * m as f64) as usize;
+        let y: Vec<f64> = (0..n).map(|_| if below(10) < 4 { 0.0 } else { 1.0 + below(5) as f64 }).collect();
+        let term = |codes: Vec<u32>, g: usize| crate::session::Term {
+            factors: vec![0],
+            codes: codes.into(),
+            g,
+            intercept: true,
+            slopes: Vec::new(),
+            slope_vars: Vec::new(),
+            save: false,
+        };
+        let (g1, g2) = (n / 8, 5);
+        let terms = vec![term((0..n).map(|i| (i % g1) as u32).collect(), g1), term((0..n).map(|i| if i < g2 { i } else { below(g2) } as u32).collect(), g2)];
+        let mut x = vec![0.0; n * k];
+        for j in 0..k {
+            let (spanned, other_side) = (below(4) > 0, [1000, 60, 30][below(3)]);
+            let shift: Vec<f64> = (0..g1).map(|_| below(5) as f64).collect();
+            for (i, &y) in y.iter().enumerate() {
+                let own = if y == 0.0 { below(3) as f64 * if below(other_side) == 0 { -1.0 } else { 1.0 } } else if spanned { 0.0 } else { below(3) as f64 };
+                x[i * k + j] = own + shift[i % g1];
+            }
+        }
+        let cand = y.iter().map(|&y| if y == 0.0 { 0.1 + below(1000) as f64 / 500.0 } else { 0.0 }).collect();
+        let d = GlmData { family: crate::api::Family::Poisson, n, y, k, x, cols: (0..k).collect(), sd_x: vec![1.0; k], off: None, tw: None, pre_const_lny: None };
+        (terms, d, cand)
+    }
 
-        let cases = [
-            (2usize, 0u8, "k2 non-separated"),
-            (2usize, 1u8, "k2 separated 1-iter"),
-            (2usize, 2u8, "k2 separated multi-iter"),
-            (0usize, 0u8, "k0 non-separated"),
-            (0usize, 1u8, "k0 separated"),
-        ];
-        for (k, mode, label) in cases {
-            let (terms, d) = make_relu_case(k, mode);
-            let n = d.n;
-            let mut fused_runs = Vec::new();
-            let ref_out = crate::par::with_pool(1, |pool| {
+    /// The iterative search, which only many candidates need, against the exact method.
+    #[test]
+    fn iterative_and_exact_certificates_agree() {
+        use crate::solve::{FeSolver, SolverConfig};
+        let (mut separated, mut none, mut unclear) = (0, 0, 0);
+        for seed in 0..150u64 {
+            let (terms, d, cand) = random_candidates(seed, 60 + 20 * (seed as usize % 5), 1 + seed as usize % 4);
+            crate::par::with_pool(1 + seed as usize % 3, |pool| {
                 let ctx = Ctx::quiet(1);
-                let mut fe = FeSolver::new(&terms, None, n, SolverConfig::default(), pool, &ctx).unwrap();
-                let d_ord = permute_glm_data(&d, fe.row_order());
-                let mut unfused = NoFuseAbs(&mut fe);
-                relu(&mut unfused, &d_ord, 5000, true, pool, &ctx).unwrap()
+                let mut fe = FeSolver::new(&terms, None, d.n, SolverConfig::default(), pool, &ctx).unwrap();
+                let order = fe.row_order().to_vec();
+                let d = permute_glm_data(&d, &order);
+                let cand: Vec<f64> = order.iter().map(|&i| cand[i as usize]).collect();
+                let hold = EPS1.powf(-0.5).ceil();
+                let mut by = |small: usize| certify_holding(&mut fe, &d, &cand, hold, small, 5000, true, pool, &ctx).unwrap().0;
+                match (by(usize::MAX), by(0)) {
+                    (Certified::Separated(a, _), Certified::Separated(b, z)) => {
+                        assert_eq!(a, b, "seed {seed}");
+                        assert!(z.iter().zip(&d.y).all(|(&z, &y)| z >= 0.0 && (y == 0.0 || z == 0.0)));
+                        separated += 1;
+                    }
+                    (Certified::Nothing, Certified::Nothing) => none += 1,
+                    // The search may give up, which the fit then reports.
+                    (exact, Certified::Unclear) if !matches!(exact, Certified::Unclear) => unclear += 1,
+                    (a, b) => panic!("seed {seed}: exact {}, iterative {}", name(&a), name(&b)),
+                }
             })
             .unwrap();
+        }
+        eprintln!("{separated} separated, {none} not, {unclear} left open by the search");
+        assert!(separated >= 20 && none >= 20 && unclear <= 3, "{separated} separated, {none} not, {unclear} open");
+    }
 
-            for threads in [1usize, 4usize] {
-                let out = crate::par::with_pool(threads, |pool| {
-                    let ctx = Ctx::quiet(threads);
-                    let mut fe = FeSolver::new(&terms, None, n, SolverConfig::default(), pool, &ctx).unwrap();
-                    assert!(fe.can_fuse_relu_iter1(k));
-                    let d_ord = permute_glm_data(&d, fe.row_order());
-                    relu(&mut fe, &d_ord, 5000, true, pool, &ctx).unwrap()
-                })
-                .unwrap();
-                assert_eq!(out.complete, ref_out.complete, "{label}: complete mismatch");
-                assert_eq!(out.separated, ref_out.separated, "{label}: separated mismatch");
-                if mode == 0 {
-                    assert_eq!(out.iterations, 1, "{label}: expected 1 iter");
-                    assert!(
-                        out.separated.is_none(),
-                        "{label}: unexpected separation n_sep={} max_cert={:.3e}",
-                        out.separated.as_ref().map_or(0, |s| s.iter().filter(|&&v| v).count()),
-                        out.certificate.iter().copied().fold(0.0f64, f64::max)
-                    );
-                } else {
-                    let sep = out.separated.as_ref().unwrap_or_else(|| panic!("{label}: expected separation"));
-                    let ref_sep = ref_out.separated.as_ref().unwrap();
-                    assert_eq!(sep, ref_sep);
-                    let cert_diff = out.certificate.iter().zip(&ref_out.certificate).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-                    assert!(cert_diff < 1e-8, "{label}: cert diff={cert_diff:e}");
-                }
-                let _ = std::hint::black_box(SolveOpts { tol: 1e-8, maxiter: 1, want_coefs: false });
-                fused_runs.push(out);
-            }
-
-            let a = &fused_runs[0];
-            let b = &fused_runs[1];
-            assert_eq!(a.iterations, b.iterations, "{label}: iter determinism");
-            assert_eq!(a.complete, b.complete, "{label}: complete determinism");
-            assert_eq!(a.separated, b.separated, "{label}: sep determinism");
-            assert!(a.certificate.iter().zip(&b.certificate).all(|(x, y)| x.to_bits() == y.to_bits()), "{label}: cert determinism");
+    fn name(c: &Certified) -> &'static str {
+        match c {
+            Certified::Separated(..) => "separated",
+            Certified::Nothing => "nothing",
+            Certified::Unclear => "unclear",
         }
     }
 
+    /// More candidates than the exact method takes, of which the regressor separates a known part:
+    /// it is 0 where y > 0 and has both signs next to it only on the other candidates.
     #[test]
-    fn relu_collinear_cert_covers_full_rank_collinear_boundary_and_positive_y() {
+    fn many_candidates_are_told_apart() {
         use crate::solve::{FeSolver, SolverConfig};
-
-        let x_sumsq_of = |d: &GlmData| -> Vec<f64> {
-            (0..d.k)
-                .map(|j| (0..d.n).map(|i| d.x[i * d.k + j] * d.x[i * d.k + j]).sum())
-                .collect()
-        };
-
-        // 1. Full-rank Poisson with y == 0 boundary rows -> Done matching relu bit-for-bit.
-        let (terms, d_fr) = make_relu_case(2, 0);
-        let n = d_fr.n;
-        crate::par::with_pool(1, |pool| {
-            let ctx = Ctx::quiet(1);
-            let mut fe_ref = FeSolver::new(&terms, None, n, SolverConfig::default(), pool, &ctx).unwrap();
-            let d_ref = permute_glm_data(&d_fr, fe_ref.row_order());
-            let ref_out = relu(&mut fe_ref, &d_ref, 5000, true, pool, &ctx).unwrap();
-
-            let mut fe = FeSolver::new(&terms, None, n, SolverConfig::default(), pool, &ctx).unwrap();
-            let d_ord = permute_glm_data(&d_fr, fe.row_order());
-            let xs = x_sumsq_of(&d_ord);
-            match relu_with_collinear_cert(&mut fe, &d_ord, 5000, true, Some(&xs), pool, &ctx).unwrap() {
-                ReluOutcome::Done(out) => {
-                    assert_eq!(out.iterations, ref_out.iterations);
-                    assert_eq!(out.complete, ref_out.complete);
-                    assert_eq!(out.separated, ref_out.separated);
-                    assert!(out.certificate.iter().zip(&ref_out.certificate).all(|(a, b)| a.to_bits() == b.to_bits()));
+        for (seed, one_sided) in [(1u64, true), (2, true), (3, false)] {
+            let n = 4000;
+            let (terms, mut d, mut cand) = random_candidates(seed, n, 2);
+            // No level without positive outcomes.
+            d.y[..n / 8].fill(1.0);
+            cand[..n / 8].fill(0.0);
+            let mut rng = crate::rng::SplitMix64::new(seed + 100);
+            let mut sep = vec![false; n];
+            for i in 0..n {
+                let zero = d.y[i] == 0.0;
+                sep[i] = zero && one_sided && i % 7 == 0;
+                d.x[2 * i] = if sep[i] || (zero && !one_sided && i % 7 == 0) { 1.0 + rng.next_f64() } else { 0.0 };
+                if !one_sided && i % 14 == 0 {
+                    d.x[2 * i] = -d.x[2 * i];
                 }
-                ReluOutcome::NeedCollinear => panic!("expected Loewner certification on full-rank case"),
+                d.x[2 * i + 1] = rng.next_f64() - 0.5;
             }
-        })
-        .unwrap();
-
-        // 2. Absorbed regressor (constant within FE1): must request NeedCollinear.
-        let (terms_abs, mut d_abs) = make_relu_case(2, 0);
-        for row in 0..n {
-            d_abs.x[row * 2] = (terms_abs[0].codes[row] % 7) as f64 + 1.0;
-        }
-        crate::par::with_pool(1, |pool| {
-            let ctx = Ctx::quiet(1);
-            let mut fe = FeSolver::new(&terms_abs, None, n, SolverConfig::default(), pool, &ctx).unwrap();
-            let d_ord = permute_glm_data(&d_abs, fe.row_order());
-            let xs = x_sumsq_of(&d_ord);
-            assert!(matches!(
-                relu_with_collinear_cert(&mut fe, &d_ord, 5000, true, Some(&xs), pool, &ctx).unwrap(),
-                ReluOutcome::NeedCollinear
-            ));
-            assert!(fe.weights().is_none(), "restore_weights must restore weights on NeedCollinear");
-        })
-        .unwrap();
-
-        // 3. Collinear regressor pair (x2 = 2 * x1): must request NeedCollinear.
-        let (terms_col, mut d_col) = make_relu_case(2, 0);
-        for row in 0..n {
-            d_col.x[row * 2 + 1] = 2.0 * d_col.x[row * 2];
-        }
-        crate::par::with_pool(1, |pool| {
-            let ctx = Ctx::quiet(1);
-            let mut fe = FeSolver::new(&terms_col, None, n, SolverConfig::default(), pool, &ctx).unwrap();
-            let d_ord = permute_glm_data(&d_col, fe.row_order());
-            let xs = x_sumsq_of(&d_ord);
-            assert!(matches!(
-                relu_with_collinear_cert(&mut fe, &d_ord, 5000, true, Some(&xs), pool, &ctx).unwrap(),
-                ReluOutcome::NeedCollinear
-            ));
-        })
-        .unwrap();
-
-        // 4. Boundary-only regressor (nonzero only on y == 0 rows): must request NeedCollinear.
-        let (terms_bd, mut d_bd) = make_relu_case(2, 0);
-        for row in 0..n {
-            if d_bd.y[row] > 0.0 {
-                d_bd.x[row * 2 + 1] = 0.0;
+            assert!(cand.iter().filter(|&&c| c > 0.0).count() > 4 * CERT_SMALL);
+            for threads in [1, 4] {
+                crate::par::with_pool(threads, |pool| {
+                    let ctx = Ctx::quiet(threads);
+                    let mut fe = FeSolver::new(&terms, None, n, SolverConfig::default(), pool, &ctx).unwrap();
+                    let order = fe.row_order().to_vec();
+                    let d = permute_glm_data(&d, &order);
+                    let cand: Vec<f64> = order.iter().map(|&i| cand[i as usize]).collect();
+                    let want: Vec<bool> = order.iter().map(|&i| sep[i as usize]).collect();
+                    match certify_candidates(&mut fe, &d, &cand, None, 5000, true, pool, &ctx).unwrap() {
+                        Certified::Separated(got, _) if one_sided => assert_eq!(got, want, "seed {seed}"),
+                        Certified::Nothing if !one_sided => {}
+                        other => panic!("seed {seed}: {}", name(&other)),
+                    }
+                })
+                .unwrap();
             }
         }
-        crate::par::with_pool(1, |pool| {
-            let ctx = Ctx::quiet(1);
-            let mut fe = FeSolver::new(&terms_bd, None, n, SolverConfig::default(), pool, &ctx).unwrap();
-            let d_ord = permute_glm_data(&d_bd, fe.row_order());
-            let xs = x_sumsq_of(&d_ord);
-            assert!(matches!(
-                relu_with_collinear_cert(&mut fe, &d_ord, 5000, true, Some(&xs), pool, &ctx).unwrap(),
-                ReluOutcome::NeedCollinear
-            ));
-        })
-        .unwrap();
-
-        // 5. All-positive y > 0 (num_boundary == 0): must request NeedCollinear.
-        let (terms_pos, mut d_pos) = make_relu_case(2, 0);
-        for row in 0..n {
-            if d_pos.y[row] == 0.0 {
-                d_pos.y[row] = 1.0;
-            }
-        }
-        crate::par::with_pool(1, |pool| {
-            let ctx = Ctx::quiet(1);
-            let mut fe = FeSolver::new(&terms_pos, None, n, SolverConfig::default(), pool, &ctx).unwrap();
-            let d_ord = permute_glm_data(&d_pos, fe.row_order());
-            let xs = x_sumsq_of(&d_ord);
-            assert!(matches!(
-                relu_with_collinear_cert(&mut fe, &d_ord, 5000, true, Some(&xs), pool, &ctx).unwrap(),
-                ReluOutcome::NeedCollinear
-            ));
-        })
-        .unwrap();
     }
 
     #[test]
@@ -3850,7 +3625,7 @@ mod tests {
                 }
             }
             let terms = vec![mk_term(f1, g1), mk_term(f2, ks), mk_term(f3, nl)];
-            let d = GlmData { y, x, tw: None, off: None, n, k, cols: (0..k).collect(), sd_x: vec![1.0; k], family: Family::Poisson, pre_const_lny: None, pre_sum_lg: None };
+            let d = GlmData { y, x, tw: None, off: None, n, k, cols: (0..k).collect(), sd_x: vec![1.0; k], family: Family::Poisson, pre_const_lny: None };
             for threads in [1usize, 4usize] {
                 crate::par::with_pool(threads, |pool| {
                     let ctx = Ctx::quiet(threads);
@@ -3903,7 +3678,6 @@ mod tests {
                 sd_x: vec![1.0; k],
                 family: Family::Poisson,
                 pre_const_lny: None,
-                pre_sum_lg: None,
             };
             crate::par::with_pool(1, |pool| {
                 let ctx = Ctx::quiet(1);
@@ -3920,27 +3694,20 @@ mod tests {
             // Inject a TRUE separated boundary observation that violates `f = r0 + t` (`f3[idx] = r0 + t + 3`, y=0)!
             // With `d2[t] = t, d3[f] = -f, d1[s] = r0`, every `y > 0` obs has `d1+d2+d3 == 0`, while this `y == 0`
             // obs has `d1+d2+d3 = -3 != 0` (flip sign => `+3 > 0`, TRUE separation!).
-            // Our certificate MUST return `false` and fall back to ReLU, which MUST detect the separated obs!
+            // The certificate MUST return `false`.
             let mut f3_sep = f3;
             let sep_idx = (0..n).find(|&i| y[i] == 0.0 && (f3_sep[i] as usize) + 3 < nl).unwrap();
             f3_sep[sep_idx] += 3;
             let terms_sep = vec![mk_term(f1, g1), mk_term(f2, ks), mk_term(f3_sep, nl)];
             crate::par::with_pool(1, |pool| {
                 let ctx = Ctx::quiet(1);
-                let mut fe = FeSolver::new(&terms_sep, None, n, SolverConfig::default(), pool, &ctx).unwrap();
+                let fe = FeSolver::new(&terms_sep, None, n, SolverConfig::default(), pool, &ctx).unwrap();
                 let d_ord = permute_glm_data(&d_ok, fe.row_order());
                 let xs: Vec<f64> = (0..k).map(|j| (0..n).map(|i| d_ord.x[i * k + j].powi(2)).sum()).collect();
                 assert!(
                     !try_combinatorial_no_sep_cert(fe.structure(), &d_ord.y, &d_ord.x, k, Some(&xs), pool, &ctx).unwrap(),
                     "APC violation separating a boundary row MUST NOT certify"
                 );
-                match relu_with_collinear_cert(&mut fe, &d_ord, 5000, true, Some(&xs), pool, &ctx).unwrap() {
-                    ReluOutcome::Done(out) => {
-                        let sep = out.separated.expect("ReLU fallback must detect the APC-separated boundary row");
-                        assert!(sep.iter().any(|&v| v));
-                    }
-                    ReluOutcome::NeedCollinear => panic!("expected separation, not collinearity"),
-                }
             })
             .unwrap();
         }
@@ -3949,7 +3716,7 @@ mod tests {
         // C1: 99% of workers have `f = r0 + t`, 1% late workers (`s >= g1 - 12`) bounce by `-1` at `t >= 5`
         //     including positive cells -> `P`-witness refinement breaks the linear trend and proves `d_null = 0`.
         // C2: Same `f = r0 + t` on all `y > 0` cells, but late `y == 0` cells bounce by `-2` -> TRUE separation,
-        //     so cert MUST return `false` and ReLU MUST detect the separated boundary rows.
+        //     so the certificate MUST return `false`.
         {
             let g1 = 1800usize;
             let ks = 10usize;
@@ -4001,7 +3768,6 @@ mod tests {
                 sd_x: vec![1.0],
                 family: Family::Poisson,
                 pre_const_lny: None,
-                pre_sum_lg: None,
             };
             for threads in [1usize, 4usize] {
                 crate::par::with_pool(threads, |pool| {
@@ -4020,20 +3786,13 @@ mod tests {
             let terms_c2 = vec![mk_term(f1, g1), mk_term(f2, ks), mk_term(f3_c2, nl)];
             crate::par::with_pool(1, |pool| {
                 let ctx = Ctx::quiet(1);
-                let mut fe = FeSolver::new(&terms_c2, None, n, SolverConfig::default(), pool, &ctx).unwrap();
+                let fe = FeSolver::new(&terms_c2, None, n, SolverConfig::default(), pool, &ctx).unwrap();
                 let d_ord = permute_glm_data(&d_ok, fe.row_order());
                 let xs: Vec<f64> = vec![d_ord.x.iter().map(|v| v * v).sum()];
                 assert!(
                     !try_combinatorial_no_sep_cert(fe.structure(), &d_ord.y, &d_ord.x, k, Some(&xs), pool, &ctx).unwrap(),
                     "boundary-only bounce separating B rows MUST NOT certify"
                 );
-                match relu_with_collinear_cert(&mut fe, &d_ord, 5000, true, Some(&xs), pool, &ctx).unwrap() {
-                    ReluOutcome::Done(out) => {
-                        let sep = out.separated.expect("ReLU fallback must detect the separated bounce boundary rows");
-                        assert!(sep.iter().any(|&v| v));
-                    }
-                    ReluOutcome::NeedCollinear => panic!("expected separation, not collinearity"),
-                }
             })
             .unwrap();
         }
@@ -4104,7 +3863,7 @@ mod tests {
     #[test]
     fn p149_stage3_multisource_pigeonhole_bfs_cert_and_collinear_reject() {
         use crate::session::Term;
-        use crate::solve::{FeSolver, SolverConfig};
+        use crate::solve::{FeSolver, Purpose, SolverConfig};
 
         let mk_term = |codes: Vec<u32>, g: usize| Term {
             factors: vec![0],
@@ -4154,7 +3913,7 @@ mod tests {
         let terms = vec![mk_term(f1, g1), mk_term(f2, ks), mk_term(f3, nl)];
         crate::par::with_pool(4, |pool| {
             let ctx = Ctx::quiet(4);
-            let fe = FeSolver::new_with_opts_sorted(&terms, Some(&[true, false, false]), None, n, SolverConfig::default(), true, pool, &ctx).unwrap();
+            let fe = FeSolver::new_with_opts_sorted(&terms, Some(&[true, false, false]), None, n, SolverConfig::default(), Purpose::Newton, pool, &ctx).unwrap();
             assert!(fe.structure().all_id10_nb2(), "expected fused id10 structure");
             let ord = fe.row_order();
             let perm = |v: &[f64]| -> Vec<f64> { ord.iter().map(|&i| v[i as usize]).collect() };
@@ -4201,7 +3960,7 @@ mod tests {
     #[test]
     fn p153_reg2_seed_avx2_parity_and_contig10_probe_skip() {
         use crate::session::Term;
-        use crate::solve::{FeSolver, SolverConfig};
+        use crate::solve::{FeSolver, Purpose, SolverConfig};
 
         let mk_term = |codes: Vec<u32>, g: usize| Term {
             factors: vec![0],
@@ -4245,7 +4004,7 @@ mod tests {
         let terms = vec![mk_term(f1, g1), mk_term(f2, ks), mk_term(f3, nl)];
         crate::par::with_pool(4, |pool| {
             let ctx = Ctx::quiet(4);
-            let fe = FeSolver::new_with_opts_sorted(&terms, Some(&[true, false, false]), None, n, SolverConfig::default(), true, pool, &ctx).unwrap();
+            let fe = FeSolver::new_with_opts_sorted(&terms, Some(&[true, false, false]), None, n, SolverConfig::default(), Purpose::Newton, pool, &ctx).unwrap();
             assert!(fe.structure().all_id10_nb2());
             let ord = fe.row_order();
             let y_ord: Vec<f64> = ord.iter().map(|&i| y[i as usize]).collect();

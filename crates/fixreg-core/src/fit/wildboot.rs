@@ -588,6 +588,9 @@ fn wildboot_glm(
 ) -> Result<WildBootOutput, RfError> {
     let est = glm::estimate(input, spec, sample, ctx, pool)?;
     let glm::Estimated { mut session, levels_before_separation, excluded, parts, family, has_fe, intercept, ones, nsent, .. } = est;
+    if !parts.converged {
+        return Err(RfError::Code(430, "wildboot: the fit of the model has not converged".into()));
+    }
     let source = |j: usize| if ones && j == 0 { CoefSource::Intercept } else { CoefSource::X(j - usize::from(ones)) };
     let mut coef_source = Vec::new();
     let mut coef = Vec::new();

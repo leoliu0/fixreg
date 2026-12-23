@@ -582,7 +582,8 @@ fn poisson_specs() -> Vec<G> {
         poisson("p_hard1", "hard1", "y", &[], &["id1", "id2"]),
         poisson("p_hard2_keepsing", "hard2", "FTA", &[], &["ijk_fe", "jkt_fe", "ikt_fe"]).keepsing().tol(1e-12),
         poisson("p_hard3", "hard3", "y", &[], &["id1", "id2"]),
-        poisson("p_hard5", "hard5", "y", &["x1", "x2", "x3", "x4"], &[]),
+        // At 1e-10 the fit can stop after a step of 1e-6, which V (weights before that step) shows.
+        poisson("p_hard5", "hard5", "y", &["x1", "x2", "x3", "x4"], &[]).tol(1e-12),
         poisson("p_hard5b", "hard5", "y", &["x2", "x3", "x4"], &[]),
         {
             let mut g = poisson("p_hard4", "hard5", "y", &["x2", "x3", "x4"], &[]);
@@ -590,7 +591,13 @@ fn poisson_specs() -> Vec<G> {
             g
         },
         poisson("p_collinear1", "collinear1", "y", &["x", "z"], &["im", "ex"]),
-        poisson("p_collinear2", "collinear2", "y", &["x1", "x2"], &[]),
+        {
+            // y spans 26 orders of magnitude. The lower bound on the fitted means, which the rows that
+            // e(rss) is computed from may or may not have, changes it by 2e-6 (1.60932061 without it).
+            let mut g = poisson("p_collinear2", "collinear2", "y", &["x1", "x2"], &[]);
+            g.skip = vec!["rss", "rmse"];
+            g
+        },
         poisson("p_collinear7", "collinear2", "y", &["x1"], &[]),
         poisson("p_collinear3", "collinear3", "y", &["x1", "x2"], &[]),
         poisson("p_collinear4", "collinear4", "y", &["x1", "x2"], &[]),

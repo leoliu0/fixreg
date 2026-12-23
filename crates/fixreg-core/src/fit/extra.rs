@@ -179,6 +179,7 @@ impl<'a> JkData<'a> {
             glm_tol: spec.glm_tol,
             glm_maxiter: spec.glm_maxiter,
             collin_tol: spec.collin_tol,
+            separation: spec.separation,
         }
     }
 

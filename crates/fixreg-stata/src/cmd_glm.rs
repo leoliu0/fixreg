@@ -7,7 +7,7 @@
 //! ppmlhdfe `itolerance()`, default 1e-9), `separation=<comma list of relu,simplex,mu>|none`
 //! (default `relu` for Poisson, `none` for logit; `fe` is a prepare key), `guess=simple|ols`,
 //! `log=0|1`, `offset=0|1`, `dof`. There is no residual output (`resid=` is rejected).
-//! `sepcheck=1` (Poisson; fixppml `tagsep()`/`zvarname()`): the ReLU separation check only, no
+//! `sepcheck=1` (Poisson; fixppml `tagsep()`/`zvarname()`): the separation check only, no
 //! estimation; outputs `sep=<pos>` (1 separated, 0 not) and `zsep=<pos>` (certificate).
 //! `bc=ape|analytical|jackknife` (fixlogit): bias correction and APEs, see `bc.rs`.
 //! See `PROTOCOL.md`.

@@ -119,7 +119,8 @@ check y x1 x2 if !inlist(_n, 5, 7, 8, 14, 15), absorb(i j) tol(1e-10)
 loaddata problem2
 check y x1 x2, absorb(i j) tol(1e-10)
 loaddata problem3
-check y x1 x2 x3, noa tol(1e-12)
+* (at tol(1e-12) ppmlhdfe stops one step early here: its V is off by 3e-6)
+check y x1 x2 x3, noa tol(1e-14)
 loaddata problem4
 check y x1 x2 x3, noa tol(1e-12) maxiter(200)
 loaddata problem5
@@ -136,8 +137,9 @@ check y, absorb(id1 id2) tol(1e-10)
 loaddata hard3
 check y, absorb(id1 id2) tol(1e-10)
 loaddata hard5
-check y x1 x2 x3 x4, noa tol(1e-10)
-check y x2 x3 x4, noa tol(1e-10)
+* (at tol(1e-10) ppmlhdfe stops one step early here: its V is off by up to 4e-6)
+check y x1 x2 x3 x4, noa tol(1e-12)
+check y x2 x3 x4, noa tol(1e-14)
 check y x2 x3 x4 if _n > 2, noa tol(1e-10)
 loaddata collinear1
 check y x z, absorb(im ex) tol(1e-10)
@@ -176,7 +178,8 @@ check price weight gear length, noa exposure(headroom) tol(1e-12)
 check price weight gear length, absorb(turn) exposure(headroom) tol(1e-10) keepsingletons
 check price weight gear length, offset(mpg) tol(1e-12) noa
 check price weight gear length [fw=W], offset(mpg) tol(1e-10)
-check price weight gear length, absorb(turn) offset(mpg) tol(1e-10) keepsingletons
+* (at tol(1e-10) ppmlhdfe stops one step early here: its _cons is off by 4e-7)
+check price weight gear length, absorb(turn) offset(mpg) tol(1e-14) keepsingletons
 check price, noabsorb tol(1e-10)
 check price, absorb(turn) tol(1e-12) keepsingletons
 check price weight gear length, absorb(turn) guess(ols) tol(1e-10)
@@ -230,8 +233,8 @@ estat ic
 matrix iR = r(S)
 quietly fixppml hours age ttl_exp tenure, absorb(idcode year) tol(1e-10) sep(fe relu)
 assert "`e(estat_cmd)'" == "fixreg_estat"
-* e(separation_complete): 1 when the separation checks finished (missing with plugins that predate it)
-assert e(separation_complete) == 1 | missing(e(separation_complete))
+* e(separation_complete): 1 when the separation checks finished
+assert e(separation_complete) == 1
 estat summarize
 assert mreldif(r(stats), sR) < 1e-12
 estat ic
@@ -341,7 +344,10 @@ input double trade byte(fta exporter trend c)
  645947.355868591 0 35  0 1
 2113023.937040806 1 35 12 1
 end
-check trade fta, absorb(exporter##c.trend c) maxiter(100) tol(1e-10)
+* (ppmlhdfe's _cons is off by 1.2e-6 here at every tolerance. In a perfect fit it is the mean of
+* ln(trade) weighted by trade, so that is checked as well)
+check trade fta, absorb(exporter##c.trend c) maxiter(100) tol(1e-10) || btol(1e-5)
+assert reldif(_b[_cons], 14.07429148888965) < 1e-12
 * slopes2: x is an exact combination of id1##c.z
 clear
 input double(id1 y) byte(x z c)
@@ -373,8 +379,13 @@ input byte(index id1 id2 x z) double y
 7 1 3 0 -1           0
 8 1 3 0  7      764800
 end
-check y x, absorb(id1 id2##c.z) maxiter(100) tol(1e-10) keepsing || nov xs(chi2)
-check y x, absorb(id1 id2##c.z) maxiter(100) tol(1e-10) || nov xs(chi2)
+* It also stops one step early at tol(1e-10): its e(rss) is off by 0.4% and 0.8%. The exact values
+* follow from id2 == 2, the only group that is not fitted perfectly: its residuals are c*(1,-2,1),
+* where c makes the middle mean the geometric mean of the other two.
+check y x, absorb(id1 id2##c.z) maxiter(100) tol(1e-10) keepsing || nov xs(chi2 rss rmse)
+assert abs(e(rss) / .00153781012802 - 1) < 1e-5 & abs(e(rmse)^2 / e(rss) - 1) < 1e-10
+check y x, absorb(id1 id2##c.z) maxiter(100) tol(1e-10) || nov xs(chi2 rss rmse)
+assert abs(e(rss) / .00131817059055 - 1) < 1e-5 & abs(e(rmse)^2 / e(rss) - 1) < 1e-10
 * slopes4: every y == 0 observation is separated, through combinations of i, j and j#c.z.
 * ppmlhdfe 2.3.3 finds 3 of the 4 (its own test of this dataset is disabled), so fixppml is
 * checked for all four, and against ppmlhdfe on the y > 0 sample.

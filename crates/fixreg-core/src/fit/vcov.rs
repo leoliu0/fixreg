@@ -12,6 +12,7 @@ use crate::conley::{self, ConleyOpts};
 use crate::dof::nested_within;
 use crate::error::RfError;
 use crate::factor::{self, Codes};
+use crate::glm::check::SE_REL;
 use crate::hac::{self, Panel, PanelError};
 use crate::par::{self, Pool};
 use crate::vcov::{self, ClusterCodes};
@@ -284,6 +285,71 @@ fn panel_or(p: Result<Panel, PanelError>, dup: &str) -> Result<Panel, RfError> {
     })
 }
 
+/// For a nonlinear model with nearly collinear regressors: the basis in which to compute the variance.
+/// None where the regressors themselves matter, for the default lag of a time series ([`hac::lag_fixest_ts`]),
+/// and where the model is estimated again.
+fn basis(m: &Model, kind: VcovKind, extra: &Extra, pool: &Pool) -> Option<vcov::Basis> {
+    let own = match kind {
+        VcovKind::NeweyWest { lag: None } => extra.panel.is_none(),
+        VcovKind::Bootstrap { .. } | VcovKind::Crv3 => true,
+        _ => false,
+    };
+    let k = m.design.len();
+    if !m.normal || own || k < 2 {
+        return None;
+    }
+    let design: Vec<Vec<(usize, f64)>> = m.design.iter().map(|d| sparse(d)).collect();
+    let nrows = m.rows.len() / m.r;
+    let fill = |i: usize, a: &mut [f64]| {
+        let row = &m.rows[i * m.r..(i + 1) * m.r];
+        a.iter_mut().zip(&design).for_each(|(a, d)| *a = eval(row, d));
+        m.w.map_or(1.0, |w| w[i])
+    };
+    let squares = par::sum_chunks(pool, nrows, par::CHUNK, k, |range, acc| {
+        let mut a = vec![0.0; k];
+        for i in range {
+            let w = fill(i, &mut a);
+            acc.iter_mut().zip(&a).for_each(|(s, a)| *s += w * a * a);
+        }
+    });
+    if !(0..k).any(|j| squares[j] * m.bread[j * k + j] > vcov::INFLATED) {
+        return None;
+    }
+    vcov::Basis::new(&vcov::robust_meat(nrows, k, pool, fill), k, &vec![false; k], nrows, fill, pool)
+}
+
+/// [`compute`] for the regressors of the [`basis`], and the variance of those of the model from it.
+#[allow(clippy::too_many_arguments)]
+fn in_basis(
+    basis: &vcov::Basis,
+    m: &Model,
+    kind: VcovKind,
+    ssc: &Ssc,
+    fe: &[FeInfo],
+    clusters: &[ClusterInfo],
+    extra: &Extra,
+    refs: &dyn Fn() -> Vec<usize>,
+    pool: &Pool,
+) -> Result<(VcovOutput, Vec<String>), RfError> {
+    let k = m.design.len();
+    let design: Vec<Vec<f64>> = (0..k)
+        .map(|b| {
+            let mut combo = vec![0.0; m.r];
+            for (t, d) in basis.column(b).zip(m.design) {
+                combo.iter_mut().zip(d).for_each(|(c, d)| *c += t * d);
+            }
+            combo
+        })
+        .collect();
+    let (mut out, mut notes) = compute(&Model { bread: &basis.inner, design: &design, ..*m }, kind, ssc, fe, clusters, extra, refs, pool)?;
+    let (v, error) = basis.back(&out.vcov, k, &[]);
+    out.vcov = v;
+    if error > SE_REL {
+        notes.push(format!("The regressors are nearly collinear: the standard errors are accurate only to about {error:.1e} times their size."));
+    }
+    Ok((out, notes))
+}
+
 /// The variance matrix of `kind` under `ssc` (fixest `vcov.fixest`, pyfixest `Feols.vcov`).
 /// Returns it with the notes.
 #[allow(clippy::too_many_arguments)]
@@ -299,6 +365,9 @@ pub(crate) fn compute(
 ) -> Result<(VcovOutput, Vec<String>), RfError> {
     if kind.is_clustered() && clusters.is_empty() {
         return Err(RfError::InvalidInput("a clustered variance matrix needs cluster dimensions".into()));
+    }
+    if let Some(basis) = basis(m, kind, extra, pool) {
+        return in_basis(&basis, m, kind, ssc, fe, clusters, extra, refs, pool);
     }
     let k = m.design.len();
     let n = m.n;

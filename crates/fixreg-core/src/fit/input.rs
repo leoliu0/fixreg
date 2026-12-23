@@ -9,6 +9,7 @@ use crate::error::RfError;
 use crate::factor::{self, Codes};
 use crate::par::{CHUNK, Pool};
 use crate::sample::{self, SepRule, TermCodes};
+use crate::solve::Purpose;
 use crate::session::{AbsorberKind, ClusterSource, Parts, Session, term_and_cluster_codes};
 
 /// Bits of the per-row missing mask, one per [`NaCounts`] group.
@@ -362,7 +363,8 @@ pub(crate) fn build(input: &FitInput, spec: &FitSpec, ctx: &Ctx, pool: &Pool) ->
         counts.fe_separated = pyfixest_separation(&tc, &mut alive, input.y) as u64;
     }
     if pyfixest_relu {
-        let rows = super::glm::pyfixest_relu(input, spec, &term_codes, &alive, ctx, pool)?;
+        let (rows, complete) = super::glm::pyfixest_relu(input, spec, &term_codes, &alive, ctx, pool)?;
+        dropped.separation_open = !complete;
         rows.iter().for_each(|&i| alive[i as usize] = false);
         dropped.separated = rows.len();
     }
@@ -426,6 +428,8 @@ pub(crate) fn build(input: &FitInput, spec: &FitSpec, ctx: &Ctx, pool: &Pool) ->
         drop_singletons: singletons,
         sep_fe: session_sep,
         counts,
+        // The fixest conventions fit by IRLS.
+        purpose: Purpose::Glm,
     };
     let session = Session::from_parts(parts, AbsorberKind::Fast, pool, ctx)?;
     Ok(Sample { session, dropped, levels_before_separation, excluded })

@@ -6744,6 +6744,37 @@ impl Absorber for SlopeSolver {
         self.st.n
     }
 
+    fn slopes_stand_out(&self, sep: &[bool], times: f64) -> bool {
+        let st = &self.st;
+        let raise = |top: &mut [f64; 2], i: usize, x: f64| {
+            let t = &mut top[usize::from(sep[i])];
+            *t = t.max(x.abs());
+        };
+        // A value of 1e-15 of the largest is a 0 that was computed.
+        let out = |&[rest, own]: &[f64; 2]| own > times * rest && rest > 1e-15 * own;
+        for s in 0..st.ge {
+            let mut top = vec![[0.0f64; 2]; st.e_ns];
+            for i in st.rows(s) {
+                for (t, &x) in top.iter_mut().zip(st.he_raw(i)) {
+                    raise(t, i, x);
+                }
+            }
+            if top.iter().any(out) {
+                return true;
+            }
+        }
+        let mut top = vec![[0.0f64; 2]; st.m];
+        for i in 0..st.n {
+            for (q, blk) in st.blocks.iter().enumerate() {
+                let c = st.coord(i, q) + usize::from(blk.icpt);
+                for (j, &x) in st.hq_raw(i, blk).iter().enumerate() {
+                    raise(&mut top[c + j], i, x);
+                }
+            }
+        }
+        top.iter().any(out)
+    }
+
     fn row_order(&self) -> &[u32] {
         &self.st.pi
     }

@@ -111,6 +111,13 @@ pub trait Absorber: Send {
         None
     }
 
+    /// Some slope variable is, in some level, more than `times` as large (absolute value) in one of
+    /// the rows `sep` as in all others, without being 0 there.
+    #[doc(hidden)]
+    fn slopes_stand_out(&self, _sep: &[bool], _times: f64) -> bool {
+        false
+    }
+
     /// Hints whether the absorber is running inside an outer multi-solve loop (e.g. GLM IRLS/Newton)
     /// so initial collinearity / first-solve preconditioner choices can amortize factorization costs.
     #[doc(hidden)]

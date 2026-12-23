@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 0.6.3}{...}
+{* *! version 0.6.4}{...}
 {vieweralsosee "ppmlhdfe" "help ppmlhdfe"}{...}
 {vieweralsosee "fixreg" "help fixreg"}{...}
 {vieweralsosee "fixlogit" "help fixlogit"}{...}
@@ -58,7 +58,7 @@ separation checks, same output and the same stored results, computed by a parall
 
 {syntab:Separation}
 {synopt :{opt sep:aration(list)}}methods used to detect and drop separated observations; default {cmd:fe simplex relu}{p_end}
-{synopt :{opth tagsep(newvar)}}only identify the separated observations (ReLU) and tag them in {it:newvar}; nothing is estimated{p_end}
+{synopt :{opth tagsep(newvar)}}only identify the separated observations and tag them in {it:newvar}; nothing is estimated{p_end}
 {synopt :{opth zvar:name(newvar)}}with {opt tagsep()}, also save the certificate of separation{p_end}
 
 {syntab:Optimization and performance}
@@ -90,7 +90,7 @@ separation checks, same output and the same stored results, computed by a parall
 {cmd:fixppml} fits Poisson regressions by pseudo-maximum likelihood (PPML) with any number of absorbed
 fixed effects, following {cmd:ppmlhdfe} 2.3.3 (Correia, Guimar{c a~}es and Zylkin, 2020): iteratively reweighted
 least squares with an inner tolerance that tightens as IRLS converges, singletons and observations separated
-by a fixed effect dropped iteratively, the ReLU separation check, the same collinearity rules and messages,
+by a fixed effect dropped iteratively, the separation check, the same collinearity rules and messages,
 robust or multi-way clustered standard errors, and the same {cmd:e()} results, so that {cmd:esttab},
 {cmd:outreg2}, {cmd:margins}, {cmd:test} and {cmd:lincom} work unchanged.
 
@@ -160,9 +160,11 @@ exclusive with {opt tagsep()}.
 pseudo-maximum (separated observations), which are dropped before estimation (Correia, Guimar{c a~}es and Zylkin, 2019):
 
 {phang2}{cmd:fe}: drop fixed-effect groups whose outcome is always zero (iterated with the singleton check);{p_end}
-{phang2}{cmd:relu}: the ReLU algorithm of {cmd:ppmlhdfe} (alias {cmd:ir});{p_end}
-{phang2}{cmd:simplex}: accepted as an alias of {cmd:relu} (see {help fixppml##differences:differences});{p_end}
-{phang2}{cmd:mu}: drop observations with y = 0 whose fitted mean falls below a tolerance during IRLS.{p_end}
+{phang2}{cmd:relu}: drop every other separated observation, and only those: each one is verified by a certificate of
+separation before it is dropped (aliases {cmd:ir} and {cmd:simplex}; see {help fixppml##differences:differences});{p_end}
+{phang2}{cmd:mu}: drop observations with y = 0 whose fitted mean falls below a tolerance during IRLS. This is
+{cmd:ppmlhdfe}'s rule of thumb, not a proof: it can also drop observations that are not separated. It is
+therefore used only without {cmd:relu}, which already drops every separated observation.{p_end}
 
 {pmore}
 {cmd:default} (also {cmd:def}, {cmd:standard}, {cmd:auto}, {cmd:on}) means {cmd:fe simplex relu};
@@ -172,20 +174,20 @@ The number of separated observations is reported in the output and in {cmd:e(num
 {phang}
 {opt tagsep(newvar)} runs the separation check instead of the regression, as {cmd:ppmlhdfe}'s
 {opt tagsep()} does, and ignores {cmd:separation()}. After singletons are dropped, observations in
-fixed-effect groups whose outcome is always zero and the observations found by ReLU are removed, and the
-check is repeated on the rest until ReLU finds nothing more. {it:newvar} (byte) is 1 for separated
+fixed-effect groups whose outcome is always zero and the observations with a certificate of separation are removed,
+until the rest of the sample is shown to be free of separation. {it:newvar} (byte) is 1 for separated
 observations, 0 for the other observations of the sample after the initial singleton drop, and missing
 elsewhere, including those singletons. Observations that become singletons once separated observations are
 removed are coded by whether they are separated: 1 if the outcome is zero (a zero-outcome singleton is
 separated by its own fixed effect), 0 otherwise; the regression would drop both. Nothing is estimated and
 no {cmd:e()} results are posted. An existing variable
 named {it:newvar} is replaced (as {cmd:ppmlhdfe} does), unless the model uses it. A warning is printed if the
-check stopped before certifying its result.
+check could not be completed.
 
 {phang}
 {opt zvarname(newvar)} (requires {opt tagsep()}) also saves the certificate of separation z (double): z > 0
 on separated observations and 0 elsewhere in the sample. Observations in fixed-effect groups whose outcome is
-always zero get z = 1 (the group indicator); the other separated observations get the ReLU certificate, a
+always zero get z = 1 (the group indicator); the other separated observations get a
 combination of the regressors and fixed effects that is 0 wherever y > 0 on the sample that remains. As in
 {cmd:ppmlhdfe}, z is rescaled so that its most frequent positive value is 1 when the rescaling factor is
 between 0.01 and 100. Certificates are not unique, so z can differ from {cmd:ppmlhdfe}'s; the tagged
@@ -195,8 +197,9 @@ observations are what matters.
 
 {phang}
 {opt tolerance(#)}: IRLS stops when the relative change in deviance,
-|dev - dev_old| / max(min(dev, dev_old), 0.1), is below {it:#} and the fixed-effects solver has reached its
-final tolerance.
+|dev - dev_old| / max(min(dev, dev_old), 0.1), is below {it:#}, the fixed-effects solver has reached its
+final tolerance and the last step is negligible (after 50 further iterations a note reports a step that does not
+become so).
 
 {phang}
 {opt itolerance(#)} sets the final tolerance of the fixed-effects solver. The solver starts at 1e-4 and tightens
@@ -237,15 +240,36 @@ The following {cmd:ppmlhdfe} options are not available and stop with an error: {
 {marker differences}{...}
 {title:Differences from ppmlhdfe}
 
-{phang2}o {cmd:simplex} separation is an alias of {cmd:relu}: {cmd:fixppml} does not implement
-{cmd:ppmlhdfe}'s simplex method (which needs the {cmd:moremata} package). The ReLU method alone detects all
-separated observations; the default {cmd:fe simplex relu} therefore runs {cmd:fe} and {cmd:relu}.{p_end}
-{phang2}o {cmd:fixppml}'s ReLU check can find separated observations that {cmd:ppmlhdfe} 2.3.x does not detect.
+{phang2}o {cmd:relu}, {cmd:ir} and {cmd:simplex} name the same check, which is {cmd:fixppml}'s own: the fit starts on
+the whole sample, and its steps either prove that no observation is separated or point to observations whose
+fitted means keep falling. Of these, only the ones with a certificate of separation (a combination of regressors
+and fixed effects that is 0 wherever y > 0, up to a relative error of 1e-6, and positive on them) are
+dropped.{p_end}
+{phang2}o {cmd:fixppml}'s check can find separated observations that {cmd:ppmlhdfe} 2.3.x does not detect.
 {cmd:fixppml} then drops them, so {cmd:e(N)}, {cmd:e(num_separated)}, {cmd:e(df)} and {cmd:e(ll)} differ from
 {cmd:ppmlhdfe}'s (observations that become singletons after the drop are also dropped), and the coefficients
 differ slightly. For example, on a firm panel with firm and industry-by-year fixed effects {cmd:fixppml} dropped
 20 observations that {cmd:ppmlhdfe} 2.3.0 kept, also with {cmd:separation(fe simplex relu mu)}; an exact
 linear program confirmed that these 20 observations are separated.{p_end}
+{phang2}o Conversely, {cmd:fixppml} can keep observations that {cmd:ppmlhdfe} drops: the ReLU algorithm also accepts
+observations that are only nearly separated (tolerance 1e-4). {cmd:fixppml} up to version 0.6.3 did the same, which
+could drop many observations, some with y > 0, and change the coefficients.{p_end}
+{phang2}o A fit goes on until its last step has also become negligible (1e-6) in the linear predictor of
+every observation that is not separated, for up to 50 more iterations; a warning tells if some observation still
+moved then. On nearly separated samples {cmd:ppmlhdfe}'s rule, which looks at the
+deviance only, stops earlier, with errors of up to about 1e-4 in the coefficients at the default tolerance.{p_end}
+{phang2}o Every fit is verified before anything is reported: the weighted totals of y and of the fitted means must
+agree within every group of the fixed effects, and for every regressor. Only the maximum of the likelihood has
+that property. If they do not agree (to 1e-6 at the default tolerances), {cmd:fixppml} goes on with tighter
+tolerances, and stops with error r(430) if that does not help. The coefficients are checked as well: they must
+be within about 1e-6 of those of the maximum, relative to the larger of the coefficient and its robust standard
+error. If nearly collinear regressors do not allow that, a warning tells how accurate they are; if they can be off
+by more than about 1e-4, {cmd:fixppml} stops with r(430). The variances of nearly collinear regressors are computed
+from an orthogonal basis, as rounding errors in the usual formula can be larger than the variances; standard errors
+that could still be off by more than 1e-5 of their size come with a warning.{p_end}
+{phang2}o {cmd:fixppml}, like {cmd:ppmlhdfe}, does not let fitted means fall below 2e-14 standard deviations of y.
+Where a regressor has huge values at such observations, that alone can change the estimates, and above all
+the standard errors. {cmd:fixppml} finds these cases and goes on with a bound of 1e-20.{p_end}
 {phang2}o {cmd:e(ic)} (IRLS iterations) can differ by a few iterations: {cmd:ppmlhdfe}'s stopping rule also
 looks at the realized accuracy of its iterative solver, whereas {cmd:fixppml} uses the requested inner
 tolerance. {cmd:e(ic2)} counts the iterations of {cmd:fixppml}'s solver, which differ from {cmd:ppmlhdfe}'s.{p_end}
@@ -263,7 +287,7 @@ shift. Only their sum (d) is unique.{p_end}
 {cmd:estat summarize}, {cmd:estat vce} and {cmd:estat ic} (with e(df_m) + 1 parameters).{p_end}
 {phang2}o String variables are allowed inside fixed-effect and cluster interactions.{p_end}
 {phang2}o {opt zvarname()} without {opt tagsep()} is an error ({cmd:ppmlhdfe} ignores it). With {opt tagsep()},
-the variables are labeled {cmd:[fixppml: ReLU]} ...; {opt r2} (the verification regression of the certificate) is
+the variables are labeled {cmd:[fixppml: separation]} ...; {opt r2} (the verification regression of the certificate) is
 not available.{p_end}
 
 
@@ -322,9 +346,8 @@ All statistics except {opt xb} and {opt stdp} require {opt d()} when fixed effec
 {synopt:{cmd:e(N_full)}}number of observations, including dropped singleton and separated observations{p_end}
 {synopt:{cmd:e(num_singletons)}}number of dropped singleton observations (including those separated by the {cmd:fe} rule){p_end}
 {synopt:{cmd:e(num_separated)}}number of observations dropped by the {cmd:relu}/{cmd:mu} separation checks{p_end}
-{synopt:{cmd:e(separation_complete)}}1 if every requested separation check finished; 0 if a check (e.g. ReLU at
-its iteration limit) stopped before certifying its result (a note is printed), so separated observations may
-remain in the sample{p_end}
+{synopt:{cmd:e(separation_complete)}}1 if every requested separation check finished; 0 if it could not be settled
+whether some observations are separated (a note is printed); these are kept in the sample{p_end}
 {synopt:{cmd:e(drop_singletons)}}1 if singletons were dropped{p_end}
 {synopt:{cmd:e(rank)}}rank of e(V){p_end}
 {synopt:{cmd:e(df)}}residual degrees of freedom{p_end}
@@ -344,7 +367,7 @@ remain in the sample{p_end}
 {synopt:{cmd:e(deviance)}}deviance{p_end}
 {synopt:{cmd:e(ic)}}number of IRLS iterations{p_end}
 {synopt:{cmd:e(ic2)}}number of fixed-effects solver iterations{p_end}
-{synopt:{cmd:e(converged)}}1 if converged{p_end}
+{synopt:{cmd:e(converged)}}1 (a fit that does not converge stops with error r(430)){p_end}
 {synopt:{cmd:e(N_clust)}}number of clusters (minimum across cluster variables){p_end}
 {synopt:{cmd:e(N_clust#)}}number of clusters of the #th cluster variable{p_end}
 {synopt:{cmd:e(N_clustervars)}}number of cluster variables{p_end}

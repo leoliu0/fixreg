@@ -1060,7 +1060,7 @@ fn gram_counts_w<const R: usize, const UNIT: bool>(rows: &[f64], counts: &[u32],
 // Path 3: general concurrent refits
 
 fn extract_refit_draw(p: &BootProblem, want: &[CoefSource], w_buf: &[f64], out: FitOutput) -> Result<Option<Vec<f64>>, RfError> {
-    if p.model != JkModel::Linear && !out.stats.converged {
+    if p.model != JkModel::Linear && (!out.stats.converged || out.dropped.separation_open) {
         return Ok(None);
     }
     let nx = p.x.len();

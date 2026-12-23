@@ -417,7 +417,8 @@ def fepois(
     """Poisson regression with high-dimensional fixed effects (pyfixest ``fepois``).
 
     ``separation_check=None`` means ``["fe"]`` (drop fixed-effect groups whose outcome is all
-    zero); ``"ir"`` adds the ReLU separation check. As in pyfixest, both run only in models with
+    zero); ``"ir"`` also drops the other separated observations, each verified by a certificate of
+    separation. As in pyfixest, both run only in models with
     fixed effects, and dropped observations are reported by the warning "N observations removed
     because of separation.". ``vcov`` / ``vcov_kwargs`` take every estimator of :func:`feols`
     (here computed from the IRLS-weighted working residuals); HC2/HC3 with fixed effects is a

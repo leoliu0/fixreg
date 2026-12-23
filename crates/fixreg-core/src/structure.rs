@@ -169,6 +169,44 @@ impl Structure {
         self.cell_codes_lazy.get().is_some()
     }
 
+    /// Undoes the merging of equal rows into cells: one cell per row, equal rows next to each
+    /// other. Sums over cells are the same either way, and the passes that fuse the work per row
+    /// with the work per cell need this form.
+    pub(crate) fn split_cells(&mut self, pool: &Pool) -> Result<(), RfError> {
+        let nb = self.nb;
+        if nb == 0 || self.cell_codes_explicit.len() != self.ncells * nb {
+            return Ok(());
+        }
+        let Some(first) = self.cell_obs_off.take() else { return Ok(()) };
+        let mut codes = take_u32_uninit(self.n * nb)?;
+        let old = &self.cell_codes_explicit;
+        let cp = SyncPtr(codes.as_mut_ptr());
+        par_for_strided(pool, self.ncells.div_ceil(CHUNK), |ci| {
+            let (c0, c1) = (ci * CHUNK, ((ci + 1) * CHUNK).min(self.ncells));
+            let (r0, r1) = (first[c0] as usize, first[c1] as usize);
+            // SAFETY: the rows of a chunk of cells are disjoint from those of the others and within `0..n`.
+            let dst = unsafe { std::slice::from_raw_parts_mut(cp.get().add(r0 * nb), (r1 - r0) * nb) };
+            let mut rows = dst.chunks_exact_mut(nb);
+            for (c, src) in (c0..c1).zip(old[c0 * nb..c1 * nb].chunks_exact(nb)) {
+                for row in rows.by_ref().take((first[c + 1] - first[c]) as usize) {
+                    for (d, &v) in row.iter_mut().zip(src) {
+                        d.write(v);
+                    }
+                }
+            }
+        });
+        // SAFETY: the cells cover the rows `0..n`, all written above.
+        let codes = unsafe { assume_init(codes) };
+        recycle_u32(std::mem::replace(&mut self.cell_codes_explicit, codes));
+        for o in &mut self.seg_off {
+            *o = first[*o as usize];
+        }
+        recycle_u32(first);
+        self.ncells = self.n;
+        self.parts = compute_parts(&self.seg_off, self.g1);
+        Ok(())
+    }
+
     #[inline]
     pub fn cells_of(&self, s: usize) -> Range<usize> {
         self.seg_off[s] as usize..self.seg_off[s + 1] as usize
@@ -942,11 +980,6 @@ impl Structure {
     /// `pk[s*10 + k] == pk[s*10] + k * 0x101`) when at least half of segments match.
     pub(crate) fn seg_contig10_bits(&self, pool: &Pool) -> Option<&[u64]> {
         self.seg_contig10_bits.get_or_init(|| self.build_seg_contig10_bits(pool)).as_deref()
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) fn seg_contig10_bits_cached(&self) -> Option<&[u64]> {
-        self.seg_contig10_bits.get().and_then(|o| o.as_deref())
     }
 }
 
@@ -2798,6 +2831,45 @@ mod tests {
         let mut idx: Vec<usize> = (0..n).collect();
         idx.sort_by_key(|&o| terms.iter().map(|t| t.codes[o]).collect::<Vec<_>>());
         terms.iter().map(|t| term(idx.iter().map(|&o| t.codes[o]).collect(), t.g)).collect()
+    }
+
+    /// Splitting gives every row a cell with the codes of the cell it came from.
+    #[test]
+    fn split_cells_expands_every_cell() {
+        let n = 40_000usize;
+        let mut rng = SplitMix64::new(5);
+        for levels in [&[30usize][..], &[6, 50], &[40, 90], &[3, 20, 40]] {
+            let mut terms = vec![term((0..n).map(|i| (i / 9) as u32).collect(), n.div_ceil(9))];
+            for &g in levels {
+                terms.push(term((0..n).map(|i| if i < g { i as u32 } else { (rng.next_u64() % g as u64) as u32 }).collect(), g));
+            }
+            for threads in [1usize, 4] {
+                with_pool(threads, |pool| {
+                    let whole = build(&terms, n, 12, pool).unwrap();
+                    let mut st = build(&terms, n, 12, pool).unwrap();
+                    let first = whole.cell_obs_off.clone().expect("rows share cells");
+                    st.split_cells(pool).unwrap();
+                    let nb = whole.nb;
+                    assert!(st.cell_obs_off.is_none() && st.ncells == n && whole.ncells < n);
+                    assert_eq!(st.pi(), whole.pi());
+                    for c in 0..whole.ncells {
+                        for row in first[c] as usize..first[c + 1] as usize {
+                            assert_eq!(st.cell_codes()[row * nb..(row + 1) * nb], whole.cell_codes()[c * nb..(c + 1) * nb]);
+                        }
+                    }
+                    for s in 0..st.g1 {
+                        let cells = whole.cells_of(s);
+                        assert_eq!(st.cells_of(s), first[cells.start] as usize..first[cells.end] as usize);
+                    }
+                    assert_eq!((st.parts[0], *st.parts.last().unwrap() as usize), (0, st.g1));
+                    // A second call has nothing left to split.
+                    let codes = st.cell_codes().to_vec();
+                    st.split_cells(pool).unwrap();
+                    assert_eq!(st.cell_codes(), codes);
+                })
+                .unwrap();
+            }
+        }
     }
 
     #[test]

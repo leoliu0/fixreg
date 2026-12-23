@@ -7,28 +7,40 @@
 //!    back at the end.
 //! 2. Regressors collinear with the fixed effects (sum x~^2 / sum x^2 <= min(1e-6, itol/10)) or with each
 //!    other (sweep of X~'WX~ with the true weights) are dropped (ppmlhdfe `remove_collinears`).
-//! 3. Poisson `relu` separation (`simplex` is an alias), in rounds ([`Session::glm_separate`]):
-//!    the `fe` rule when prepare did not apply it, then the ReLU check; drop, re-run singletons
-//!    (and the `fe` rule when prepare applied it, [`Session::drop_obs`]), remap the rows, re-run
-//!    step 2, and repeat until a ReLU check finds nothing (ppmlhdfe runs it once). When the
-//!    check cannot certify its result, the `mu` rule runs in step 4 as a fallback and the fit
-//!    reports `separation_complete` = 0 with a note.
+//! 3. Poisson `relu` separation (`simplex` is an alias). No observation is dropped here without a
+//!    proof. Before the fit ([`Session::glm_separate`]): the `fe` rule when prepare did not apply
+//!    it, and an attempt to prove that nothing else is separated. If that fails, the fit starts on
+//!    the whole sample and its steps tell ([`separation::StepScan`]): either they prove that no
+//!    observation is separated, or the rows that keep falling are candidates. Those with a
+//!    certificate ([`levels::certify_by_levels`], [`separation::certify_candidates`]) are dropped;
+//!    singletons (and the `fe` rule when prepare applied it, [`Session::drop_obs`]) and step 2 are
+//!    re-run, and the fit goes on from where it was. The Newton solver ([`newton::solve_poisson`])
+//!    judges its own steps, any other fit is judged by one more step ([`separation::judge_fit`]).
+//!    Where the main fit follows other rules (fixest or `ml` conventions), a fit of its own
+//!    settles the question first ([`Session::glm_separate_by_fit`]). When a near-separation cannot
+//!    be told from a separation, the observations stay and the fit reports
+//!    `separation_complete` = 0 with a note.
 //! 4. IRLS ([`irls::irls`]); with the `mu` rule, separated observations are dropped as in 3 and
-//!    IRLS is re-run from the current mu.
+//!    IRLS is re-run from the current mu. That rule is a rule of thumb: next to `relu`, which has
+//!    dropped every separated observation, it could only drop others, so it is not used then.
 //! 5. Final VCE on the last IRLS weights (reghdfe5 `reghdfe_solve_ols(..., "vce_asymptotic")`):
 //!    w_v = w*N/sum w; robust multiplier (e*w_v)^2 (/ fw with fweights) and factor N/(N-1);
 //!    cluster scores e*w_v and factor G/(G-1); multiway PSD fix on the whole matrix. Logit `oim`
 //!    is the inverse Hessian. `_cons` is the regression-through-the-means constant.
 
+pub(crate) mod check;
 pub mod family;
 pub mod irls;
+pub(crate) mod levels;
 pub(crate) mod newton;
 pub mod separation;
 pub(crate) mod wls;
 
+use std::cell::{Cell, RefCell};
+
 use rayon::prelude::*;
 
-use crate::absorber::SolveOpts;
+use crate::absorber::{Absorber, SolveOpts};
 use crate::api::{
     Ctx, EstResult, Family, GlmCollinear, GlmConvention, GlmOptions, GlmParts, Guess, Layout, NamedMat, Psd, SeparationCheck, Spec, Vce, WeightKind,
 };
@@ -47,6 +59,7 @@ use crate::stats;
 use crate::vcov::{self, ClusterCodes, INVSYM_TOL};
 
 use irls::{IrlsCfg, IrlsOut, fmt_e};
+use separation::unless_stuck;
 
 /// Working data of a GLM fit, in the absorber's row order.
 pub(crate) struct GlmData {
@@ -66,19 +79,66 @@ pub(crate) struct GlmData {
     pub tw: Option<Vec<f64>>,
     /// Optional precomputed `sum(y * ln(y))` over scaled `y` (invalidated if rows are dropped).
     pub pre_const_lny: Option<f64>,
-    /// Optional precomputed `sum(ln_gamma(y_orig + 1))` over unscaled `y` (invalidated if rows are dropped).
-    pub pre_sum_lg: Option<f64>,
+}
+
+/// Fewest iterations allowed to a fit that only serves the separation check: it goes on until its
+/// steps vanish ([`separation::LAST_STEP`]), which the caller's limit may not have in mind.
+const SEP_MAXITER: usize = 200;
+
+/// Fits the model from `mu` (or `eta`, see [`IrlsCfg::from_eta`]): with the coupled Newton solver if
+/// `newton` is set, and with IRLS if it is not or Newton gives up, which clears it for good.
+#[allow(clippy::too_many_arguments)]
+fn solve(
+    abs: &mut dyn Absorber,
+    newton: &Cell<bool>,
+    d: &GlmData,
+    mu: &mut Vec<f64>,
+    eta: &mut Vec<f64>,
+    cfg: &IrlsCfg,
+    init_simple: Option<f64>,
+    pool: &Pool,
+    ctx: &Ctx,
+) -> Result<IrlsOut, RfError> {
+    if newton.get() {
+        if let Some(fe) = abs.as_fe_solver_mut() {
+            if let Some(out) = newton::solve_poisson(fe, d, mu, eta, cfg, init_simple, pool, ctx)? {
+                return Ok(out);
+            }
+        }
+        newton.set(false);
+    }
+    if cfg.from_eta {
+        mu.resize(d.n, 0.0);
+    }
+    let mut out = irls::irls(abs, d, mu, eta, cfg, pool, ctx)?;
+    // As in a Newton run, the iteration that `cfg.resume` comes from counts as the first.
+    out.iter += usize::from(cfg.resume.is_some());
+    Ok(out)
+}
+
+/// Outcome of [`Session::glm_check`].
+struct Checked {
+    out: IrlsOut,
+    /// How accurate the coefficients or their standard errors are, if less than usual.
+    caveats: Vec<String>,
+    /// Iterations that it took to get there.
+    iter: usize,
+    subiter: usize,
 }
 
 /// Outcome of [`Session::glm_separate`].
 struct SepRounds {
-    /// Separated observations: kept position at entry and certificate value (the ReLU
-    /// prediction, or 1 for the `fe` rule).
+    /// Separated observations: kept position at entry and the value of their certificate (1 for
+    /// the `fe` rule).
     tagged: Vec<(u32, f64)>,
-    /// Every ReLU round certified its result.
+    /// Nothing was left undecided.
     complete: bool,
-    /// ReLU iterations over all rounds.
+    /// Iterations of the check over all rounds.
     iterations: usize,
+    /// `fit_first`: the check could not rule separation out and left the question to the fit.
+    undecided: bool,
+    /// Kept position at entry of each current row, once rows were dropped.
+    origin: Option<Vec<f64>>,
 }
 
 /// Engine extra outputs returned alongside `EstResult` by [`Session::glm_for_engine`].
@@ -198,6 +258,11 @@ fn plural(n: usize) -> &'static str {
 /// others.
 pub(crate) fn map_exact(terms: &[Term]) -> bool {
     terms.len() <= 1 || terms.iter().enumerate().any(|(a, ta)| terms.iter().enumerate().all(|(b, tb)| a == b || spans(ta, tb)))
+}
+
+/// Codes in row order and number of levels, per term.
+fn level_codes(terms: &[Term], order: &[u32]) -> Vec<(Vec<u32>, usize)> {
+    terms.iter().map(|t| (order.iter().map(|&i| t.codes[i as usize]).collect(), t.g)).collect()
 }
 
 /// The columns of term `b` lie in the span of those of term `a`: every level of `a` lies within
@@ -432,7 +497,11 @@ impl Session {
         let n0 = self.n();
         par::with_pool(par::threads_for(ctx.threads, n0), |pool| {
             let (mut d, mut status, _, _, deferred_x_sumsq) = self.glm_data(rows, lay.nx, offset, g, s.maxiter, !s.noconstant, pool, ctx)?;
-            let rounds = self.glm_separate(&mut d, &mut status, g.itol, s.maxiter, true, deferred_x_sumsq, pool, ctx)?;
+            let partial_out = !(s.noconstant && self.terms.is_empty());
+            let mut rounds = self.glm_separate(&mut d, &mut status, g.itol, s.maxiter, deferred_x_sumsq, partial_out, pool, ctx)?;
+            if rounds.undecided {
+                self.glm_separate_by_fit(&mut d, &mut status, &mut rounds, s, g, partial_out, pool, ctx)?;
+            }
             let mut separated = vec![false; n0];
             let mut certificate = vec![0.0; n0];
             for &(k, z) in &rounds.tagged {
@@ -511,8 +580,12 @@ impl Session {
         }
         let (absorbed, gram) = if partial_out {
             self.absorber.set_weights(d.tw.as_deref(), pool, ctx)?;
-            let loose_tol = if k <= 4 { 5e-3 } else { 2e-3 };
-            if itol < loose_tol {
+            // Tolerance of the solve, and the share of a column's sum of squares that must be left
+            // for it to settle the question.
+            for (loose_tol, margin) in [(if k <= 4 { 5e-3 } else { 2e-3 }, 0.05), (1e-4, 2e-3)] {
+                if itol >= loose_tol {
+                    break;
+                }
                 let loose = self.absorber.residualize_ols(
                     &mut d.x,
                     k,
@@ -525,7 +598,7 @@ impl Session {
                     ctx,
                 )?;
                 let sumsq = &loose.col_stats.as_ref().expect("col_stats").sumsq;
-                if certain_full_rank(&loose.ss_res, sumsq, &loose.gram, k, 0.05) {
+                if certain_full_rank(&loose.ss_res, sumsq, &loose.gram, k, margin) {
                     return Ok(());
                 }
             }
@@ -591,14 +664,10 @@ impl Session {
         order.iter().enumerate().map(|(row, &kk)| !alive[kk as usize] && seed.is_none_or(|s| !s[row]) && y[row] == 0.0).collect()
     }
 
-    /// Poisson separation before IRLS, in rounds until a ReLU check finds nothing: the `fe` rule
-    /// (when the session did not apply it at prepare: [`Session::fe_rule_rows`]) on the sample
-    /// left by the previous round, then the ReLU check ([`separation::relu`]). ReLU converges
-    /// to some certificate of separation, not necessarily one of maximal support (on a field
-    /// panel without the `fe` rule it left rows of all-zero firm groups in the sample, and which
-    /// ones depended on rounding), so the rows it finds are dropped and the check is repeated
-    /// on the rest; certificates of successive rounds combine into one for all of them. Every
-    /// round drops its rows ([`Session::glm_drop`]) and re-runs the collinearity check.
+    /// Poisson separation before the fit: the `fe` rule (when the session did not apply it at
+    /// prepare: [`Session::fe_rule_rows`]), then the attempt to prove that nothing else is
+    /// separated ([`separation::rule_out`]). Without that proof the question is left to the fit
+    /// ([`SepRounds::undecided`]).
     #[allow(clippy::too_many_arguments)]
     fn glm_separate(
         &mut self,
@@ -606,68 +675,297 @@ impl Session {
         status: &mut [u8],
         itol: f64,
         inner_maxiter: usize,
-        restore_weights: bool,
         mut deferred_x_sumsq: Option<Vec<f64>>,
+        partial_out: bool,
         pool: &Pool,
         ctx: &Ctx,
     ) -> Result<SepRounds, RfError> {
-        let mut origin: Option<Vec<f64>> = None;
-        let mut out = SepRounds { tagged: Vec::new(), complete: true, iterations: 0 };
-        let mut seed: Option<Vec<bool>> = None;
-        let mut cert: Option<Vec<f64>> = None;
-        loop {
-            if !self.sep_fe {
-                let fe = self.fe_rule_rows(&d.y, seed.as_deref(), pool);
-                let nfe = fe.iter().filter(|v| **v).count();
-                if nfe > 0 {
-                    ctx.log(&format!("{{txt}}({nfe} observation{} separated by a fixed effect: all-zero outcomes in a group)", plural(nfe)));
-                    let sv = seed.get_or_insert_with(|| vec![false; d.n]);
-                    let cv = cert.get_or_insert_with(|| vec![0.0; d.n]);
-                    for ((s, c), f) in sv.iter_mut().zip(cv.iter_mut()).zip(fe) {
-                        if f {
-                            *s = true;
-                            *c = 1.0;
-                        }
+        let mut out = SepRounds { tagged: Vec::new(), complete: true, iterations: 0, undecided: false, origin: None };
+        if !self.sep_fe {
+            let fe = self.fe_rule_rows(&d.y, None, pool);
+            let nfe = fe.iter().filter(|v| **v).count();
+            if nfe > 0 {
+                ctx.log(&format!("{{txt}}({nfe} observation{} separated by a fixed effect: all-zero outcomes in a group)", plural(nfe)));
+                let mut origin: Vec<f64> = self.row_order().iter().map(|&k| f64::from(k)).collect();
+                out.tagged.extend((0..d.n).filter(|&i| fe[i]).map(|i| (origin[i] as u32, 1.0)));
+                self.glm_drop(d, &fe, &mut [&mut origin], pool, ctx)?;
+                out.origin = Some(origin);
+                self.glm_collinear(d, status, itol, inner_maxiter, partial_out, pool, ctx)?;
+                deferred_x_sumsq = None;
+            }
+        }
+        match separation::rule_out(self.absorber.as_mut(), d, deferred_x_sumsq.as_deref(), pool, ctx)? {
+            separation::RuledOut::Yes => out.iterations = 1,
+            separation::RuledOut::Undecided => out.undecided = true,
+            separation::RuledOut::NeedCollinear => {
+                self.glm_collinear(d, status, itol, inner_maxiter, partial_out, pool, ctx)?;
+                out.undecided = true;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The coupled Newton solver ([`newton::solve_poisson`]) handles `k` regressors.
+    fn newton_fits(&mut self, k: usize) -> bool {
+        k <= 32 && self.absorber.as_fe_solver_mut().is_some_and(|fe| k.saturating_mul(fe.structure().m).saturating_mul(8) <= (64 << 20))
+    }
+
+    /// Settles the candidates of a run ([`IrlsOut::sep_candidates`]): drops those with a
+    /// certificate of separation, and sets `cfg` up to continue the fit from `mu` and `eta`.
+    /// `Some(complete)` when the fit has converged and the rest of the sample stays, whatever its
+    /// steps say (see [`SepRounds::complete`]).
+    #[allow(clippy::too_many_arguments)]
+    fn glm_settle_candidates(
+        &mut self,
+        d: &mut GlmData,
+        status: &mut [u8],
+        mu: &mut Vec<f64>,
+        eta: &mut Vec<f64>,
+        out: &mut IrlsOut,
+        cfg: &mut IrlsCfg,
+        rounds: &mut SepRounds,
+        itol: f64,
+        pool: &Pool,
+        ctx: &Ctx,
+    ) -> Result<Option<bool>, RfError> {
+        let mut beta = Some(std::mem::take(&mut out.beta));
+        let mut done = None;
+        let fitted = out.converged.then_some(mu.as_slice());
+        let mut verdict = match out.sep_verdict.take() {
+            Some(v) => v,
+            None => separation::certify_candidates(self.absorber.as_mut(), d, &out.sep_candidates, fitted, cfg.inner_maxiter, cfg.partial_out, pool, ctx)?,
+        };
+        if out.converged && !matches!(verdict, separation::Certified::Separated(..)) {
+            // A separated row need not fall clearly in the last step, and there may be no certificate
+            // without it: only a search with every zero row as a candidate can end the matter.
+            if d.y.iter().zip(&out.sep_candidates).any(|(&y, &c)| y == 0.0 && c == 0.0) {
+                for (c, &y) in out.sep_candidates.iter_mut().zip(&d.y) {
+                    if y == 0.0 {
+                        *c = c.max(1.0);
                     }
                 }
+                verdict = separation::certify_candidates(self.absorber.as_mut(), d, &out.sep_candidates, fitted, cfg.inner_maxiter, cfg.partial_out, pool, ctx)?;
             }
-            if let Some(ref sv) = seed {
-                if sv.iter().any(|v| *v) {
-                    let orig = origin.get_or_insert_with(|| self.row_order().iter().map(|&k| f64::from(k)).collect());
-                    let cv = cert.as_deref().expect("cert initialized with seed");
-                    out.tagged.extend((0..d.n).filter(|&i| sv[i]).map(|i| (orig[i] as u32, cv[i])));
-                    self.glm_drop(d, sv, &mut [orig], pool, ctx)?;
-                    self.glm_collinear(d, status, itol, inner_maxiter, true, pool, ctx)?;
-                    deferred_x_sumsq = None;
+        }
+        if out.converged && matches!(verdict, separation::Certified::Unclear) {
+            verdict = self.glm_plain_verdict(d, cfg, pool, ctx)?;
+        }
+        match verdict {
+            separation::Certified::Separated(sep, z) => {
+                let n_sep = sep.iter().filter(|s| **s).count();
+                ctx.log(&format!("{{txt}}(dropped {n_sep} separated observation{} found in the fit)", plural(n_sep)));
+                let mut origin = rounds.origin.take().unwrap_or_else(|| self.row_order().iter().map(|&k| f64::from(k)).collect());
+                rounds.tagged.extend((0..d.n).filter(|&i| sep[i]).map(|i| (origin[i] as u32, z[i])));
+                self.glm_drop(d, &sep, &mut [mu, eta, &mut origin], pool, ctx)?;
+                rounds.origin = Some(origin);
+                let k = d.k;
+                self.glm_collinear(d, status, itol, cfg.inner_maxiter, cfg.partial_out, pool, ctx)?;
+                if d.k != k {
+                    beta = None;
                 }
+                cfg.exact = map_exact(&self.terms);
+                cfg.step_sep = Some(separation::STEP_LEVEL);
             }
-            let r = match separation::relu_with_collinear_cert(
-                self.absorber.as_mut(),
-                d,
-                inner_maxiter,
-                restore_weights,
-                deferred_x_sumsq.as_deref(),
-                pool,
-                ctx,
-            )? {
-                separation::ReluOutcome::NeedCollinear => {
-                    self.glm_collinear(d, status, itol, inner_maxiter, true, pool, ctx)?;
-                    deferred_x_sumsq = None;
-                    continue;
-                }
-                separation::ReluOutcome::Done(r) => {
-                    deferred_x_sumsq = None;
-                    r
-                }
+            verdict if out.converged => {
+                // Rows still fall although the deviance has settled, and they are not separated,
+                // or only nearly: beyond what the solver can tell.
+                done = Some(matches!(verdict, separation::Certified::Nothing));
+                cfg.step_sep = None;
+            }
+            // Too early to tell: judge the steps again when they are smaller.
+            _ => cfg.step_sep = cfg.step_sep.map(|level| 0.01 * level),
+        }
+        cfg.resume = Some(irls::Resume { beta, eps: out.eps, tol_in: out.tol_in });
+        Ok(done)
+    }
+
+    /// Which observations are separated depends on the regressors, the fixed effects and on where
+    /// y = 0, not on the size of the outcomes, the weights or the offset. When these spread the means
+    /// so far that the model's own fit cannot tell, this fits the indicator of y > 0 instead,
+    /// without weights or offset, and judges that fit. Leaves its own weights in the absorber.
+    fn glm_plain_verdict(&mut self, d: &GlmData, cfg: &IrlsCfg, pool: &Pool, ctx: &Ctx) -> Result<separation::Certified, RfError> {
+        let y: Vec<f64> = d.y.iter().map(|&y| if y > 0.0 { 1.0 } else { 0.0 }).collect();
+        let plain = GlmData {
+            family: d.family,
+            n: d.n,
+            y,
+            k: d.k,
+            x: d.x.clone(),
+            cols: d.cols.clone(),
+            sd_x: d.sd_x.clone(),
+            off: None,
+            tw: None,
+            pre_const_lny: None,
+        };
+        // Not too tight: the separated rows vanish in the end.
+        let tol = cfg.tol.max(1e-8);
+        let cfg = IrlsCfg {
+            tol,
+            maxiter: cfg.maxiter.max(SEP_MAXITER),
+            highest: 0.1 * tol,
+            start_tol: irls::START_INNER_TOL.max(tol),
+            log: false,
+            want_coefs: false,
+            lean_poisson_robust: false,
+            step_sep: None,
+            resume: None,
+            from_eta: false,
+            low_means: false,
+            ..*cfg
+        };
+        let ybar = wmean(&plain.y, None, pool);
+        let mut mu: Vec<f64> = plain.y.iter().map(|&y| 0.5 * (y + ybar)).collect();
+        let mut eta = vec![0.0; plain.n];
+        if cfg.partial_out {
+            self.absorber.set_weights(None, pool, ctx)?;
+        }
+        let newton = Cell::new(cfg.partial_out && self.newton_fits(plain.k));
+        let Some(mut out) = unless_stuck(solve(self.absorber.as_mut(), &newton, &plain, &mut mu, &mut eta, &cfg, None, pool, ctx))? else {
+            return Ok(separation::Certified::Unclear);
+        };
+        out.sep_certified = false;
+        if mu.len() != plain.n {
+            mu = eta.iter().map(|e| e.exp()).collect();
+        }
+        let mut out = self.glm_judge(&plain, &mu, out, &cfg, pool, ctx)?;
+        if out.sep_certified {
+            return Ok(separation::Certified::Nothing);
+        }
+        if let Some(verdict) = out.sep_verdict.take() {
+            return Ok(verdict);
+        }
+        let mut certify = |cand: &[f64]| {
+            separation::certify_candidates(self.absorber.as_mut(), &plain, cand, Some(&mu), cfg.inner_maxiter, cfg.partial_out, pool, ctx)
+        };
+        let verdict = certify(&out.sep_candidates)?;
+        if matches!(verdict, separation::Certified::Separated(..)) {
+            return Ok(verdict);
+        }
+        let all: Vec<f64> = plain.y.iter().zip(&out.sep_candidates).map(|(&y, &c)| if y == 0.0 { c.max(1.0) } else { 0.0 }).collect();
+        certify(&all)
+    }
+
+    /// Finishes an undecided separation check ([`SepRounds::undecided`]) where the fit itself
+    /// cannot: fits the model for the sake of its steps only, with the Newton solver or, where that
+    /// does not apply or gives up, with IRLS. Leaves the weights `d.tw` in the absorber.
+    #[allow(clippy::too_many_arguments)]
+    fn glm_separate_by_fit(
+        &mut self,
+        d: &mut GlmData,
+        status: &mut [u8],
+        rounds: &mut SepRounds,
+        s: &Spec,
+        g: &GlmOptions,
+        partial_out: bool,
+        pool: &Pool,
+        ctx: &Ctx,
+    ) -> Result<(), RfError> {
+        rounds.undecided = false;
+        let mut cfg = IrlsCfg {
+            tol: g.tol,
+            maxiter: g.maxiter.max(SEP_MAXITER),
+            highest: g.itol.min(0.1 * g.tol).max(1e-12),
+            start_tol: irls::START_INNER_TOL.max(g.tol),
+            inner_maxiter: s.maxiter,
+            exact: map_exact(&self.terms),
+            log: false,
+            sd_y: 1.0,
+            check_sep: false,
+            fixest: false,
+            last_step: Some(separation::LAST_STEP),
+            collinear: GlmCollinear::Ppmlhdfe,
+            partial_out,
+            ml_ltol: None,
+            ml_ll_const: 0.0,
+            init_mean: false,
+            has_const: partial_out,
+            want_coefs: false,
+            lean_poisson_robust: false,
+            step_sep: Some(separation::STEP_LEVEL),
+            resume: None,
+            from_eta: false,
+            low_means: false,
+        };
+        let ybar = wmean(&d.y, d.tw.as_deref(), pool);
+        let mut mu: Vec<f64> = d.y.iter().map(|&y| 0.5 * (y + ybar)).collect();
+        let mut eta = vec![0.0; d.n];
+        let newton = Cell::new(partial_out && self.newton_fits(d.k));
+        let complete = loop {
+            // Where this fit does not converge, that of the caller will report it.
+            let Some(mut out) = unless_stuck(solve(self.absorber.as_mut(), &newton, d, &mut mu, &mut eta, &cfg, None, pool, ctx))? else {
+                break false;
             };
-            out.iterations += r.iterations;
-            out.complete &= r.complete;
-            match r.separated {
-                Some(sep) => {
-                    seed = Some(sep);
-                    cert = Some(r.certificate);
+            rounds.iterations += out.iter - usize::from(cfg.resume.take().is_some());
+            self.glm_doubt(d, &mut mu, &eta, &mut out, pool);
+            if !out.sep_certified && out.sep_candidates.is_empty() {
+                out = self.glm_judge(d, &mu, out, &cfg, pool, ctx)?;
+            }
+            if out.sep_certified {
+                break true;
+            }
+            if let Some(complete) = self.glm_settle_candidates(d, status, &mut mu, &mut eta, &mut out, &mut cfg, rounds, g.itol, pool, ctx)? {
+                break complete;
+            }
+            cfg.start_tol = out.tol_in;
+            cfg.from_eta = true;
+        };
+        rounds.complete = complete;
+        if partial_out {
+            self.absorber.set_weights(d.tw.as_deref(), pool, ctx)?;
+        }
+        Ok(())
+    }
+
+    /// Completes a run that has not judged its own steps (IRLS, or Newton's where
+    /// [`Session::glm_doubt`] withdrew the verdict) with the verdict of
+    /// [`separation::judge_fit`]: `sep_certified` or `sep_candidates`.
+    fn glm_judge(&mut self, d: &GlmData, mu: &[f64], mut out: IrlsOut, cfg: &IrlsCfg, pool: &Pool, ctx: &Ctx) -> Result<IrlsOut, RfError> {
+        let before = self.absorber.weights().map(<[f64]>::to_vec);
+        let (terms, order) = (&self.terms, self.absorber.row_order().to_vec());
+        let levels = || level_codes(terms, &order);
+        // IRLS returns the weights of its last iteration and the residual of the working response,
+        // (y - mu) / mu - step.
+        let last = (out.w.len() == d.n && out.resid.len() == d.n).then(|| {
+            let mu_before = |i: usize| d.tw.as_deref().map_or(out.w[i], |t| out.w[i] / t[i]);
+            (0..d.n).map(|i| out.resid[i] - (d.y[i] - mu_before(i)) / mu_before(i)).collect::<Vec<f64>>()
+        });
+        match separation::judge_fit(self.absorber.as_mut(), d, mu, last, levels, cfg.inner_maxiter, cfg.partial_out, pool, ctx)? {
+            separation::Judged::Candidates(cand) => out.sep_candidates = cand,
+            separation::Judged::Settled(cand, verdict) => {
+                out.sep_candidates = cand;
+                out.sep_verdict = Some(verdict);
+            }
+            separation::Judged::Free => {
+                out.sep_certified = true;
+                if cfg.partial_out {
+                    self.absorber.set_weights(before.as_deref(), pool, ctx)?;
                 }
-                None => return Ok(out),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Withdraws the verdict of the Newton solver that no observation is separated where a zero row
+    /// has vanished ([`separation::vanishing`]): [`Session::glm_judge`] then looks at it again.
+    fn glm_doubt(&self, d: &GlmData, mu: &mut Vec<f64>, eta: &[f64], out: &mut IrlsOut, pool: &Pool) {
+        if !out.sep_certified {
+            return;
+        }
+        let from_eta = |mu: &mut Vec<f64>| {
+            mu.clear();
+            mu.extend(eta.iter().map(|e| e.exp()));
+        };
+        // The solver may have left the means in the absorber, as its weights.
+        let held = self.absorber.weights().filter(|w| mu.len() != d.n && d.tw.is_none() && w.len() == d.n);
+        if mu.len() != d.n && held.is_none() {
+            from_eta(mu);
+        }
+        let levels = || level_codes(&self.terms, self.absorber.row_order());
+        let rel = if out.fell { separation::VANISHED } else { separation::VANISHED_NEWTON };
+        if !separation::vanishing(d, held.unwrap_or(mu), levels, rel, pool).is_empty() {
+            out.sep_certified = false;
+            if mu.len() != d.n {
+                from_eta(mu);
             }
         }
     }
@@ -707,7 +1005,6 @@ impl Session {
         d.tw = self.weights.as_deref().map(|w| vcov::to_row_order(w, self.row_order(), pool)).transpose()?;
         d.n = map.len();
         d.pre_const_lny = None;
-        d.pre_sum_lg = None;
         for v in extra.iter_mut() {
             **v = pick(v);
         }
@@ -1099,9 +1396,9 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             }
         }
         let tw = self.weights.as_deref().map(|w| vcov::to_row_order(w, self.row_order(), pool)).transpose()?;
-        let (pre_const_lny, pre_sum_lg) = match pre_ylny_lg {
-            Some((sum_ylny_orig, sum_lg)) if fam == Family::Poisson && tw.is_none() && sum_ylny_orig.is_finite() && sum_lg.is_finite() => {
-                let pre_c = if sd_y == 1.0 {
+        let pre_const_lny = match pre_ylny_lg {
+            Some((sum_ylny_orig, _)) if fam == Family::Poisson && tw.is_none() && sum_ylny_orig.is_finite() => {
+                if sd_y == 1.0 {
                     Some(sum_ylny_orig)
                 } else {
                     let inv_sy = 1.0 / sd_y;
@@ -1112,12 +1409,11 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                     } else {
                         None
                     }
-                };
-                (pre_c, Some(sum_lg))
+                }
             }
-            _ => (None, None),
+            _ => None,
         };
-        let mut d = GlmData { family: fam, n: n0, y, k: nx, x, cols: (0..nx).collect(), sd_x, off: offset, tw, pre_const_lny, pre_sum_lg };
+        let mut d = GlmData { family: fam, n: n0, y, k: nx, x, cols: (0..nx).collect(), sd_x, off: offset, tw, pre_const_lny };
         let mut status = vec![STATUS_OK; nx];
         let defer_collinear = fam == Family::Poisson
             && g.separation.relu
@@ -1125,12 +1421,12 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             && nx > 0
             && d.tw.is_none()
             && !self.terms.is_empty()
-            && self.absorber.as_fe_solver_mut().is_some_and(|fe| fe.can_fuse_relu_iter1(nx));
+            && self.absorber.as_fe_solver_mut().is_some_and(|fe| fe.can_rule_out_separation(nx));
         let deferred_x_sumsq = if defer_collinear {
             Some((0..nx).map(|j| sums[2 + 2 * j + 1] / (d.sd_x[j] * d.sd_x[j])).collect())
         } else {
             // fixest / pyfixest rules: collinearity is decided in the first IRLS iteration, unless the
-            // ReLU separation check (pyfixest `ir`) runs first, on full-rank columns.
+            // The separation check (pyfixest `ir`) runs first, on full-rank columns.
             if g.collinear == GlmCollinear::Ppmlhdfe || g.separation.relu {
                 self.glm_collinear(&mut d, &mut status, g.itol, inner_maxiter, has_const || !self.terms.is_empty(), pool, ctx)?;
             }
@@ -1187,25 +1483,29 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         let has_const = !(s.noconstant && self.terms.is_empty());
         let partial_out = has_const || !self.terms.is_empty();
 
-        // Separation (relu; `fe` ran at prepare).
+        // Separation (relu; `fe` ran at prepare). What cannot be ruled out before the fit is settled
+        // by the fit's own steps: the main fit's, or, where that follows other rules (fixest or `ml`
+        // conventions), those of a fit of its own.
         let mut num_sep = 0u64;
-        // False when the ReLU check could not certify its result; the IRLS-step `mu` rule then
-        // runs as a fallback and the fit reports the incomplete check.
+        // False when it could not be settled; the fit then reports the incomplete check.
         let mut sep_complete = true;
+        let can_newton = fam == Family::Poisson && conv != GlmConvention::Fixest && ml.1.is_none() && !ml.0 && partial_out && g.collinear == GlmCollinear::Ppmlhdfe;
+        let mut in_fit: Option<SepRounds> = None;
         if g.separation.relu {
-            let rounds = self.glm_separate(&mut d, &mut status, g.itol, inner_maxiter, false, deferred_x_sumsq, pool, ctx)?;
+            let mut rounds = self.glm_separate(&mut d, &mut status, g.itol, inner_maxiter, deferred_x_sumsq, partial_out, pool, ctx)?;
+            if rounds.undecided && !can_newton {
+                self.glm_separate_by_fit(&mut d, &mut status, &mut rounds, s, g, partial_out, pool, ctx)?;
+            }
             sep_complete = rounds.complete;
             num_sep += rounds.tagged.len() as u64;
+            in_fit = rounds.undecided.then_some(SepRounds { tagged: Vec::new(), ..rounds });
         }
 
         // Initial values of mu: fixest's `family$initialize` in fixest mode (Poisson y + 0.1, on
         // the standardized scale; binomial (w*y + 1/2)/(w + 1) with the prior weights), else
         // ppmlhdfe `guess()` and, for logit, (y + 1/2)/2.
         let fixest = conv == GlmConvention::Fixest;
-        let can_newton = fam == Family::Poisson && !fixest && ml.1.is_none() && !ml.0 && partial_out && g.collinear == GlmCollinear::Ppmlhdfe;
-        let will_newton = can_newton
-            && d.k <= 32
-            && self.absorber.as_fe_solver_mut().is_some_and(|fe| d.k.saturating_mul(fe.structure().m).saturating_mul(8) <= (64 << 20));
+        let will_newton = can_newton && self.newton_fits(d.k);
         let defer_simple_mu =
             will_newton && fam == Family::Poisson && matches!(g.guess, Guess::Simple) && ml.3.is_none() && !ml.0 && !fixest && d.tw.is_none();
 
@@ -1297,8 +1597,9 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             exact: map_exact(&self.terms),
             log: g.log,
             sd_y,
-            check_sep: g.separation.mu || !sep_complete,
+            check_sep: g.separation.mu && !g.separation.relu,
             fixest,
+            last_step: (!fixest || g.separation.relu).then_some(separation::LAST_STEP),
             collinear: g.collinear,
             partial_out,
             ml_ltol: ml.1,
@@ -1307,6 +1608,10 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             has_const,
             want_coefs,
             lean_poisson_robust,
+            step_sep: in_fit.as_ref().map(|_| separation::STEP_LEVEL),
+            resume: None,
+            from_eta: false,
+            low_means: false,
         };
         let mut eta_u = par::take_f64_uninit(d.n)?;
         let mut eta = if will_newton {
@@ -1323,25 +1628,43 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             // SAFETY: every slot of `0..d.n` was zero-filled above.
             unsafe { par::assume_init(eta_u) }
         };
-        let run_solver = |abs: &mut dyn crate::absorber::Absorber,
-                          d: &GlmData,
-                          mu: &mut Vec<f64>,
-                          eta: &mut Vec<f64>,
-                          cfg: &IrlsCfg,
-                          init_simple: Option<f64>|
-         -> Result<IrlsOut, RfError> {
-            if will_newton {
-                if let Some(fe) = abs.as_fe_solver_mut() {
-                    if let Some(out) = newton::solve_poisson(fe, d, mu, eta, cfg, init_simple, pool, ctx)? {
-                        return Ok(out);
-                    }
-                }
-            }
-            irls::irls(abs, d, mu, eta, cfg, pool, ctx)
-        };
-        let mut out: IrlsOut = run_solver(self.absorber.as_mut(), &d, &mut mu, &mut eta, &cfg, init_simple)?;
+        let newton = Cell::new(will_newton);
+        let mut out: IrlsOut = solve(self.absorber.as_mut(), &newton, &d, &mut mu, &mut eta, &cfg, init_simple, pool, ctx)?;
         let mut iter = out.iter;
         let mut subiter = out.subiter;
+        if in_fit.is_some() {
+            self.glm_doubt(&d, &mut mu, &eta, &mut out, pool);
+        }
+        while let Some(rounds) = in_fit.as_mut().filter(|_| !out.sep_certified) {
+            if out.sep_candidates.is_empty() {
+                out = self.glm_judge(&d, &mu, out, &cfg, pool, ctx)?;
+                continue;
+            }
+            let before = rounds.tagged.len();
+            let done = self.glm_settle_candidates(&mut d, &mut status, &mut mu, &mut eta, &mut out, &mut cfg, rounds, g.itol, pool, ctx)?;
+            num_sep += (rounds.tagged.len() - before) as u64;
+            if let Some(complete) = done {
+                sep_complete = complete;
+                in_fit = None;
+            }
+            cfg.start_tol = out.tol_in;
+            cfg.from_eta = true;
+            out = solve(self.absorber.as_mut(), &newton, &d, &mut mu, &mut eta, &cfg, None, pool, ctx)?;
+            // The state to continue from was that of the run before: it is used once.
+            iter += out.iter - usize::from(cfg.resume.take().is_some());
+            subiter += out.subiter;
+            if in_fit.is_some() {
+                self.glm_doubt(&d, &mut mu, &eta, &mut out, pool);
+            }
+        }
+        if out.unsettled > 0.0 && cfg.step_sep.take().is_some() && !newton.get() {
+            // IRLS has stopped early to have its rows judged; none is separated.
+            cfg.start_tol = out.tol_in;
+            cfg.from_eta = true;
+            out = solve(self.absorber.as_mut(), &newton, &d, &mut mu, &mut eta, &cfg, None, pool, ctx)?;
+            iter += out.iter;
+            subiter += out.subiter;
+        }
         if out.n_sep > 0 {
             let n_sep = out.n_sep;
             ctx.log(&format!("{{txt}}(IRLS step detected {n_sep} separated observation{})", plural(n_sep)));
@@ -1362,8 +1685,9 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                 keep_columns(&mut d, &keep, pool)?;
             }
             cfg.check_sep = false;
+            cfg.from_eta = false;
             cfg.exact = map_exact(&self.terms);
-            out = run_solver(self.absorber.as_mut(), &d, &mut mu, &mut eta, &cfg, None)?;
+            out = solve(self.absorber.as_mut(), &newton, &d, &mut mu, &mut eta, &cfg, None, pool, ctx)?;
             iter += out.iter;
             subiter += out.subiter;
         }
@@ -1371,10 +1695,24 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             ctx.log("{txt}{hline 108}");
             ctx.log("{txt}(legend: {res}p{txt}: exact partial-out   {res}s{txt}: exact solver   {res}h{txt}: step-halving   {res}o{txt}: epsilon below tolerance)");
         }
+        let mut caveats = Vec::new();
+        if out.converged {
+            let checked = self.glm_check(&d, out, &mut mu, &mut eta, &mut cfg, has_const, !matches!(effective_vce, Vce::Unadjusted), pool, ctx)?;
+            out = checked.out;
+            iter += checked.iter;
+            subiter += checked.subiter;
+            caveats.extend(checked.caveats);
+        }
+        if out.converged && out.unsettled > 0.0 {
+            caveats.push(format!(
+                "warning: the last iteration still moved the linear predictor of some observations, by up to {} (totals, coefficients and standard errors have settled)",
+                fmt_e(out.unsettled, 1)
+            ));
+        }
         ctx.log(&format!("{{txt}}Converged in {iter} iterations and {subiter} HDFE sub-iterations (tol = {})", fmt_e(g.tol, 1)));
         ctx.check()?;
         let res = {
-            let fin = Finish { d: &d, out: &out, mu: &mu, eta: &eta, nx, sd_y, num_sep, sep_complete, iter, subiter, conv, mode, has_const, keep_unadjusted_vce };
+            let fin = Finish { d: &d, out: &out, mu: &mu, eta: &eta, nx, sd_y, num_sep, sep_complete, caveats: &caveats, iter, subiter, conv, mode, has_const, keep_unadjusted_vce };
             self.glm_finish(&fin, status, s, g, wb, pool, ctx)
         };
         par::recycle_f64(d.y);
@@ -1422,6 +1760,130 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             .collect())
     }
 
+    /// The final check of a fit ([`check`]). One that does not pass goes on with IRLS, which works the
+    /// coefficients out in every iteration, at tighter tolerances: it has stopped too early, or lost
+    /// track of its coefficients. If that does not help either, the best state comes back with a warning,
+    /// or is refused if it is too far off (for the fixest conventions, as not converged). One whose last
+    /// iteration still moved observations passes only if going on leaves the coefficients and standard
+    /// errors where they are. `robust`: these are not the classical ones.
+    #[allow(clippy::too_many_arguments)]
+    fn glm_check(
+        &mut self,
+        d: &GlmData,
+        mut out: IrlsOut,
+        mu: &mut Vec<f64>,
+        eta: &mut Vec<f64>,
+        cfg: &mut IrlsCfg,
+        constant: bool,
+        robust: bool,
+        pool: &Pool,
+        ctx: &Ctx,
+    ) -> Result<Checked, RfError> {
+        struct State {
+            gap: f64,
+            total: f64,
+            coef: f64,
+            se: f64,
+            out: IrlsOut,
+            mu: Vec<f64>,
+            eta: Vec<f64>,
+        }
+        // Loose tolerances of the user's leave larger gaps.
+        let loose = (1e3 * cfg.highest / check::TOTAL_GAP).max(1.0);
+        let (tol, highest) = (1e-2 * cfg.tol, (1e-2 * cfg.highest).max(1e-12));
+        let (mut best, mut least, mut stuck): (Option<State>, f64, usize) = (None, f64::INFINITY, 0);
+        let (mut iter, mut subiter) = (0, 0);
+        let mut before: Option<(Vec<f64>, Vec<f64>)> = None;
+        let mut low_means = false;
+        let fixest = cfg.fixest;
+        for round in 0.. {
+            if mu.len() != d.n {
+                *mu = eta.iter().map(|e| e.exp()).collect();
+            }
+            let total = check::total_gap(d, mu, eta, &self.terms, self.absorber.row_order(), constant, pool);
+            let check::CoefGap { coef: [short, drift, noise], se, allowed, ses } =
+                check::coef_gap(d, &out, mu, eta, &self.terms, self.absorber.row_order(), robust, pool);
+            if ctx.verbose >= 2 {
+                ctx.log(&format!("fixreg: final check: totals differ by up to {total:.1e}, coefficients (1 = error allowed) by {short:.1e}, {drift:.1e} and {noise:.1e}, standard errors (relative) by {se:.1e}"));
+            }
+            let mut coef = [short, drift, noise].into_iter().fold(0.0, check::worst);
+            // A fit that is good but for observations that still move goes on as it is: lower means make the
+            // weighted least squares harder, and there is nothing to gain from them.
+            low_means |= !(total <= loose * check::TOTAL_GAP && coef <= loose && se <= check::SE_REL);
+            if out.unsettled > 0.0 && d.k > 0 {
+                let allowed_se: Vec<f64> = ses.iter().map(|s| check::SE_REL * s).collect();
+                let step = before.as_ref().map_or(f64::INFINITY, |(b, s)| check::worst(check::moved(&out.beta, b, &allowed), check::moved(&ses, s, &allowed_se)));
+                if ctx.verbose >= 2 {
+                    ctx.log(&format!("fixreg: final check: observations moved by {:.1e}, estimates (1 = error allowed) by {step:.1e}", out.unsettled));
+                }
+                coef = check::worst(coef, step);
+            }
+            before = Some((out.beta.clone(), ses));
+            if total <= loose * check::TOTAL_GAP && coef <= loose && se <= check::SE_REL {
+                return Ok(Checked { out, caveats: Vec::new(), iter, subiter });
+            }
+            let gap = check::worst(check::worst(coef, total / check::TOTAL_GAP), se / check::SE_REL);
+            let gap = if gap.is_nan() { f64::INFINITY } else { gap };
+            // Nearly separated samples get closer by a constant factor only, and not in every round.
+            if gap <= 0.5 * least {
+                (least, stuck) = (gap, 0);
+            } else {
+                stuck += 1;
+            }
+            if best.as_ref().is_none_or(|b| gap < b.gap) {
+                best = Some(State { gap, total, coef, se, out, mu: mu.clone(), eta: eta.clone() });
+            }
+            if round == check::ROUNDS || stuck == check::STUCK {
+                break;
+            }
+            (cfg.from_eta, cfg.low_means, cfg.check_sep, cfg.step_sep, cfg.ml_ltol) = (true, low_means, false, None, None);
+            (cfg.tol, cfg.highest, cfg.start_tol) = (tol, highest, highest);
+            // Not fixest's few iterations: this is about the maximum, which is the same for both.
+            if cfg.fixest {
+                (cfg.fixest, cfg.maxiter) = (false, cfg.maxiter.max(1000));
+            }
+            match solve(self.absorber.as_mut(), &Cell::new(false), d, mu, eta, cfg, None, pool, ctx) {
+                Ok(next) if next.converged => out = next,
+                Ok(_) | Err(RfError::Code(430, _)) => break,
+                Err(e) => return Err(e),
+            }
+            iter += out.iter;
+            subiter += out.subiter;
+        }
+        let State { total, coef, se, mut out, mu: best_mu, eta: best_eta, .. } = best.expect("set in the first round");
+        (*mu, *eta) = (best_mu, best_eta);
+        // While observations still move, the accuracy found holds for the coefficients of that iteration
+        // only: heavy groups can leave the light observations in them undetermined.
+        if total <= loose * check::TOTAL_GAP && coef <= check::COEF_WARN * loose && se <= check::COEF_WARN * check::SE_REL && out.unsettled == 0.0 {
+            let caveat = if coef > loose {
+                format!(
+                    "warning: regressors are nearly collinear; the coefficients are accurate only to about {} times the larger of the coefficient and its robust standard error, and standard errors can be less accurate",
+                    fmt_e(check::COEF_LEFT * coef * check::COEF_REL, 1)
+                )
+            } else {
+                format!(
+                    "warning: standard errors depend on observations with fitted means of next to 0, and are accurate only to about {} times their size",
+                    fmt_e(check::COEF_LEFT * se, 1)
+                )
+            };
+            return Ok(Checked { out, caveats: vec![caveat], iter, subiter });
+        }
+        if fixest {
+            out.converged = false;
+            return Ok(Checked { out, caveats: Vec::new(), iter, subiter });
+        }
+        let what = if total <= loose * check::TOTAL_GAP && out.unsettled > 0.0 {
+            format!("the last iteration still moved observations by up to {}, and coefficients with them", fmt_e(out.unsettled, 1))
+        } else if total <= loose * check::TOTAL_GAP && coef <= check::COEF_WARN * loose {
+            format!("the standard errors depend on observations with fitted means of next to 0, and are off by up to {} times their size", fmt_e(se, 1))
+        } else if total <= loose * check::TOTAL_GAP {
+            format!("the coefficients are {} times as far from those of the maximum as the tolerances allow", fmt_e(coef, 1))
+        } else {
+            format!("the actual and the fitted total of a group or regressor differ by {} (relative), so it is not the maximum", fmt_e(total, 1))
+        };
+        Err(RfError::Code(430, format!("Failed to converge: at the point where the fit stopped, {what}")))
+    }
+
     /// Final beta, VCE, statistics and outputs (ppmlhdfe `GLM::solve` after IRLS).
     #[allow(clippy::too_many_arguments)]
     fn glm_finish(
@@ -1434,7 +1896,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         pool: &Pool,
         ctx: &Ctx,
     ) -> Result<(EstResult, Option<crate::wildboot::WildBootResult>, Option<GlmParts>, Option<GlmEngineExtra>), RfError> {
-        let Finish { d, out, mu, eta, nx, sd_y, num_sep, sep_complete, iter, subiter, conv, mode, has_const, keep_unadjusted_vce } = *f;
+        let Finish { d, out, mu, eta, nx, sd_y, num_sep, sep_complete, caveats, iter, subiter, conv, mode, has_const, keep_unadjusted_vce } = *f;
         let fam = d.family;
         let n = d.n;
         let k = d.k;
@@ -1601,7 +2063,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                 gxx[l * k + j] = 0.0;
             }
         }
-        let (inv_xx, dropped) = vcov::invsym(&gxx, k, INVSYM_TOL);
+        let (mut inv_xx, dropped) = vcov::invsym(&gxx, k, INVSYM_TOL);
         let mut beta = out.beta.clone();
         let mut resid_owned: Option<Vec<f64>> = None;
         let new_drops = dropped.iter().zip(&out.excluded).any(|(&dr, &ex)| dr && !ex);
@@ -1643,30 +2105,77 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             return Ok((EstResult::default(), None, Some(parts), None));
         }
         let dof = dof::estimate_dof_with_sorted(&self.terms, Some(&self.term_sorted), &self.clusters, n, &s.dof, s.want_groupvar, true, pool);
-        let bread = if has_const { vcov::inv_ext(&inv_xx, k, &xbar, big_n) } else { inv_xx.clone() };
-        let fill_row = |i: usize, a: &mut [f64]| {
-            let row = &block[i * r..(i + 1) * r];
-            for j in 0..k {
-                a[j] = if has_const { row[1 + j] + xbar[j] } else { row[1 + j] };
+        // Nearly collinear regressors go through an orthonormal basis, and so do the rows, `inv_xx` and
+        // `bread`, with the constant at the means; `posted` leads from there to V.
+        let ill = !block.is_empty() && vcov::inflation(&gxx, &inv_xx, k, &xbar, big_n) > vcov::INFLATED;
+        let psd = matches!(&vce, Vce::Kernel(kv) if kv.psd != Psd::None);
+        let net = |i: usize, a: &mut [f64]| {
+            a.copy_from_slice(&block[i * r + 1..(i + 1) * r]);
+            w[i] * cw
+        };
+        let basis = if ill && !psd { vcov::Basis::new(&gxx, k, &dropped, n, net, pool) } else { None };
+        // The regressors net of the fixed effects and their means, in the basis.
+        let net = |i: usize, a: &mut [f64]| {
+            net(i, a);
+            if let Some(b) = &basis {
+                b.turn(a);
             }
+        };
+        let means = basis.as_ref().map(|b| {
+            inv_xx.clone_from(&b.inner);
+            let mut m = xbar.clone();
             if has_const {
+                b.turn(&mut m);
+            }
+            m
+        });
+        let bread = match (has_const, &basis) {
+            (false, _) => inv_xx.clone(),
+            (true, None) => vcov::inv_ext(&inv_xx, k, &xbar, big_n),
+            (true, Some(_)) => vcov::inv_ext(&inv_xx, k, &vec![0.0; k], big_n),
+        };
+        // The variance in the basis, for the Wald test, and the rounding error of V where it can matter.
+        let (v_test, rounding) = (RefCell::new(None), Cell::new(0.0));
+        let posted = |v: Vec<f64>| match (&basis, &means) {
+            (Some(b), Some(m)) => {
+                let (out, error) = b.back(&v, msize, m);
+                rounding.set(error);
+                v_test.replace(Some(v));
+                out
+            }
+            _ => v,
+        };
+        let sandwich = |meat: &[f64], scale: f64| {
+            if ill && basis.is_none() {
+                rounding.set(vcov::sandwich_rounding(&bread, meat, msize));
+            }
+            posted(vcov::sandwich(&bread, meat, msize, scale))
+        };
+        let fill_row = |i: usize, a: &mut [f64]| {
+            net(i, &mut a[..k]);
+            if has_const {
+                if basis.is_none() {
+                    a.iter_mut().zip(&xbar).for_each(|(a, m)| *a += m);
+                }
                 a[k] = 1.0;
             }
         };
         let mut notes = Vec::new();
         if !out.converged {
-            notes.push(format!(
-                "Absence of convergence: maximum number of IRLS iterations reached ({}). Final deviance: {}.",
-                g.maxiter,
-                out.deviance * sd_y
-            ));
+            let why = if iter < g.maxiter {
+                "the fit has stopped before the maximum of the likelihood".to_string()
+            } else {
+                format!("maximum number of IRLS iterations reached ({})", g.maxiter)
+            };
+            notes.push(format!("Absence of convergence: {why}. Final deviance: {}.", out.deviance * sd_y));
         }
         if !sep_complete {
             notes.push(
-                "warning: the ReLU separation check did not converge; the IRLS-step (mu) rule was applied instead, and separated observations may remain in the sample (e(separation_complete) = 0)"
+                "warning: the separation check could not be completed; no observation was dropped without proof, so separated observations may remain in the sample (e(separation_complete) = 0)"
                     .to_string(),
             );
         }
+        notes.extend_from_slice(caveats);
         let mut df_r = big_n - dof.df_a as f64 - df_m;
         let mut n_clust: Option<(f64, Vec<f64>)> = None;
         let row_order = self.absorber.row_order();
@@ -1680,17 +2189,17 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             e[i] * (w[i] * cw)
         };
         let mut v_s = match &vce {
-            Vce::Unadjusted => bread.iter().map(|v| v * cw / sd_y).collect::<Vec<f64>>(),
+            Vce::Unadjusted => posted(bread.iter().map(|v| v * cw / sd_y).collect()),
             Vce::Robust => {
-                if let (Some((meat, ..)), false) = (&fused_pr, new_drops) {
-                    vcov::sandwich(&bread, meat, msize, big_n / (big_n - 1.0))
+                if let (Some((meat, ..)), false, None) = (&fused_pr, new_drops, &basis) {
+                    sandwich(meat, big_n / (big_n - 1.0))
                 } else {
                     let meat = vcov::robust_meat(n, msize, pool, |i, a| {
                         fill_row(i, a);
                         let sc = e[i] * (w[i] * cw);
                         if fw { sc * sc / tw.map_or(1.0, |t| t[i]) } else { sc * sc }
                     });
-                    vcov::sandwich(&bread, &meat, msize, big_n / (big_n - 1.0))
+                    sandwich(&meat, big_n / (big_n - 1.0))
                 }
             }
             Vce::Cluster(_) => {
@@ -1699,8 +2208,9 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                 } else {
                     let dims: Vec<ClusterCodes> = self.clusters.iter().map(|c| ClusterCodes { codes: &c.codes, g: c.g }).collect();
                     let meat = vcov::multiway_meat(&dims, row_order, msize, pool, score)?;
-                    let mut v = vcov::sandwich(&bread, &meat, msize, g_min / (g_min - 1.0));
+                    let mut v = sandwich(&meat, g_min / (g_min - 1.0));
                     if self.clusters.len() > 1 && vcov::fix_psd(&mut v, msize, false) {
+                        v_test.replace(None);
                         notes.push("Warning: VCV matrix was non-positive semi-definite; adjustment from Cameron, Gelbach & Miller applied.".to_string());
                     }
                     v
@@ -1713,14 +2223,14 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                 let h_fe = stata_vce::fe_leverage(&self.terms, self.has_intercept(), Some(&w_kept), n, ctx, pool)?;
                 let h_fe = vcov::to_row_order(&h_fe, row_order, pool)?;
                 let meat = vcov::robust_meat(n, msize, pool, |i, a| {
-                    let row = &block[i * r..(i + 1) * r];
-                    let q: f64 = (0..k).map(|p| row[1 + p] * (0..k).map(|c| inv_xx[p * k + c] * row[1 + c]).sum::<f64>()).sum();
+                    net(i, &mut a[..k]);
+                    let q: f64 = (0..k).map(|p| a[p] * (0..k).map(|c| inv_xx[p * k + c] * a[c]).sum::<f64>()).sum();
                     fill_row(i, a);
                     let tau = if fw { tw.map_or(1.0, |t| t[i]) } else { 1.0 };
                     let wv_i = w[i] * cw;
                     stata_vce::hc_mult(hc3, e[i] * wv_i, tau, h_fe[i] + wv_i * q)
                 });
-                vcov::sandwich(&bread, &meat, msize, 1.0)
+                sandwich(&meat, 1.0)
             }
             Vce::Crv3(_) => {
                 let kept: Vec<usize> = (0..k).filter(|&j| !dropped[j]).collect();
@@ -1757,6 +2267,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                     glm_tol: g.tol.min(1e-10),
                     glm_maxiter: g.maxiter,
                     collin_tol: crate::fit::FitSpec::default().collin_tol,
+                    separation: g.separation,
                 };
                 let kk = kept.len();
                 let target: Vec<f64> = bk.iter().copied().chain(std::iter::once(b0_s)).collect();
@@ -1881,8 +2392,10 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                 // reghdfe's formula with ppmlhdfe's asymptotic factor T/(T-1).
                 let (meat, bw_used, dk_notes) = stata_vce::dkraay_reghdfe(&self.clusters[0], *bw, row_order, msize, pool, score)?;
                 notes.extend(dk_notes);
-                let mut v = vcov::sandwich(&bread, &meat, msize, g_min / (g_min - 1.0));
-                vcov::fix_psd(&mut v, msize, false);
+                let mut v = sandwich(&meat, g_min / (g_min - 1.0));
+                if vcov::fix_psd(&mut v, msize, false) {
+                    v_test.replace(None);
+                }
                 extra.push(("dkraay_bw", bw_used as f64));
                 v
             }
@@ -1895,7 +2408,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                 // ivreg2's meat with Z = X~ on b_i = (x~_i, 1); psd0/psda on the x~ block.
                 let mut meat = plan.meat(1, msize, big_n, false, pool, |i, bz| {
                     bz[0] = e[i];
-                    bz[1..=k].copy_from_slice(&block[i * r + 1..(i + 1) * r]);
+                    net(i, &mut bz[1..=k]);
                     if has_const {
                         bz[1 + k] = 1.0;
                     }
@@ -1908,7 +2421,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                         meat[(ab / k) * msize + ab % k] = sx[ab];
                     }
                 }
-                let meat = if has_const { ols::shift_constant(&meat, msize, &xbar) } else { meat };
+                let meat = if has_const && basis.is_none() { ols::shift_constant(&meat, msize, &xbar) } else { meat };
                 let adj = match plan.n_clust() {
                     Some(gc) => gc / (gc - 1.0),
                     None => big_n / (big_n - 1.0),
@@ -1922,32 +2435,42 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                 macros.push(("kernel".into(), plan.kernel.name().into()));
                 macros.push(("bwchoice".into(), plan.bwchoice.clone()));
                 notes.append(&mut plan.notes);
-                vcov::sandwich(&bread, &meat, msize, adj)
+                sandwich(&meat, adj)
             }
             Vce::Conley(cv) => {
                 let (meat, cutoff) = stata_vce::conley_meat(cv, &self.vdata, row_order, msize, pool, score)?;
                 extra.push(("cutoff", cutoff));
-                vcov::sandwich(&bread, &meat, msize, big_n / (big_n - 1.0))
+                sandwich(&meat, big_n / (big_n - 1.0))
             }
         };
         if matches!(vce, Vce::Cluster(_) | Vce::Crv3(_) | Vce::Dkraay { .. }) {
             df_r = df_r.min(g_min - 1.0);
             n_clust = Some((g_min, cluster_list()));
         }
+        // Wald test on the non-constant coefficients, or on those of the basis, all of which are 0 together.
+        let v_test = v_test.take();
+        let b_test = match (&basis, &v_test) {
+            (Some(b), Some(_)) => b.coefs(&beta),
+            _ => beta.clone(),
+        };
+        if rounding.get() > check::SE_REL {
+            notes.push(format!(
+                "warning: regressors are nearly collinear; the standard errors are accurate only to about {} times their size",
+                fmt_e(rounding.get(), 1)
+            ));
+        }
         // Stata posts V only when it is exactly symmetric.
         vcov::make_symmetric(&mut v_s, msize);
-
-        // Wald test on the non-constant coefficients.
         let kept_idx: Vec<usize> = (0..k).filter(|&j| !dropped[j]).collect();
         let mut wald = f64::NAN;
         if !kept_idx.is_empty() {
-            let vkk = sub_block(&v_s, msize, &kept_idx);
+            let vkk = sub_block(v_test.as_ref().unwrap_or(&v_s), msize, &kept_idx);
             let kk = kept_idx.len();
             let (inv_v, dv) = vcov::invsym(&vkk, kk, INVSYM_TOL);
             if dv.iter().any(|v| *v) {
                 notes.push("warning: missing F statistic; dropped variables due to collinearity or too few clusters".to_string());
             } else {
-                let bk: Vec<f64> = kept_idx.iter().map(|&j| beta[j]).collect();
+                let bk: Vec<f64> = kept_idx.iter().map(|&j| b_test[j]).collect();
                 wald = (0..kk).map(|a| (0..kk).map(|b| bk[a] * inv_v[a * kk + b] * bk[b]).sum::<f64>()).sum::<f64>() / df_m;
                 if !wald.is_finite() {
                     notes.push("warning: missing F statistic".to_string());
@@ -1997,6 +2520,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         if has_const && fam == Family::Poisson {
             b_raw[k] += sd_y.ln();
         }
+        let bread = posted(bread);
         let v_raw: Vec<f64> = (0..msize * msize).map(|ab| v_s[ab] / (sx[ab / msize] * sx[ab % msize])).collect();
         let oim_raw: Vec<f64> = (0..msize * msize).map(|ab| (bread[ab] * cw / sd_y) / (sx[ab / msize] * sx[ab % msize])).collect();
         let k_all = nx + usize::from(has_const);
@@ -2379,6 +2903,8 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             deviance: out.deviance * sd_y,
             iterations: iter,
             converged: out.converged,
+            separation_open: !f.sep_complete,
+            caveats: f.caveats.to_vec(),
         })
     }
 }
@@ -2394,6 +2920,8 @@ struct Finish<'a> {
     sd_y: f64,
     num_sep: u64,
     sep_complete: bool,
+    /// Warnings about the accuracy of the fit.
+    caveats: &'a [String],
     iter: usize,
     subiter: usize,
     conv: GlmConvention,

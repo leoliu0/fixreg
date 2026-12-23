@@ -168,6 +168,7 @@ impl Sim {
             glm_tol: 1e-12,
             glm_maxiter: 100,
             collin_tol: 1e-9,
+            separation: Separation::default(),
         }
     }
 
@@ -334,6 +335,31 @@ fn lost_coefficient_is_an_error() {
     }
 }
 
+/// Only one cluster keeps x2 from separating observations: outside it x2 is 1 on some rows with a zero
+/// outcome and 0 elsewhere. The refit without that cluster has no estimate of the coefficient.
+#[test]
+fn separation_without_a_cluster_is_an_error() {
+    let mut s = sim(1200, 12, 5);
+    for i in 0..s.n {
+        if s.cluster[i] != 4 {
+            s.x2[i] = f64::from(s.ycount[i] == 0.0 && i % 2 == 0);
+        }
+    }
+    let c = Case { model: JkModel::Poisson, iv: false, weighted: false, offset: false, fe: Fe::Cross };
+    let zero = [0.0; 4];
+    let k = n_coef(&s.problem(c, &zero));
+    let mut p = s.problem(c, &zero[..k]);
+    p.separation = Separation { relu: true, mu: false };
+    for threads in [1, 6] {
+        match run(&p, &s.cluster, s.g, threads, Path::Auto, None) {
+            Err(RfError::InvalidInput(m)) => assert!(m.contains("x[1]") && m.contains("cluster 4 "), "{m}"),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+    p.separation = Separation::default();
+    eprintln!("without the check: {:?}", run(&p, &s.cluster, s.g, 1, Path::Auto, None).map(|b| b[4 * k..5 * k].to_vec()));
+}
+
 #[test]
 fn interrupt_stops_the_refits() {
     let s = sim(1200, 12, 9);
@@ -444,6 +470,7 @@ fn matches_pyfixest() {
             glm_tol: 1e-13,
             glm_maxiter: 100,
             collin_tol: 1e-9,
+            separation: Separation::default(),
         };
         let k = full.coef.len();
         let betas = run(&p, &cl, g_count, 4, Path::Auto, None).unwrap();
@@ -500,6 +527,7 @@ fn timing_1m() {
         glm_tol: 1e-8,
         glm_maxiter: 25,
         collin_tol: 1e-9,
+        separation: Separation::default(),
     };
     let time = |what: &str, p: &JkProblem, g: usize, path: Path, workers: Option<usize>| {
         let cl: Vec<u32> = indiv.iter().map(|&i| (i as usize % g) as u32).collect();

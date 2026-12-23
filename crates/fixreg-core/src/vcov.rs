@@ -264,6 +264,149 @@ pub(crate) fn sandwich(d: &[f64], meat: &[f64], k: usize, scale: f64) -> Vec<f64
     v
 }
 
+/// Largest variance inflation factor up to which variances are computed the plain way: beyond, by a [`Basis`].
+pub(crate) const INFLATED: f64 = 1e3;
+
+/// Largest variance inflation factor for the inverse `inv` of the cross products `g` (k x k) of the
+/// regressors net of their `means` over `n` observations; it is that of the regressors as they are, which
+/// is what a [`sandwich`] with a constant is about (without one there are no `means`).
+pub(crate) fn inflation(g: &[f64], inv: &[f64], k: usize, means: &[f64], n: f64) -> f64 {
+    let level = |a: usize| means.get(a).map_or(0.0, |m| n * m * m);
+    (0..k).map(|a| (g[a * k + a] + level(a)) * inv[a * k + a]).fold(0.0, f64::max)
+}
+
+/// Bound on the relative rounding error of the variances in D M D (m x m). It grows with the variance
+/// inflation factor, but can be far larger: where an observation that is fitted next to perfectly is all
+/// that tells two regressors apart, next to nothing is left of terms that cancel each other.
+pub(crate) fn sandwich_rounding(d: &[f64], meat: &[f64], m: usize) -> f64 {
+    let abs = |v: &[f64]| v.iter().map(|x| x.abs()).collect::<Vec<f64>>();
+    let (v, terms) = (sandwich(d, meat, m, 1.0), sandwich(&abs(d), &abs(meat), m, 1.0));
+    (0..m).map(|a| ROUNDING * share(terms[a * m + a], v[a * m + a])).fold(0.0, f64::max)
+}
+
+const ROUNDING: f64 = 8.0 * f64::EPSILON;
+
+/// `part` in units of `whole`; 0 of anything is 0.
+fn share(part: f64, whole: f64) -> f64 {
+    if part == 0.0 { 0.0 } else { part / whole.abs() }
+}
+
+/// Nearly collinear regressors X in terms of orthonormal ones, X T. The variance of the coefficients of X T
+/// loses no digits, and that of the coefficients b = T c of X follows from it. All in all the relative
+/// rounding error is of the order of the square root of the variance inflation factor.
+pub(crate) struct Basis {
+    k: usize,
+    /// k x k, upper triangular, with rows and columns of 0 for the dropped regressors, and its inverse.
+    t: Vec<f64>,
+    u: Vec<f64>,
+    /// Cross products of X T, the identity but for rounding errors in T, and their inverse.
+    pub(crate) cross: Vec<f64>,
+    pub(crate) inner: Vec<f64>,
+}
+
+impl Basis {
+    /// From the cross products `g` of X; `fill(i, a)` writes its row i into a and returns the weight. None if
+    /// they are not positive definite without the dropped columns.
+    pub(crate) fn new(g: &[f64], k: usize, dropped: &[bool], n: usize, fill: impl Fn(usize, &mut [f64]) -> f64 + Sync, pool: &Pool) -> Option<Basis> {
+        let keep: Vec<usize> = (0..k).filter(|&j| !dropped[j]).collect();
+        let q = keep.len();
+        let scale: Vec<f64> = keep.iter().map(|&j| g[j * k + j].sqrt()).collect();
+        // The Cholesky factor L of the scaled cross products and, row by row, its inverse.
+        let (mut l, mut inv) = (vec![0.0; q * q], vec![0.0; q * q]);
+        for i in 0..q {
+            for j in 0..=i {
+                let s = g[keep[i] * k + keep[j]] / (scale[i] * scale[j]) - (0..j).map(|p| l[i * q + p] * l[j * q + p]).sum::<f64>();
+                l[i * q + j] = if i == j { s.sqrt() } else { s / l[j * q + j] };
+            }
+            if l[i * q + i].is_nan() || l[i * q + i] <= 0.0 {
+                return None;
+            }
+            for j in 0..=i {
+                let s = f64::from(u8::from(i == j)) - (j..i).map(|p| l[i * q + p] * inv[p * q + j]).sum::<f64>();
+                inv[i * q + j] = s / l[i * q + i];
+            }
+        }
+        let (mut t, mut u) = (vec![0.0; k * k], vec![0.0; k * k]);
+        for i in 0..q {
+            for j in 0..=i {
+                t[keep[j] * k + keep[i]] = inv[i * q + j] / scale[j];
+                u[keep[j] * k + keep[i]] = l[i * q + j] * scale[i];
+            }
+        }
+        let mut basis = Basis { k, t, u, cross: Vec::new(), inner: Vec::new() };
+        basis.cross = robust_meat(n, k, pool, |i, a| {
+            let w = fill(i, a);
+            basis.turn(a);
+            w
+        });
+        let (inner, lost) = invsym(&basis.cross, k, INVSYM_TOL);
+        basis.inner = inner;
+        (lost == dropped).then_some(basis)
+    }
+
+    /// Makes the row x of X one of X T; also X's means.
+    pub(crate) fn turn(&self, x: &mut [f64]) {
+        for b in (0..self.k).rev() {
+            x[b] = (0..=b).map(|a| self.t[a * self.k + b] * x[a]).sum();
+        }
+    }
+
+    /// Column b of T: the regressor b of X T.
+    pub(crate) fn column(&self, b: usize) -> impl Iterator<Item = f64> + '_ {
+        (0..self.k).map(move |a| self.t[a * self.k + b])
+    }
+
+    /// The coefficients c of X T with T c = `b`.
+    pub(crate) fn coefs(&self, b: &[f64]) -> Vec<f64> {
+        self.u.chunks_exact(self.k).map(|row| row.iter().zip(b).map(|(u, b)| u * b).sum()).collect()
+    }
+
+    /// T A, whose row a gives b[a] from what A gives c from.
+    pub(crate) fn rows(&self, a: &[f64]) -> Vec<f64> {
+        matmul(&self.t, a, self.k)
+    }
+
+    /// The diagonal of T A T' for `ta` = T A.
+    pub(crate) fn diagonal(&self, ta: &[f64]) -> Vec<f64> {
+        let k = self.k;
+        (0..k).map(|a| (0..k).map(|b| ta[a * k + b] * self.t[a * k + b]).sum()).collect()
+    }
+
+    /// The variance of b = T c from that of c, `v` (m x m), and a bound on the relative rounding error of
+    /// its diagonal. With a constant (m > k), `v` has that at the means of the regressors, which are
+    /// `means` for X T.
+    pub(crate) fn back(&self, v: &[f64], m: usize, means: &[f64]) -> (Vec<f64>, f64) {
+        let k = self.k;
+        let t: Vec<f64> = (0..m * m)
+            .map(|p| match (p / m, p % m) {
+                (a, b) if a < k && b < k => self.t[a * k + b],
+                (a, b) if b < k => -means[b] * f64::from(u8::from(a == k)),
+                (a, b) => f64::from(u8::from(a == b)),
+            })
+            .collect();
+        let quadratic = |t: &[f64], v: &[f64]| {
+            let turned: Vec<f64> = (0..m * m).map(|p| t[(p % m) * m + p / m]).collect();
+            matmul(&matmul(t, v, m), &turned, m)
+        };
+        let mut out = quadratic(&t, v);
+        make_symmetric(&mut out, m);
+        // Two sources: this product, and the rows x T, whose terms cancel each other: they are off by
+        // rounding errors in the terms, times the size of the scores of X (the diagonal of u'vu).
+        let abs = |v: &[f64]| v.iter().map(|x| x.abs()).collect::<Vec<f64>>();
+        let (t, terms) = (abs(&t), quadratic(&abs(&t), &abs(v)));
+        let u = |a: usize, b: usize| self.u[a * k + b];
+        let score = |c: usize| (0..k).map(|a| u(a, c) * (0..k).map(|b| v[a * m + b] * u(b, c)).sum::<f64>()).sum::<f64>().abs().sqrt();
+        let scores: Vec<f64> = (0..k).map(score).collect();
+        let off: Vec<f64> = (0..k).map(|b| (0..=b).map(|c| self.t[c * k + b].abs() * scores[c]).sum()).collect();
+        let error = |a: usize| {
+            let rows = t[a * m..a * m + k].iter().zip(&off).map(|(t, o)| t * o).sum::<f64>();
+            ROUNDING * (share(terms[a * m + a], out[a * m + a]) + 2.0 * share(rows, out[a * m + a].abs().sqrt()))
+        };
+        let error = (0..m).map(error).fold(0.0, f64::max);
+        (out, error)
+    }
+}
+
 /// Adds a*a^T*s into the m x m row-major accumulator (upper triangle only).
 #[inline]
 pub(crate) fn add_outer_upper(acc: &mut [f64], a: &[f64], s: f64, m: usize) {
