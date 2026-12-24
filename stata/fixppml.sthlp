@@ -266,7 +266,7 @@ be within about 1e-6 of those of the maximum, relative to the larger of the coef
 error. If nearly collinear regressors do not allow that, a warning tells how accurate they are; if they can be off
 by more than about 1e-4, {cmd:fixppml} stops with r(430). The variances of nearly collinear regressors are computed
 from an orthogonal basis, as rounding errors in the usual formula can be larger than the variances; standard errors
-that could still be off by more than 1e-5 of their size come with a warning.{p_end}
+that could still be off by more than about 1e-5 of their size come with a warning.{p_end}
 {phang2}o {cmd:fixppml}, like {cmd:ppmlhdfe}, does not let fitted means fall below 2e-14 standard deviations of y.
 Where a regressor has huge values at such observations, that alone can change the estimates, and above all
 the standard errors. {cmd:fixppml} finds these cases and goes on with a bound of 1e-20.{p_end}

@@ -121,11 +121,12 @@ fn stated_accuracy(res: &EstResult) -> Option<f64> {
     Some(rest.split_once(" times").unwrap().0.parse().unwrap())
 }
 
-/// The same for the standard errors, relative to them.
+/// The same for the standard errors, relative to them. One of the warnings gives no number, but a fit whose
+/// standard errors are off by more than 1e-3 as far as the check can tell is refused (`COEF_WARN * SE_REL`).
 fn stated_se_accuracy(res: &EstResult) -> Option<f64> {
     res.notes.iter().find_map(|n| match n.split_once("standard errors are accurate only to about ").or_else(|| n.split_once("and are accurate only to about ")) {
         Some((_, rest)) => Some(rest.split_once(" times").unwrap().0.parse().unwrap()),
-        None => n.contains("standard errors can be less accurate").then_some(f64::INFINITY),
+        None => n.contains("standard errors can be less accurate").then_some(1e-3),
     })
 }
 

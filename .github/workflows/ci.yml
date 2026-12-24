@@ -36,8 +36,9 @@ jobs:
           key: ${{ matrix.os }}
 
       # fixreg-py is a Python extension module (no Rust tests; linking a test binary needs libpython).
+      # A round takes hours, so --no-fail-fast makes it run every test file.
       - name: Rust tests
-        run: cargo test --workspace --release --exclude fixreg-py
+        run: cargo test --workspace --release --no-fail-fast --exclude fixreg-py
 
       - name: Build plugin
         shell: bash
