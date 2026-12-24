@@ -263,10 +263,15 @@ agree within every group of the fixed effects, and for every regressor. Only the
 that property. If they do not agree (to 1e-6 at the default tolerances), {cmd:fixppml} goes on with tighter
 tolerances, and stops with error r(430) if that does not help. The coefficients are checked as well: they must
 be within about 1e-6 of those of the maximum, relative to the larger of the coefficient and its robust standard
-error. If nearly collinear regressors do not allow that, a warning tells how accurate they are; if they can be off
-by more than about 1e-4, {cmd:fixppml} stops with r(430). The variances of nearly collinear regressors are computed
-from an orthogonal basis, as rounding errors in the usual formula can be larger than the variances; standard errors
-that could still be off by more than about 1e-5 of their size come with a warning.{p_end}
+error. If nearly collinear regressors do not allow that, a warning tells how accurate the coefficients and the
+standard errors are. The variances of nearly collinear regressors are computed from an orthogonal basis, as
+rounding errors in the usual formula can be larger than the variances; standard errors that could still be off by
+more than about 1e-5 of their size come with a warning. If coefficients or standard errors can be off by more than
+about 1e-4, {cmd:fixppml} stops with r(430).{p_end}
+{phang2}o If two regressors are nearly identical, and only their difference separates some observations, a
+certificate can be beyond double precision. {cmd:fixppml} then keeps these observations, sets
+{cmd:e(separation_complete)} to 0 and prints a note: N counts them, which can make the standard errors too small.
+The note can also appear for a sample without separated observations.{p_end}
 {phang2}o {cmd:fixppml}, like {cmd:ppmlhdfe}, does not let fitted means fall below 2e-14 standard deviations of y.
 Where a regressor has huge values at such observations, that alone can change the estimates, and above all
 the standard errors. {cmd:fixppml} finds these cases and goes on with a bound of 1e-20.{p_end}

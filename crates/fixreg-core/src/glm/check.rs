@@ -36,9 +36,10 @@ const SWEEPS: usize = 20;
 /// Rounding error of the fitted means, relative to them. Where a regressor matters only for observations
 /// with next to no weight, that of the others is all that is left of its first-order condition.
 const COEF_NOISE: f64 = 8.0 * f64::EPSILON;
-/// Up to this many times that error, which nearly collinear regressors can leave whatever the
-/// tolerance, a fit is reported with a warning.
+/// Up to this many times the error allowed in a coefficient or a standard error, which nearly collinear
+/// regressors can leave whatever the tolerance, a fit is reported with a warning: 1e-4 for both.
 pub(crate) const COEF_WARN: f64 = 100.0;
+pub(crate) const SE_WARN: f64 = 10.0;
 /// How often a fit that has not passed the check goes on, at most and without getting closer.
 pub(crate) const ROUNDS: usize = 20;
 pub(crate) const STUCK: usize = 3;
@@ -191,7 +192,8 @@ pub(crate) struct CoefGap {
     /// ... from the maximum of the likelihood, from those behind the linear predictor, and from the best that
     /// rounding errors allow, each in units of the error allowed: at most 1 for a good fit.
     pub(crate) coef: [f64; 3],
-    /// Largest relative error of a standard error for the bound on low fitted means.
+    /// Largest relative error of a standard error for the bound on low fitted means and, with `ahead`, for
+    /// the way left to the maximum.
     pub(crate) se: f64,
     /// The error allowed in each coefficient (without its standard error, if the fit is good without; but
     /// not for one whose observations still move, see [`moved`]), and those standard errors.
@@ -200,7 +202,9 @@ pub(crate) struct CoefGap {
 }
 
 /// How far the coefficients of `out` and their standard errors may be from the true ones, at the linear
-/// predictor `eta` and the fitted means `mu`. `robust`: they are not the classical ones.
+/// predictor `eta` and the fitted means `mu`. `robust`: they are not the classical ones. `ahead`: compares
+/// the standard errors with those after the next Newton step (for regressors net at the current weights),
+/// not only with those without the bound.
 ///
 /// With X~ the regressors net of the fixed effects at the weights W of the last iteration, the next
 /// Newton step would change the coefficients by `(X~'WX~)^-1 X~'(y - mu)`, at the true means `mu`; and
@@ -208,7 +212,7 @@ pub(crate) struct CoefGap {
 /// difference from `beta`. Relative errors e of the means change X~'(y - mu) by up to about
 /// e (X~'WX~ sum W)^1/2.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn coef_gap(d: &GlmData, out: &IrlsOut, mu: &[f64], eta: &[f64], terms: &[Term], order: &[u32], robust: bool, pool: &Pool) -> CoefGap {
+pub(crate) fn coef_gap(d: &GlmData, out: &IrlsOut, mu: &[f64], eta: &[f64], terms: &[Term], order: &[u32], robust: bool, ahead: bool, pool: &Pool) -> CoefGap {
     let (n, k) = (d.n, d.k);
     if k == 0 {
         return CoefGap { coef: [0.0; 3], se: 0.0, allowed: Vec::new(), ses: Vec::new() };
@@ -303,7 +307,7 @@ pub(crate) fn coef_gap(d: &GlmData, out: &IrlsOut, mu: &[f64], eta: &[f64], term
     };
     // Most fits are good to that many digits of the coefficients; what else is allowed takes a pass.
     let top = gaps(&drift, &|_| 0.0);
-    if top.into_iter().fold(0.0, worst) <= 1.0 && out.unsettled == 0.0 && !floored {
+    if top.into_iter().fold(0.0, worst) <= 1.0 && out.unsettled == 0.0 && !floored && !ahead {
         return CoefGap { coef: top, se: 0.0, allowed: out.beta.iter().map(|b| COEF_REL * b.abs()).collect(), ses: Vec::new() };
     }
     // Not the classical standard errors: a regressor that matters only where the means are tiny has huge
@@ -317,19 +321,26 @@ pub(crate) fn coef_gap(d: &GlmData, out: &IrlsOut, mu: &[f64], eta: &[f64], term
         })
     };
     let var = |a: usize| robust_var(&inv, k, a, |b, c| meat[b * k + c]);
-    // The standard errors again, with the true weights and residuals of the rows at a bound.
-    let se = if floored {
-        let more = |f: &(dyn Fn(usize) -> f64 + Sync)| {
+    // The standard errors again, with the true weights and residuals of the rows at a bound (`ahead`: of all
+    // rows, after the next step).
+    let se = if floored || ahead {
+        let inner = basis.as_ref().map_or(&inv, |b| &b.inner);
+        let step: Vec<f64> = (0..k).map(|a| inner[a * k..(a + 1) * k].iter().zip(&score).map(|(i, s)| i * s).sum()).collect();
+        let more = |f: &(dyn Fn(f64, usize) -> f64 + Sync)| {
             vcov::robust_meat(n, k, pool, |i, a| {
-                if !family::at_bound(d.family, mu[i]) {
+                if !ahead && !family::at_bound(d.family, mu[i]) {
                     return 0.0;
                 }
                 row(i, a);
-                f(i)
+                f(eta[i] + if ahead { a.iter().zip(&step).map(|(x, s)| x * s).sum() } else { 0.0 }, i)
             })
         };
-        let more_g = more(&|i| d.tw.as_deref().map_or(1.0, |t| t[i]) * family::true_weight(d.family, eta[i]) - out.w[i]);
-        let more_m = more(&|i| left(i).powi(2) - (out.w[i] * out.resid[i]).powi(2));
+        let weight = |i: usize| d.tw.as_deref().map_or(1.0, |t| t[i]);
+        let more_g = more(&|eta, i| weight(i) * family::true_weight(d.family, eta) - out.w[i]);
+        let more_m = more(&|eta, i| {
+            let left = weight(i) * family::residual(d.family, d.y[i], family::mean(d.family, eta), eta);
+            left.powi(2) - (out.w[i] * out.resid[i]).powi(2)
+        });
         let g: Vec<f64> = g.iter().zip(&more_g).map(|(g, m)| g + m).collect();
         let (mut inv_true, lost) = vcov::invsym(&g, k, INVSYM_TOL);
         let mut size_true: Vec<f64> = (0..k).map(|a| inv_true[a * k + a]).collect();
@@ -480,7 +491,7 @@ mod tests {
     impl Fit {
         fn gap(&self, pool: &Pool) -> [f64; 3] {
             let mu: Vec<f64> = self.eta.iter().map(|e| e.exp()).collect();
-            coef_gap(&self.d, &self.out, &mu, &self.eta, std::slice::from_ref(&self.term), &self.order, true, pool).coef
+            coef_gap(&self.d, &self.out, &mu, &self.eta, std::slice::from_ref(&self.term), &self.order, true, false, pool).coef
         }
 
         /// The same fit as the lean path of the Newton solver returns it: sums, some of them scaled.
@@ -567,7 +578,7 @@ mod tests {
             let (mut f, i) = floored(x);
             let mu: Vec<f64> = f.eta.iter().map(|&e| family::mean(Family::Poisson, e)).collect();
             assert_eq!(mu[i], family::MU_MIN);
-            let se = |f: &Fit| coef_gap(&f.d, &f.out, &mu, &f.eta, std::slice::from_ref(&f.term), &f.order, true, &pool).se;
+            let se = |f: &Fit| coef_gap(&f.d, &f.out, &mu, &f.eta, std::slice::from_ref(&f.term), &f.order, true, false, &pool).se;
             let mut w = f.out.w.clone();
             w[i] = f.eta[i].exp();
             let want = (0..2).map(|j| (f.se(j, &f.out.w) / f.se(j, &w) - 1.0).abs()).fold(0.0, f64::max);
@@ -582,6 +593,28 @@ mod tests {
             // At its true weight nothing depends on the bound.
             f.out.w[i] = w[i];
             assert!(se(&f) < 1e-12, "{}", se(&f));
+        }
+    }
+
+    #[test]
+    fn standard_errors_away_from_the_maximum_are_compared_with_those_there() {
+        let pool = Pool::serial();
+        let se = |f: &Fit| {
+            let mu: Vec<f64> = f.eta.iter().map(|e| e.exp()).collect();
+            coef_gap(&f.d, &f.out, &mu, &f.eta, std::slice::from_ref(&f.term), &f.order, true, true, &pool).se
+        };
+        let best = fit();
+        assert!(se(&best) < 1e-9, "{}", se(&best));
+        for j in 0..2 {
+            let (mut f, by) = (fit(), 0.03 * best.se(j, &best.out.w));
+            f.out.beta[j] += by;
+            for i in 0..N {
+                f.eta[i] += by * f.out.block[3 * i + 1 + j];
+                f.out.w[i] = f.eta[i].exp();
+                f.out.resid[i] = f.d.y[i] / f.out.w[i] - 1.0;
+            }
+            let want = (0..2).map(|a| (f.se(a, &f.out.w) / best.se(a, &best.out.w) - 1.0).abs()).fold(0.0, f64::max);
+            assert!(want > SE_REL && (se(&f) / want - 1.0).abs() < 1e-2, "x{j}: {} {want}", se(&f));
         }
     }
 

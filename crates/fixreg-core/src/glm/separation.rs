@@ -186,8 +186,27 @@ pub(crate) enum Certified {
     Separated(Vec<bool>, Vec<f64>),
     /// No certificate is supported on the candidates.
     Nothing,
-    /// Neither was established (a near-separation, within the solver's precision).
-    Unclear,
+    /// Neither was established (a near-separation, within the solver's precision). The directions where the
+    /// searches ended.
+    Unclear(Vec<Vec<f64>>),
+    /// The search among all zero rows found nothing, but one among the rows that fall ended near these
+    /// directions. Whether the final fit is at rest along them decides ([`at_rest`]).
+    Doubtful(Vec<Vec<f64>>),
+}
+
+impl Certified {
+    /// This verdict, once a wider search has given `next`. That search can take a regressor for redundant
+    /// whose difference from the others is all that separates the rows: it does not refute this one.
+    pub(crate) fn then(self, next: Certified) -> Certified {
+        match (self, next) {
+            (Certified::Unclear(near), Certified::Nothing) => Certified::Doubtful(near),
+            (Certified::Unclear(mut near), Certified::Doubtful(more)) => {
+                near.extend(more);
+                Certified::Doubtful(near)
+            }
+            (_, next) => next,
+        }
+    }
 }
 
 /// Looks for a certificate of separation supported on the candidate rows (`cand` > 0, the start
@@ -222,15 +241,20 @@ pub(crate) fn certify_candidates(
     pool: &Pool,
     ctx: &Ctx,
 ) -> Result<Certified, RfError> {
-    let mut verdict = Certified::Nothing;
+    let mut open = Vec::new();
     for hold in [EPS1.powf(-0.5).ceil(), 1e5, 1e3] {
         match certify_holding(abs, d, cand, hold, CERT_SMALL, inner_maxiter, partial_out, pool, ctx)? {
-            (Certified::Unclear, near) if !mu.is_some_and(|mu| at_rest_along(d, mu, &near, ctx)) => verdict = Certified::Unclear,
+            (Certified::Unclear(_), near) if !mu.is_some_and(|mu| at_rest_along(d, mu, &near, ctx)) => open.push(near),
             (v @ Certified::Separated(..), _) => return Ok(v),
             _ => {}
         }
     }
-    Ok(verdict)
+    Ok(if open.is_empty() { Certified::Nothing } else { Certified::Unclear(open) })
+}
+
+/// The converged fit with the means `mu` has an optimum along every direction in `near`.
+pub(crate) fn at_rest(d: &GlmData, mu: &[f64], near: &[Vec<f64>], ctx: &Ctx) -> bool {
+    near.iter().all(|q| at_rest_along(d, mu, q, ctx))
 }
 
 /// The converged fit has an optimum along `q`, a direction in the span of the regressors and fixed
@@ -564,7 +588,7 @@ fn certify_holding(
     ctx: &Ctx,
 ) -> Result<(Certified, Vec<f64>), RfError> {
     let (n, k) = (d.n, d.k);
-    let stuck = || Ok((Certified::Unclear, vec![0.0; n]));
+    let stuck = || Ok((Certified::Unclear(Vec::new()), vec![0.0; n]));
     let w: Vec<f64> = cand.iter().map(|&c| if c > 0.0 { 1.0 } else { hold }).collect();
     let opts = SolveOpts { tol: CERT_TOL, maxiter: inner_maxiter, want_coefs: false };
     let size: Vec<f64> = (0..k).map(|j| (0..n).map(|i| w[i] * d.x[i * k + j] * d.x[i * k + j]).sum::<f64>().sqrt()).collect();
@@ -613,7 +637,7 @@ fn certify_holding(
             if space.count >= next {
                 let gap = -low / top;
                 if space.count >= CERT_MAXITER || (gap > 0.8 * gap_before && top > 0.8 * top_before) {
-                    return Ok((Certified::Unclear, z));
+                    return Ok((Certified::Unclear(Vec::new()), z));
                 }
                 (next, gap_before, top_before) = (space.count + CERT_SPAN, gap, top);
             }
@@ -671,7 +695,7 @@ fn certify_holding(
         z.copy_from_slice(&found);
         p = None;
     }
-    Ok((Certified::Unclear, found))
+    Ok((Certified::Unclear(Vec::new()), found))
 }
 
 /// The regressors (or slopes) behind the certificate of the rows `sep`, with maximum `top`, are so
@@ -838,7 +862,7 @@ pub(crate) fn judge_fit(
         return Ok(Judged::Settled(cand, first));
     }
     cand = every();
-    Ok(match certify_candidates(abs, d, &cand, Some(mu), inner_maxiter, partial_out, pool, ctx)? {
+    Ok(match first.then(certify_candidates(abs, d, &cand, Some(mu), inner_maxiter, partial_out, pool, ctx)?) {
         Certified::Nothing => Judged::Free,
         verdict => Judged::Settled(cand, verdict),
     })
@@ -3518,7 +3542,7 @@ mod tests {
                     }
                     (Certified::Nothing, Certified::Nothing) => none += 1,
                     // The search may give up, which the fit then reports.
-                    (exact, Certified::Unclear) if !matches!(exact, Certified::Unclear) => unclear += 1,
+                    (exact, Certified::Unclear(_)) if !matches!(exact, Certified::Unclear(_)) => unclear += 1,
                     (a, b) => panic!("seed {seed}: exact {}, iterative {}", name(&a), name(&b)),
                 }
             })
@@ -3532,7 +3556,8 @@ mod tests {
         match c {
             Certified::Separated(..) => "separated",
             Certified::Nothing => "nothing",
-            Certified::Unclear => "unclear",
+            Certified::Unclear(_) => "unclear",
+            Certified::Doubtful(_) => "doubtful",
         }
     }
 

@@ -139,6 +139,8 @@ struct SepRounds {
     undecided: bool,
     /// Kept position at entry of each current row, once rows were dropped.
     origin: Option<Vec<f64>>,
+    /// What [`separation::Certified::Doubtful`] left for the final fit to decide.
+    near: Vec<Vec<f64>>,
 }
 
 /// Engine extra outputs returned alongside `EstResult` by [`Session::glm_for_engine`].
@@ -680,7 +682,7 @@ impl Session {
         pool: &Pool,
         ctx: &Ctx,
     ) -> Result<SepRounds, RfError> {
-        let mut out = SepRounds { tagged: Vec::new(), complete: true, iterations: 0, undecided: false, origin: None };
+        let mut out = SepRounds { tagged: Vec::new(), complete: true, iterations: 0, undecided: false, origin: None, near: Vec::new() };
         if !self.sep_fe {
             let fe = self.fe_rule_rows(&d.y, None, pool);
             let nfe = fe.iter().filter(|v| **v).count();
@@ -744,11 +746,11 @@ impl Session {
                         *c = c.max(1.0);
                     }
                 }
-                verdict = separation::certify_candidates(self.absorber.as_mut(), d, &out.sep_candidates, fitted, cfg.inner_maxiter, cfg.partial_out, pool, ctx)?;
+                verdict = verdict.then(separation::certify_candidates(self.absorber.as_mut(), d, &out.sep_candidates, fitted, cfg.inner_maxiter, cfg.partial_out, pool, ctx)?);
             }
         }
-        if out.converged && matches!(verdict, separation::Certified::Unclear) {
-            verdict = self.glm_plain_verdict(d, cfg, pool, ctx)?;
+        if out.converged && matches!(verdict, separation::Certified::Unclear(_)) {
+            verdict = verdict.then(self.glm_plain_verdict(d, cfg, pool, ctx)?);
         }
         match verdict {
             separation::Certified::Separated(sep, z) => {
@@ -769,7 +771,10 @@ impl Session {
             verdict if out.converged => {
                 // Rows still fall although the deviance has settled, and they are not separated,
                 // or only nearly: beyond what the solver can tell.
-                done = Some(matches!(verdict, separation::Certified::Nothing));
+                done = Some(!matches!(verdict, separation::Certified::Unclear(_)));
+                if let separation::Certified::Doubtful(near) = verdict {
+                    rounds.near = near;
+                }
                 cfg.step_sep = None;
             }
             // Too early to tell: judge the steps again when they are smaller.
@@ -821,7 +826,7 @@ impl Session {
         }
         let newton = Cell::new(cfg.partial_out && self.newton_fits(plain.k));
         let Some(mut out) = unless_stuck(solve(self.absorber.as_mut(), &newton, &plain, &mut mu, &mut eta, &cfg, None, pool, ctx))? else {
-            return Ok(separation::Certified::Unclear);
+            return Ok(separation::Certified::Unclear(Vec::new()));
         };
         out.sep_certified = false;
         if mu.len() != plain.n {
@@ -842,7 +847,7 @@ impl Session {
             return Ok(verdict);
         }
         let all: Vec<f64> = plain.y.iter().zip(&out.sep_candidates).map(|(&y, &c)| if y == 0.0 { c.max(1.0) } else { 0.0 }).collect();
-        certify(&all)
+        Ok(verdict.then(certify(&all)?))
     }
 
     /// Finishes an undecided separation check ([`SepRounds::undecided`]) where the fit itself
@@ -904,7 +909,16 @@ impl Session {
                 break true;
             }
             if let Some(complete) = self.glm_settle_candidates(d, status, &mut mu, &mut eta, &mut out, &mut cfg, rounds, g.itol, pool, ctx)? {
-                break complete;
+                if !complete || rounds.near.is_empty() {
+                    break complete;
+                }
+                cfg.start_tol = out.tol_in;
+                cfg.from_eta = true;
+                let last = unless_stuck(solve(self.absorber.as_mut(), &newton, d, &mut mu, &mut eta, &cfg, None, pool, ctx))?;
+                if mu.len() != d.n {
+                    mu = eta.iter().map(|e| e.exp()).collect();
+                }
+                break last.is_some_and(|last| last.converged) && separation::at_rest(d, &mu, &rounds.near, ctx);
             }
             cfg.start_tol = out.tol_in;
             cfg.from_eta = true;
@@ -1629,6 +1643,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             unsafe { par::assume_init(eta_u) }
         };
         let newton = Cell::new(will_newton);
+        let mut near = Vec::new();
         let mut out: IrlsOut = solve(self.absorber.as_mut(), &newton, &d, &mut mu, &mut eta, &cfg, init_simple, pool, ctx)?;
         let mut iter = out.iter;
         let mut subiter = out.subiter;
@@ -1645,6 +1660,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             num_sep += (rounds.tagged.len() - before) as u64;
             if let Some(complete) = done {
                 sep_complete = complete;
+                near = std::mem::take(&mut rounds.near);
                 in_fit = None;
             }
             cfg.start_tol = out.tol_in;
@@ -1703,6 +1719,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             subiter += checked.subiter;
             caveats.extend(checked.caveats);
         }
+        sep_complete &= near.is_empty() || out.converged && separation::at_rest(&d, &mu, &near, ctx);
         if out.converged && out.unsettled > 0.0 {
             caveats.push(format!(
                 "warning: the last iteration still moved the linear predictor of some observations, by up to {} (totals, coefficients and standard errors have settled)",
@@ -1760,6 +1777,29 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             .collect())
     }
 
+    /// How far the standard errors of a fit may be off because it is not quite at the maximum
+    /// ([`check::coef_gap`], `ahead`). A run that has kept only sums over its rows has them worked out again.
+    #[allow(clippy::too_many_arguments)]
+    fn glm_se_gap(&mut self, d: &GlmData, out: &mut IrlsOut, mu: &[f64], eta: &[f64], cfg: &IrlsCfg, robust: bool, pool: &Pool, ctx: &Ctx) -> Result<f64, RfError> {
+        let sums = out.robust_stats.take();
+        if sums.is_some() {
+            // Such a run is a Poisson fit without weights.
+            out.w = mu.to_vec();
+            out.resid = d.y.iter().zip(mu).map(|(y, m)| (y - m) / m).collect();
+            out.block = d.x.chunks_exact(d.k).flat_map(|x| std::iter::once(0.0).chain(x.iter().copied())).collect();
+            self.absorber.set_weights(Some(&out.w), pool, ctx)?;
+            let opts = SolveOpts { tol: cfg.highest, maxiter: cfg.inner_maxiter, want_coefs: false };
+            if separation::unless_stuck(self.absorber.residualize(&mut out.block, 1 + d.k, &opts, None, pool, ctx))?.is_none() {
+                return Ok(f64::INFINITY);
+            }
+        }
+        let gap = check::coef_gap(d, out, mu, eta, &self.terms, self.absorber.row_order(), robust, true, pool).se;
+        if sums.is_some() {
+            (out.w, out.resid, out.block, out.robust_stats) = (Vec::new(), Vec::new(), Vec::new(), sums);
+        }
+        Ok(gap)
+    }
+
     /// The final check of a fit ([`check`]). One that does not pass goes on with IRLS, which works the
     /// coefficients out in every iteration, at tighter tolerances: it has stopped too early, or lost
     /// track of its coefficients. If that does not help either, the best state comes back with a warning,
@@ -1802,7 +1842,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             }
             let total = check::total_gap(d, mu, eta, &self.terms, self.absorber.row_order(), constant, pool);
             let check::CoefGap { coef: [short, drift, noise], se, allowed, ses } =
-                check::coef_gap(d, &out, mu, eta, &self.terms, self.absorber.row_order(), robust, pool);
+                check::coef_gap(d, &out, mu, eta, &self.terms, self.absorber.row_order(), robust, false, pool);
             if ctx.verbose >= 2 {
                 ctx.log(&format!("fixreg: final check: totals differ by up to {total:.1e}, coefficients (1 = error allowed) by {short:.1e}, {drift:.1e} and {noise:.1e}, standard errors (relative) by {se:.1e}"));
             }
@@ -1850,15 +1890,20 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             iter += out.iter;
             subiter += out.subiter;
         }
-        let State { total, coef, se, mut out, mu: best_mu, eta: best_eta, .. } = best.expect("set in the first round");
+        let State { total, coef, mut se, mut out, mu: best_mu, eta: best_eta, .. } = best.expect("set in the first round");
         (*mu, *eta) = (best_mu, best_eta);
+        if coef > loose && coef <= check::COEF_WARN * loose {
+            // The way left to the maximum matters for the standard errors, too.
+            se = check::worst(se, self.glm_se_gap(d, &mut out, mu, eta, cfg, robust, pool, ctx)?);
+        }
         // While observations still move, the accuracy found holds for the coefficients of that iteration
         // only: heavy groups can leave the light observations in them undetermined.
-        if total <= loose * check::TOTAL_GAP && coef <= check::COEF_WARN * loose && se <= check::COEF_WARN * check::SE_REL && out.unsettled == 0.0 {
+        if total <= loose * check::TOTAL_GAP && coef <= check::COEF_WARN * loose && se <= check::SE_WARN * check::SE_REL && out.unsettled == 0.0 {
             let caveat = if coef > loose {
                 format!(
-                    "warning: regressors are nearly collinear; the coefficients are accurate only to about {} times the larger of the coefficient and its robust standard error, and standard errors can be less accurate",
-                    fmt_e(check::COEF_LEFT * coef * check::COEF_REL, 1)
+                    "warning: regressors are nearly collinear; the coefficients are accurate only to about {} times the larger of the coefficient and its robust standard error, and the standard errors to about {} times their size",
+                    fmt_e(check::COEF_LEFT * coef * check::COEF_REL, 1),
+                    fmt_e(check::COEF_LEFT * se.max(check::SE_REL), 1)
                 )
             } else {
                 format!(
@@ -1875,7 +1920,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         let what = if total <= loose * check::TOTAL_GAP && out.unsettled > 0.0 {
             format!("the last iteration still moved observations by up to {}, and coefficients with them", fmt_e(out.unsettled, 1))
         } else if total <= loose * check::TOTAL_GAP && coef <= check::COEF_WARN * loose {
-            format!("the standard errors depend on observations with fitted means of next to 0, and are off by up to {} times their size", fmt_e(se, 1))
+            format!("the standard errors are off by about {} times their size", fmt_e(se, 1))
         } else if total <= loose * check::TOTAL_GAP {
             format!("the coefficients are {} times as far from those of the maximum as the tolerances allow", fmt_e(coef, 1))
         } else {
