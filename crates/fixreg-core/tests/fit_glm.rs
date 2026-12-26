@@ -8,7 +8,7 @@ use fixreg_core::fit::{self, Flavor, Model};
 use fit_common::*;
 
 /// The GLM core follows fixest's IRLS path (starting values, step halving, stopping rule), so
-/// every fixest field matches at this tolerance, but for the variances of a logit ([`variance_rtol`]).
+/// every fixest field matches at this tolerance, but for the variances ([`variance_rtol`]).
 const RTOL: f64 = 1e-8;
 /// pyfixest's IRLS takes another path (mu_0 = (y + ybar)/2, no step halving); its variance matrices
 /// come from the IRLS weights at the start of its last iteration and so carry that iteration's

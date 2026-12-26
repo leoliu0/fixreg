@@ -34,8 +34,8 @@ pub(crate) const STEP_EPS_EARLY: f64 = 1e-2;
 pub(crate) const STEP_CG_TOL: f64 = 1e-2;
 /// Largest last step (in the linear predictor of any row that is not separated) of a fit that counts
 /// as converged. The deviance rule alone also accepts fits where a few rows with small means still
-/// move, and with them the coefficients. The VCE uses the weights before that step: logit fits had
-/// standard errors off by up to 1.5e-4 (relative) without this rule.
+/// move, and with them the coefficients. The VCE uses the weights before that step: without this rule
+/// standard errors were off by up to 1.5e-4 (relative) in logit fits, and 2.6e-4 in Poisson ones.
 pub(crate) const LAST_STEP: f64 = 1e-6;
 
 /// Iterations that a fit whose deviance has settled goes on for the sake of that rule. They are

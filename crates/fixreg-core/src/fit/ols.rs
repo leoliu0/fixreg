@@ -496,6 +496,7 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, coef_only
     extra2.bootstrap = boot_fn.as_ref().map(|f| f as &BootstrapFn);
     let (vcov, mut notes) = vcov::compute(&model, spec.vcov, &spec.ssc, &fe_info, &cl_info, &extra2, &refs, pool)?;
     notes.extend(dropped.separation_note());
+    notes.extend(session.precision_notes().map(|note| format!("S{}.", &note[1..])));
     if y_explained {
         notes.push("The fixed effects explain the dependent variable: what is left of it, and with it the coefficients, is of the size of rounding errors.".to_string());
     }

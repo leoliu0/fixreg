@@ -13,7 +13,7 @@
 use rayon::prelude::*;
 
 use super::{GlmData, family};
-use super::irls::IrlsOut;
+use super::irls::{IrlsOut, TIGHTEST_INNER_TOL};
 use crate::par::{self, CHUNK, Pool};
 use crate::session::Term;
 use crate::vcov::{self, INVSYM_TOL};
@@ -152,13 +152,70 @@ fn robust_var(inv: &[f64], q: usize, a: usize, meat: impl Fn(usize, usize) -> f6
     v.max(0.0)
 }
 
+/// Relative errors of the robust standard errors for those of X~ in single rows ([`vcov::rows_error`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RowsError {
+    /// Rounding of the values that X~ is left of, once.
+    rounding: f64,
+    /// The tolerance of the solver.
+    tol: f64,
+}
+
+/// What the solver adds to the rounding of a row, in units of that one.
+const SOLVER_ROUNDING: f64 = 64.0;
+
+impl RowsError {
+    /// `inv` is that of the cross products `g` at weights scaled by `scale`, `sumw` the sum of these weights and
+    /// `scores` that of the squared scores at them; `tol` is the tolerance of X~, and `x` the regressors.
+    #[allow(clippy::too_many_arguments)]
+    fn new(inv: &[f64], g: impl Fn(usize) -> f64, sumw: f64, scores: f64, tol: f64, ends: &[[f64; 2]], ses: impl Fn(usize) -> f64) -> Self {
+        let k = ends.len();
+        let largest = |l: usize| ends[l][0].abs().max(ends[l][1].abs());
+        RowsError {
+            rounding: vcov::rows_error(inv, k, scores, |l| f64::EPSILON * largest(l), &ses),
+            tol: vcov::rows_error(inv, k, scores, |l| tol * (g(l) / sumw).max(0.0).sqrt(), &ses),
+        }
+    }
+
+    /// For the working residuals `e` of a fit with its rows.
+    pub(crate) fn of(d: &GlmData, out: &IrlsOut, e: &[f64], g: &[f64], inv: &[f64], scale: f64, tol: f64, pool: &Pool) -> Self {
+        let (n, k) = (d.n, d.k);
+        if k == 0 || out.w.len() != n {
+            return RowsError::default();
+        }
+        let q = k + 1;
+        let meat = vcov::robust_meat(n, q, pool, |i, a| {
+            a[..k].copy_from_slice(&out.block[i * q + 1..(i + 1) * q]);
+            a[k] = 1.0;
+            (e[i] * out.w[i] * scale).powi(2)
+        });
+        let sumw = scale * par::sum_chunks(pool, n, CHUNK, 1, |range, acc| acc[0] += out.w[range].iter().sum::<f64>())[0];
+        let ses = |a: usize| robust_var(inv, k, a, |b, c| meat[b * q + c]).sqrt();
+        Self::new(inv, |l| g[l * k + l], sumw, meat[k * q + k], tol, &vcov::ends(&d.x, k, pool), ses)
+    }
+
+    /// The tolerance to take the fixed effects out of X~ once more, if its errors may matter. `tol` is the one it has
+    /// (0: it is exact but for rounding).
+    pub(crate) fn again(self, tol: f64) -> Option<f64> {
+        let wanted = || if self.tol > 0.0 { (0.1 * SE_REL / self.tol).min(1.0) * tol } else { 1e-12 };
+        (SOLVER_ROUNDING * self.rounding + self.tol > SE_REL).then(|| wanted().max(TIGHTEST_INNER_TOL))
+    }
+
+    /// What is left after that.
+    pub(crate) fn left(self) -> f64 {
+        self.rounding + self.tol
+    }
+}
+
 /// Whether [`coef_gap`] needs X~ itself, not only its cross products: to tell a true `drift` from that of
 /// an inexact X~, or for the true means of the `floored` observations, whose fitted ones are at the bound
 /// `MU_MIN`. They change X~'(y - mu) by X~'v with v up to `MU_MIN`, and the coefficients by at most
 /// `(inv v'W^-1 v)^1/2`; and with values x~ in X~ the cross products by up to `MU_MIN` x~'x~ each. `inv` is
-/// that of the cross products at weights scaled by `scale`, `meat` unscaled; `x` are the regressors.
+/// that of the cross products `g` at weights scaled by `scale`, which then add up to `sumw`; `meat` and the sum of the
+/// squared `scores` are unscaled; `x` are the regressors. Errors of X~, to the tolerance `tol`, that may show in the
+/// standard errors ([`RowsError`]) call for the rows, too.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn needs_rows(inv: &[f64], meat: &[f64], drift: &[f64], floored: usize, beta: &[f64], scale: f64, x: &[f64], pool: &Pool) -> bool {
+pub(crate) fn needs_rows(g: &[f64], inv: &[f64], meat: &[f64], scores: f64, drift: &[f64], floored: usize, beta: &[f64], scale: f64, sumw: f64, tol: f64, x: &[f64], pool: &Pool) -> bool {
     let k = beta.len();
     let var = |a: usize| scale * scale * robust_var(inv, k, a, |b, c| meat[b * k + c]);
     let far = (0..k).any(|a| {
@@ -166,23 +223,21 @@ pub(crate) fn needs_rows(inv: &[f64], meat: &[f64], drift: &[f64], floored: usiz
         let raised = (scale * inv[a * k + a] * floored as f64 * family::MU_MIN).sqrt();
         moved.max(raised) > COEF_REL * beta[a].abs().max(var(a).sqrt())
     });
-    if far || floored == 0 {
-        return far;
+    if far {
+        return true;
+    }
+    let ends = vcov::ends(x, k, pool);
+    let error = RowsError::new(inv, |l| g[l * k + l], sumw, scale * scale * scores, tol, &ends, |a| var(a).sqrt());
+    if error.again(tol).is_some() {
+        return true;
+    }
+    if floored == 0 {
+        return false;
     }
     // Net of the fixed effects a regressor varies hardly more than over the whole sample. With D the part
     // of the cross products G that the bound adds, and t = tr(G^-1 D), variances change by the shares
     // t and (t^2 G^-1[a,a] tr(G^-1 M) / V[a,a])^1/2 at most.
-    let ends = par::map_chunks(pool, x.len() / k, CHUNK, |_, rows| {
-        let mut ends = vec![[f64::INFINITY, f64::NEG_INFINITY]; k];
-        for row in x[rows.start * k..rows.end * k].chunks_exact(k) {
-            for (e, &v) in ends.iter_mut().zip(row) {
-                *e = [e[0].min(v), e[1].max(v)];
-            }
-        }
-        ends
-    });
-    let range = |j: usize| ends.iter().fold(f64::NEG_INFINITY, |t, e| t.max(e[j][1])) - ends.iter().fold(f64::INFINITY, |t, e| t.min(e[j][0]));
-    let range: Vec<f64> = (0..k).map(range).collect();
+    let range: Vec<f64> = ends.iter().map(|[low, high]| high - low).collect();
     let pairs = |f: &dyn Fn(usize, usize) -> f64| (0..k * k).map(|p| f(p / k, p % k)).sum::<f64>();
     let share = floored as f64 * family::MU_MIN * pairs(&|a, b| (scale * inv[a * k + b]).abs() * range[a] * range[b]);
     let spread = pairs(&|a, b| scale * inv[a * k + b] * meat[a * k + b]).max(0.0);
@@ -484,6 +539,7 @@ mod tests {
             separated: Vec::new(),
             n_sep: 0,
             tol_in: 1e-9,
+            x_tol: 1e-9,
             converged: true,
             excluded: vec![false; 2],
             sep_candidates: Vec::new(),
@@ -598,7 +654,8 @@ mod tests {
             let lean = Fit { out: IrlsOut { block: f.out.block.clone(), w: f.out.w.clone(), beta: f.out.beta.clone(), resid: f.out.resid.clone(), ..fit().out }, ..fit() }.lean();
             let rs = lean.out.robust_stats.unwrap();
             let (inv, _) = vcov::invsym(&rs.gxx, 2, INVSYM_TOL);
-            let needs = |floored: usize| needs_rows(&inv, &rs.meat_net, &[0.0; 2], floored, &f.out.beta, N as f64 / rs.sumw, &f.d.x, &pool);
+            let scores = f.out.w.iter().zip(&f.out.resid).map(|(w, e)| (w * e).powi(2)).sum();
+            let needs = |floored: usize| needs_rows(&rs.gxx, &inv, &rs.meat_net, scores, &[0.0; 2], floored, &f.out.beta, N as f64 / rs.sumw, N as f64, 1e-9, &f.d.x, &pool);
             assert!(!needs(0) && needs(1) == off, "x {x}");
             // At its true weight nothing depends on the bound.
             f.out.w[i] = w[i];

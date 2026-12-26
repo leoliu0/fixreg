@@ -111,6 +111,11 @@ pub trait Absorber: Send {
         None
     }
 
+    /// What the user should know about the precision of the fixed effects.
+    fn note(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Some slope variable is, in some level, more than `times` as large (absolute value) in one of
     /// the rows `sep` as in all others, without being 0 there.
     #[doc(hidden)]

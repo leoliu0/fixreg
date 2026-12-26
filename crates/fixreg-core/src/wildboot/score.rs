@@ -806,7 +806,7 @@ fn restricted_glm_fit<'b, 'obj>(
             sd_y: 1.0,
             check_sep: false,
             fixest: false,
-            last_step: Some(crate::glm::separation::LAST_STEP),
+            may_fall: false,
             collinear: GlmCollinear::Ppmlhdfe,
             partial_out: !input.terms.is_empty(),
             ml_ltol: None,

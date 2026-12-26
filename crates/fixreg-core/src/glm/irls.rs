@@ -61,10 +61,10 @@ pub(crate) struct IrlsCfg {
     pub check_sep: bool,
     /// fixest stopping rule and cap ([`crate::api::GlmConvention::Fixest`]).
     pub fixest: bool,
-    /// Largest last step of a converged fit ([`super::separation::LAST_STEP`]).
-    /// `None`: no such rule, for fixest Poisson fits of samples that were not checked for separation
-    /// and may therefore have rows that fall forever.
-    pub last_step: Option<f64>,
+    /// Whether rows with an outcome of 0 may fall forever, each at its own pace: in fixest Poisson fits of samples
+    /// that were not checked for separation. The rule on the last step of a converged fit
+    /// ([`super::separation::LAST_STEP`]) is then about the others only.
+    pub may_fall: bool,
     /// fixest / pyfixest collinearity rule, applied in the first iteration (`Ppmlhdfe`: the
     /// columns were checked before IRLS).
     pub collinear: GlmCollinear,
@@ -148,6 +148,8 @@ pub(crate) struct IrlsOut {
     pub n_sep: usize,
     /// Inner tolerance after the last iteration's update (the next run's `start_tol`).
     pub tol_in: f64,
+    /// The tolerance to which the regressors in `block` are net of the fixed effects; 0 after an exact solve.
+    pub x_tol: f64,
     /// The stopping rule was met; without that, ppmlhdfe conventions make `maxiter` an error instead.
     pub converged: bool,
     /// Columns of X excluded by the fixest / pyfixest collinearity rule (coefficient 0).
@@ -162,7 +164,7 @@ pub(crate) struct IrlsOut {
     /// Observations with y = 0 fell on the way: one of them may only seem to be at rest, once its weight
     /// is lost in rounding (Newton solver).
     pub fell: bool,
-    /// The last step, where it was too large for [`IrlsCfg::last_step`]; else 0.
+    /// The last step, where it was too large for [`super::separation::LAST_STEP`]; else 0.
     pub unsettled: f64,
     /// Relative deviance change of the last iteration.
     pub eps: f64,
@@ -209,27 +211,6 @@ pub(crate) fn predict_eps(hist: &mut [f64; 3], eps: f64) -> f64 {
         c[p] = s / a[p][p];
     }
     (4.0 * c[0] + 16.0 * c[1] + 64.0 * c[2]).exp()
-}
-
-/// Mata `_edittozerotol(A, tol)`: |a| <= tol -> 0.
-/// Scans each chunk read-only first so cache lines without tiny non-zero entries are never dirtied.
-pub(crate) fn edit_to_zero(v: &mut [f64], tol: f64, pool: &Pool) {
-    let clean = |c: &mut [f64]| {
-        if c.iter().any(|&x| x != 0.0 && x.abs() <= tol) {
-            for x in c {
-                if x.abs() <= tol {
-                    *x = 0.0;
-                }
-            }
-        }
-    };
-    if v.len() <= CHUNK || pool.threads() <= 1 {
-        for c in v.chunks_mut(CHUNK) {
-            clean(c);
-        }
-        return;
-    }
-    pool.install(|| v.par_chunks_mut(CHUNK).for_each(clean));
 }
 
 /// fixest `cpp_cholesky` input: the cross-product of the residualized X (columns 1.. of the
@@ -1785,13 +1766,14 @@ pub(crate) fn update_mu_deviance(fam: Family, d: &GlmData, eta: &[f64], sep: Opt
 }
 
 /// Largest step of an iteration in the linear predictor, over all rows but those whose fitted mean goes to
-/// an outcome of 0 (logit: or 1) by more than 1/2 (separated ones).
-fn max_step(d: &GlmData, old: &[f64], new: &[f64], pool: &Pool) -> f64 {
+/// an outcome of 0 (logit: or 1) by more than 1/2 (separated ones), or `may_fall` at any pace.
+fn max_step(d: &GlmData, old: &[f64], new: &[f64], may_fall: bool, pool: &Pool) -> f64 {
+    let pace = if may_fall { 0.0 } else { 0.5 };
     par::map_chunks(pool, d.n, CHUNK, |_, range| {
         let mut top = 0.0f64;
         for i in range {
             let (y, step) = (d.y[i], new[i] - old[i]);
-            let leaves = y == 0.0 && step < -0.5 || d.family == Family::Logit && y > 0.0 && step > 0.5;
+            let leaves = y == 0.0 && step < -pace || d.family == Family::Logit && y > 0.0 && step > pace;
             if !leaves {
                 top = top.max(step.abs());
             }
@@ -1803,7 +1785,7 @@ fn max_step(d: &GlmData, old: &[f64], new: &[f64], pool: &Pool) -> f64 {
 }
 
 /// Tightest inner tolerance that IRLS falls back on when its last step does not settle.
-const TIGHTEST_INNER_TOL: f64 = 1e-14;
+pub(crate) const TIGHTEST_INNER_TOL: f64 = 1e-14;
 
 /// Runs IRLS from `mu` (updated in place, as are `eta`) until convergence.
 pub(crate) fn irls(
@@ -1868,12 +1850,6 @@ pub(crate) fn irls(
     let mut block = par::alloc_par(n * r, 0.0, pool)?;
     let mut resid = par::alloc_par(n, 0.0, pool)?;
     let lny = ln_y(fam, &d.y, pool)?;
-    let ztol = c.tol.min(1e-12);
-    let x_has_tiny = if d.x.len() <= CHUNK || pool.threads() <= 1 {
-        d.x.iter().any(|&v| v != 0.0 && v.abs() <= ztol)
-    } else {
-        pool.install(|| d.x.par_chunks(CHUNK).any(|ch| ch.iter().any(|&v| v != 0.0 && v.abs() <= ztol)))
-    };
     // fixest: the deviance before the first iteration is that of eta = 1e-5 without the offset,
     // and the first step halves toward fitted values 1e-5 (plus the offset); on the
     // standardized scale eta shifts by -ln sd_y.
@@ -1923,8 +1899,10 @@ pub(crate) fn irls(
             });
         }
 
-        // (a) weights, (b) working variable, written with X into the [z, X] block (values within
-        // ztol of 0 edited to 0, Mata `_edittozerotol`). Fixed chunks of plain loops.
+        // (a) weights, (b) working variable, written with X into the [z, X] block. Fixed chunks of plain
+        // loops. ppmlhdfe sets values within 1e-12 of 0 to 0 (Mata `_edittozerotol`), here and once they are
+        // net of the fixed effects. But where a regressor varies only in observations with tiny means, such
+        // values in the other ones matter for its standard error (clustered: one was off by 8e-5).
         let tw = d.tw.as_deref();
         let off = d.off.as_deref();
         let fill_chunk = |base: usize, bc: &mut [f64], wc: &mut [f64], zc: &mut [f64]| {
@@ -1935,9 +1913,7 @@ pub(crate) fn irls(
                     let e = eta[i] - off.map_or(0.0, |o| o[i]);
                     let zval = family::working(fam, e, d.y[i], mu[i]);
                     *zi = zval;
-                    row[0] = if zval.abs() <= ztol { 0.0 } else { zval };
-                    let xv = d.x[i];
-                    row[1] = if x_has_tiny && xv.abs() <= ztol { 0.0 } else { xv };
+                    (row[0], row[1]) = (zval, d.x[i]);
                 }
                 return;
             }
@@ -1947,15 +1923,8 @@ pub(crate) fn irls(
                 let e = eta[i] - off.map_or(0.0, |o| o[i]);
                 let zval = family::working(fam, e, d.y[i], mu[i]);
                 *zi = zval;
-                row[0] = if zval.abs() <= ztol { 0.0 } else { zval };
+                row[0] = zval;
                 row[1..].copy_from_slice(&d.x[i * k..(i + 1) * k]);
-                if x_has_tiny {
-                    for v in &mut row[1..] {
-                        if v.abs() <= ztol {
-                            *v = 0.0;
-                        }
-                    }
-                }
             }
         };
         if n <= CHUNK || pool.threads() <= 1 {
@@ -1975,7 +1944,6 @@ pub(crate) fn irls(
             // (c)-(d) residualize [z, X].
             let opts = SolveOpts { tol: tol_in, maxiter: c.inner_maxiter, want_coefs: true };
             let info = abs.residualize(&mut block, r, &opts, warm.as_ref(), pool, ctx)?;
-            edit_to_zero(&mut block, ztol, pool);
             crate::solve::log_phase(ctx, &mut t_phase, "irls: residualize");
             subiter += info.iterations;
             (info.exact, info.iterations, info.coefs)
@@ -2012,7 +1980,6 @@ pub(crate) fn irls(
                 None => {
                     let opts = SolveOpts { tol: tol_in.min(c.highest), maxiter: c.inner_maxiter, want_coefs: false };
                     subiter += abs.residualize(&mut block, r, &opts, None, pool, ctx)?.iterations;
-                    edit_to_zero(&mut block, ztol, pool);
                     let (raw2, g2) = collin_gram(&block, r, wr, d, &size, c.sd_y, pool);
                     if weighted {
                         cached_wgram = Some(g2);
@@ -2288,7 +2255,6 @@ pub(crate) fn irls(
                         abs.set_weights(Some(&w_new), pool, ctx)?;
                         let sopts = SolveOpts { tol: c.highest, maxiter: c.inner_maxiter, want_coefs: false };
                         abs.residualize(&mut b_check, r, &sopts, None, pool, ctx)?;
-                        edit_to_zero(&mut b_check, ztol, pool);
                         wz_sum / wsum_new
                     } else {
                         0.0
@@ -2335,9 +2301,8 @@ pub(crate) fn irls(
                 }
             }
             let mut settles = || {
-                let Some(limit) = c.last_step else { return true };
-                let step = max_step(d, &old_eta, eta, pool);
-                if step <= limit {
+                let step = max_step(d, &old_eta, eta, c.may_fall, pool);
+                if step <= super::separation::LAST_STEP {
                     unsettled = 0.0;
                     return true;
                 }
@@ -2345,7 +2310,7 @@ pub(crate) fn irls(
                 highest = (0.1 * highest).max(TIGHTEST_INNER_TOL);
                 waited += 1;
                 // A run whose rows are yet to be judged may have some that fall forever.
-                c.step_sep.is_some() || waited > super::separation::LAST_STEP_WAIT
+                c.step_sep.is_some() || waited > super::separation::LAST_STEP_WAIT || c.may_fall && iter == c.maxiter
             };
             let converged = if c.fixest {
                 // fixest: |dev - dev_old| / (0.1 + |dev|) on the original deviance scale; an
@@ -2353,8 +2318,9 @@ pub(crate) fn irls(
                 // iteration's FE solve must have been exact or at the final inner tolerance, so
                 // the reported beta is as accurate as a fixest fit at fixef.tol = itol.
                 let crit = if halved { f64::INFINITY } else if eps == 0.0 { 0.0 } else { ((old_dev - dev) * c.sd_y).abs() / (0.1 + (dev * c.sd_y).abs()) };
-                // On samples free of separation the steps must have settled too, unlike in fixest: its
-                // rule alone leaves errors up to 1e-4 in the coefficients of nearly separated ones.
+                // The steps must have settled too, unlike in fixest: its rule alone leaves errors up to
+                // 1e-4 in the coefficients of nearly separated samples, and larger ones in the standard
+                // errors of many others.
                 crit < c.tol && (info_exact || c.exact || tol_in <= 1.1 * c.highest) && settles()
             } else {
                 // Exact inner solves (SolveInfo::exact) must not shortcut this: the iterations
@@ -2415,6 +2381,7 @@ pub(crate) fn irls(
                 separated: sep,
                 n_sep,
                 tol_in,
+                x_tol: if info_exact || c.exact { 0.0 } else { tol_in },
                 converged: ok >= 1,
                 excluded,
                 sep_candidates: Vec::new(),

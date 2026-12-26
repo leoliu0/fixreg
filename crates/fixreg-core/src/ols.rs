@@ -706,7 +706,7 @@ impl Session {
         let df_a = dof.df_a as f64;
         let df_m = k as f64;
         let mut df_r = big_n - df_a - df_m;
-        let mut notes = Vec::new();
+        let mut notes: Vec<String> = self.precision_notes().map(|note| format!("warning: {note}")).collect();
         let mut v_s = vec![0.0; msize * msize];
         let mut n_clust: Option<(f64, Vec<f64>)> = None;
         let use_fe1_t = fe1_t.is_some() && !ill && (y_absorbed || (g[0] > 0.0 && rss >= 1e-3 * g[0] && rss.is_finite()));

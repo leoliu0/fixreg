@@ -131,7 +131,8 @@ fn stated_accuracy(res: &EstResult) -> Option<f64> {
 
 /// The same for the standard errors, relative to them.
 fn stated_se_accuracy(res: &EstResult) -> Option<f64> {
-    let after = ["standard errors are accurate only to about ", "and are accurate only to about ", "the standard errors to about "];
+    let after =
+        ["standard errors are accurate only to about ", "and are accurate only to about ", "the standard errors to about ", "may be off by up to about "];
     res.notes.iter().find_map(|n| {
         let (_, rest) = after.iter().find_map(|a| n.split_once(a))?;
         Some(rest.split_once(" times").unwrap().0.parse().unwrap())

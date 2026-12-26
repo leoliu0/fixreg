@@ -322,6 +322,32 @@ pub(crate) fn sandwich_rounding(d: &[f64], meat: &[f64], m: usize) -> f64 {
 
 const ROUNDING: f64 = 8.0 * f64::EPSILON;
 
+/// Relative error of the standard errors `ses` for errors of the size `off` in each row of the regressors net of the
+/// fixed effects, whose cross products have the inverse `inv` (k x k); `scores` is the sum of the squared scores.
+/// Where a regressor varies only among rows of next to no weight, next to nothing is left of it in the others,
+/// whose scores still count as much.
+pub(crate) fn rows_error(inv: &[f64], k: usize, scores: f64, off: impl Fn(usize) -> f64, ses: impl Fn(usize) -> f64) -> f64 {
+    let moved = |a: usize| scores.sqrt() * (0..k).map(|l| (inv[a * k + l] * off(l)).abs()).sum::<f64>();
+    (0..k).map(|a| share(moved(a), ses(a))).fold(0.0, f64::max)
+}
+
+/// The smallest and the largest value of each of the `k` columns of `x`.
+pub(crate) fn ends(x: &[f64], k: usize, pool: &Pool) -> Vec<[f64; 2]> {
+    let none = || vec![[f64::INFINITY, f64::NEG_INFINITY]; k];
+    let widen = |ends: &mut Vec<[f64; 2]>, i: usize, [low, high]: [f64; 2]| ends[i] = [ends[i][0].min(low), ends[i][1].max(high)];
+    let parts = par::map_chunks(pool, x.len() / k.max(1), CHUNK, |_, rows| {
+        let mut ends = none();
+        for row in x[rows.start * k..rows.end * k].chunks_exact(k) {
+            row.iter().enumerate().for_each(|(j, &v)| widen(&mut ends, j, [v, v]));
+        }
+        ends
+    });
+    parts.iter().fold(none(), |mut all, part| {
+        part.iter().enumerate().for_each(|(j, &e)| widen(&mut all, j, e));
+        all
+    })
+}
+
 /// `part` in units of `whole`; 0 of anything is 0.
 fn share(part: f64, whole: f64) -> f64 {
     if part == 0.0 { 0.0 } else { part / whole.abs() }

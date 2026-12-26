@@ -134,6 +134,79 @@ impl Level {
     }
 }
 
+/// A number as the sum of two, with 32 digits.
+#[derive(Clone, Copy)]
+struct Twofold(f64, f64);
+
+impl Twofold {
+    fn sum(a: f64, b: f64) -> Twofold {
+        let s = a + b;
+        let t = s - a;
+        Twofold(s, (a - (s - t)) + (b - t))
+    }
+
+    fn plus(self, o: Twofold) -> Twofold {
+        let (s, t) = (Twofold::sum(self.0, o.0), Twofold::sum(self.1, o.1));
+        let u = Twofold::sum(s.0, s.1 + t.0);
+        Twofold::sum(u.0, u.1 + t.1)
+    }
+
+    fn times(self, o: Twofold) -> Twofold {
+        let p = self.0 * o.0;
+        Twofold::sum(p, self.0.mul_add(o.0, -p) + (self.0 * o.1 + self.1 * o.0))
+    }
+
+    fn over(self, o: Twofold) -> Twofold {
+        let q = self.0 / o.0;
+        let rest = self.plus(o.times(Twofold(-q, 0.0)));
+        Twofold::sum(q, rest.0 / o.0)
+    }
+
+    fn dot(a: &[Twofold], b: &[Twofold]) -> Twofold {
+        a.iter().zip(b).fold(Twofold(0.0, 0.0), |s, (&a, &b)| s.plus(a.times(b)))
+    }
+}
+
+/// Whether one of the `columns` (values of the rows of a level) differs from a combination of those before it, but by
+/// so little that this counts as rounding errors ([`NOISE`]).
+fn lost_in_rounding(columns: &[Vec<f64>]) -> bool {
+    let mut distinct: Vec<Vec<f64>> = Vec::new();
+    for i in 0..columns[0].len() {
+        if distinct.len() > columns.len() {
+            break;
+        }
+        let row: Vec<f64> = columns.iter().map(|c| c[i]).collect();
+        if !distinct.contains(&row) {
+            distinct.push(row);
+        }
+    }
+    let mut basis: Vec<Vec<Twofold>> = Vec::new();
+    let (mut lost, mut least) = (false, 1.0f64);
+    for column in columns {
+        let mut z: Vec<Twofold> = column.iter().map(|&v| Twofold(v, 0.0)).collect();
+        let all = Twofold::dot(&z, &z).0;
+        if all == 0.0 {
+            continue;
+        }
+        for _ in 0..2 {
+            for b in &basis {
+                let r = Twofold::dot(b, &z).over(Twofold::dot(b, b));
+                let r = Twofold(-r.0, -r.1);
+                z.iter_mut().zip(b).for_each(|(z, &b)| *z = z.plus(r.times(b)));
+            }
+        }
+        let share = (Twofold::dot(&z, &z).0 / all).sqrt();
+        if share > NOISE {
+            least = least.min(share);
+            basis.push(z);
+        } else {
+            // The basis itself has rounding errors of 1e-32 of the columns that it was formed from.
+            lost |= distinct.len() > basis.len() && share > 1e-29 / least;
+        }
+    }
+    lost
+}
+
 /// The rows of every level: offsets and row numbers.
 fn rows_by_level(codes: &[u32], g: usize, pool: &Pool) -> Result<(Vec<u32>, Vec<u32>), RfError> {
     match sorted_offsets(codes, g, pool)? {
@@ -175,13 +248,14 @@ fn own_levels(host: &[u32], of: &[u32], codes: &[u32], g: usize) -> Vec<bool> {
 }
 
 /// The basis of the slopes of every term (None: they can stay as they are) and, for slope-only terms,
-/// what each level leaves of a constant (mean square; 0 where a host contains it).
-fn level_bases(terms: &[FeCols], pool: &Pool) -> Result<Vec<(Option<LevelBasis>, Vec<f64>)>, RfError> {
+/// what each level leaves of a constant (mean square; 0 where a host contains it). Last, whether something that
+/// slopes tell got lost in the rounding of their values.
+fn level_bases(terms: &[FeCols], pool: &Pool) -> Result<Vec<(Option<LevelBasis>, Vec<f64>, bool)>, RfError> {
     let mut out = Vec::with_capacity(terms.len());
     for (q, t) in terms.iter().enumerate() {
         let (ns, g) = (t.slopes.len(), t.g);
         if ns == 0 || g == 0 {
-            out.push((None, Vec::new()));
+            out.push((None, Vec::new(), false));
             continue;
         }
         let host = if t.intercept { None } else { host_of(terms, q) };
@@ -194,7 +268,7 @@ fn level_bases(terms: &[FeCols], pool: &Pool) -> Result<Vec<(Option<LevelBasis>,
         let (mut origin, mut on) = (alloc_vec(g * ns, 0.0f64)?, alloc_vec(g * ns * ns, 0.0f64)?);
         let (mut flat, mut left) = (alloc_vec(g * ns, false)?, alloc_vec(if t.intercept { 0 } else { g }, 0.0f64)?);
         left.resize(g, 0.0);
-        let needed = pool.install(|| {
+        let (needed, lost) = pool.install(|| {
             (origin.par_chunks_mut(ns), on.par_chunks_mut(ns * ns), flat.par_chunks_mut(ns), left.par_iter_mut())
                 .into_par_iter()
                 .enumerate()
@@ -202,7 +276,7 @@ fn level_bases(terms: &[FeCols], pool: &Pool) -> Result<Vec<(Option<LevelBasis>,
                 .map_init(Level::default, |level, (l, (origin, on, flat, left))| {
                     let rows = &rows[off[l] as usize..off[l + 1] as usize];
                     if rows.is_empty() {
-                        return false;
+                        return (false, false);
                     }
                     level.fill(&t.slopes, rows);
                     let needed = level.orthogonalize(own[l], origin, on, flat);
@@ -210,16 +284,23 @@ fn level_bases(terms: &[FeCols], pool: &Pool) -> Result<Vec<(Option<LevelBasis>,
                         let r = level.constant_left(flat);
                         *left = dot(&r, &r) / r.len() as f64;
                     }
+                    let whole = shared && !own[l] && *left <= NOISE * NOISE;
+                    let lost = rows.len() > 1 && (whole || flat.contains(&true)) && {
+                        let one = || std::iter::once(vec![1.0; rows.len()]);
+                        level.fill(&t.slopes, rows);
+                        let slopes = level.z.iter().cloned();
+                        lost_in_rounding(&one().filter(|_| own[l]).chain(slopes).chain(one().filter(|_| whole)).collect::<Vec<_>>())
+                    };
                     if !needed {
                         origin.fill(0.0);
                         on.fill(0.0);
                         flat.fill(false);
                     }
-                    needed
+                    (needed, lost)
                 })
-                .reduce(|| false, |a, b| a | b)
+                .reduce(|| (false, false), |a, b| (a.0 | b.0, a.1 | b.1))
         });
-        out.push((needed.then_some(LevelBasis { ns, origin, on, flat, host }), left));
+        out.push((needed.then_some(LevelBasis { ns, origin, on, flat, host }), left, lost));
     }
     Ok(out)
 }
@@ -262,7 +343,7 @@ impl LevelBasis {
 /// The slopes of every term in bases that span the same columns; `None` where all can stay.
 pub(crate) fn columns(terms: &[FeCols], pool: &Pool) -> Result<Vec<Option<Vec<Vec<f64>>>>, RfError> {
     let bases = level_bases(terms, pool)?;
-    terms.iter().zip(&bases).map(|(t, (b, _))| b.as_ref().map(|b| b.values(t.codes, &t.slopes, pool)).transpose()).collect()
+    terms.iter().zip(&bases).map(|(t, (b, ..))| b.as_ref().map(|b| b.values(t.codes, &t.slopes, pool)).transpose()).collect()
 }
 
 /// Terms in bases that span the same columns.
@@ -272,10 +353,12 @@ pub(crate) struct InBases<'a> {
     /// Vectors of length 1 (kept order) that the fixed effects contain, but may only do so by the
     /// last digits of a slope variable.
     pub(crate) faint: Vec<Vec<f64>>,
+    /// Something that slopes tell got lost in the rounding of their values.
+    pub(crate) lost: bool,
 }
 
 pub(crate) fn in_level_bases<'a>(terms: &'a [Term], n: usize, pool: &Pool) -> Result<InBases<'a>, RfError> {
-    let mut out = InBases { terms: Cow::Borrowed(terms), bases: terms.iter().map(|_| None).collect(), faint: Vec::new() };
+    let mut out = InBases { terms: Cow::Borrowed(terms), bases: terms.iter().map(|_| None).collect(), faint: Vec::new(), lost: false };
     if terms.iter().all(|t| t.slopes.is_empty()) || terms.iter().any(|t| t.codes.len() != n || t.slopes.iter().any(|x| x.len() != n)) {
         return Ok(out);
     }
@@ -284,7 +367,8 @@ pub(crate) fn in_level_bases<'a>(terms: &'a [Term], n: usize, pool: &Pool) -> Re
         .map(|t| FeCols { codes: &t.codes, g: t.g, intercept: t.intercept, slopes: t.slopes.iter().map(Vec::as_slice).collect() })
         .collect();
     let bases = level_bases(&cols, pool)?;
-    for (q, (_, left)) in bases.iter().enumerate() {
+    for (q, (_, left, lost)) in bases.iter().enumerate() {
+        out.lost |= lost;
         if left.iter().any(|&r| r > NOISE * NOISE && r < FAINT) {
             faint(&cols, q, left, pool, &mut out.faint)?;
         }

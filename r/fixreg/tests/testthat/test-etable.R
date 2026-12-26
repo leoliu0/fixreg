@@ -77,7 +77,10 @@ test_that("print() and summary() fit-statistic lines match fixest", {
     quote(feglm(vs ~ mpg + wt, d, family = binomial(link = "logit"))),
     quote(feglm(carb ~ wt, d, family = poisson()))
   )) {
+    glm <- !identical(cl[[1]], quote(feols))
     run <- function(pkg) {
+      # By default, the last step of fixest shows in the digits of its standard errors that it prints.
+      if (glm && pkg == "fixest") cl$glm.tol <- 1e-12
       cl[[1]] <- call("::", as.name(pkg), cl[[1]])
       m <- suppressWarnings(eval(cl))
       c(capture.output(print(m)), capture.output(print(summary(m, vcov = "hetero"))))
@@ -86,6 +89,13 @@ test_that("print() and summary() fit-statistic lines match fixest", {
     t <- run("fixest")
     # Notes printed by fixest about removed observations are not part of the comparison.
     t <- t[!grepl("^NOTE", t)]
-    expect_identical(o, t, label = deparse1(cl))
+    if (glm) {
+      number <- "-?[0-9]+(\\.[0-9]+)?(e[-+]?[0-9]+)?"
+      values <- function(lines) as.numeric(unlist(regmatches(lines, gregexpr(number, lines))))
+      expect_identical(gsub(" +", " ", gsub(number, "#", o)), gsub(" +", " ", gsub(number, "#", t)), label = deparse1(cl))
+      expect_equal(values(o), values(t), tolerance = 1e-6, label = deparse1(cl))
+    } else {
+      expect_identical(o, t, label = deparse1(cl))
+    }
   }
 })

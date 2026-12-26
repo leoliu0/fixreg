@@ -120,6 +120,15 @@ impl GlmData {
 /// steps vanish ([`separation::LAST_STEP`]), which the caller's limit may not have in mind.
 const SEP_MAXITER: usize = 200;
 
+/// Rounding errors of the residual of a row whose outcome is fitted perfectly, as a share of 1 + |eta|.
+pub(crate) const PERFECT: f64 = 64.0 * f64::EPSILON;
+
+/// Whether the weighted sum of squared residuals `rss` (weights with the sum `n`) is one of rounding errors only.
+pub(crate) fn fits_perfectly(rss: f64, n: f64, eta: &[f64]) -> bool {
+    let limit = |eta: f64| n * (PERFECT * (1.0 + eta)).powi(2);
+    rss <= limit(1e3) && rss <= limit(eta.iter().fold(0.0, |m, e| e.abs().max(m)))
+}
+
 /// Linear predictor of a logit beyond which an outcome is next to certain.
 const CERTAIN: f64 = 15.0;
 
@@ -1063,7 +1072,7 @@ impl Session {
             sd_y: 1.0,
             check_sep: false,
             fixest: false,
-            last_step: Some(separation::LAST_STEP),
+            may_fall: false,
             collinear: GlmCollinear::Ppmlhdfe,
             partial_out,
             ml_ltol: None,
@@ -1839,7 +1848,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             sd_y,
             check_sep: g.separation.mu && !g.separation.relu,
             fixest,
-            last_step: (!fixest || g.separation.relu || fam == Family::Logit).then_some(separation::LAST_STEP),
+            may_fall: fixest && !g.separation.relu && fam == Family::Poisson,
             collinear: g.collinear,
             partial_out,
             ml_ltol: ml.1,
@@ -1980,10 +1989,31 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                 }
                 ctx.log(&format!("{{txt}}Converged in {iter} iterations and {subiter} HDFE sub-iterations (tol = {})", fmt_e(g.tol, 1)));
                 ctx.check()?;
-                let fin = Finish { d: &d, out: &out, mu: &mu, eta: &eta, nx, sd_y, num_sep, sep_complete, caveats: &caveats, iter, subiter, conv, mode, has_const, keep_unadjusted_vce };
-                match self.glm_finish(&fin, status.clone(), s, g, wb, pool, ctx) {
-                    Ok(Finished::Done(res)) => break Ok(*res),
+                // In a perfect fit, only the rounding of the linear predictor is left.
+                if !out.resid.is_empty() && out.resid.iter().zip(&eta).all(|(r, e)| r.abs() <= PERFECT * (1.0 + e.abs())) {
+                    out.resid.fill(0.0);
+                }
+                let mut again = None;
+                let finished = loop {
+                    let fin = Finish { d: &d, out: &out, mu: &mu, eta: &eta, nx, sd_y, num_sep, sep_complete, caveats: &caveats, iter, subiter, conv, mode, has_const, keep_unadjusted_vce, again };
+                    match self.glm_finish(&fin, status.clone(), s, g, wb, pool, ctx) {
+                        Ok(Finished::Blurred(tol)) => {
+                            let opts = SolveOpts { tol, maxiter: inner_maxiter, want_coefs: false };
+                            self.absorber.set_weights(Some(&out.w), pool, ctx)?;
+                            let mut block = out.block.clone();
+                            let solved = separation::unless_stuck(self.absorber.residualize(&mut block, 1 + d.k, &opts, None, pool, ctx))?;
+                            if solved.is_some() {
+                                out.block = block;
+                            }
+                            again = Some(if solved.is_some() { tol } else { out.x_tol });
+                        }
+                        finished => break finished,
+                    }
+                };
+                match finished {
                     Ok(Finished::Collinear(c)) => collinear = c,
+                    Ok(Finished::Done(res)) => break Ok(*res),
+                    Ok(Finished::Blurred(_)) => unreachable!("handled above"),
                     Err(e) => break Err(e),
                 }
             }
@@ -2213,7 +2243,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         pool: &Pool,
         ctx: &Ctx,
     ) -> Result<Finished, RfError> {
-        let Finish { d, out, mu, eta, nx, sd_y, num_sep, sep_complete, caveats, iter, subiter, conv, mode, has_const, keep_unadjusted_vce } = *f;
+        let Finish { d, out, mu, eta, nx, sd_y, num_sep, sep_complete, caveats, iter, subiter, conv, mode, has_const, keep_unadjusted_vce, again } = *f;
         let fam = d.family;
         let n = d.n;
         let k = d.k;
@@ -2420,9 +2450,27 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         } else {
             0.0
         };
+        // The scores of all rows count for the variances but the classical ones. (Those of a fit that has handed over
+        // no rows have been looked at.)
+        let mut blurred: Vec<String> = self.absorber.note().map(|note| format!("warning: {note}")).into_iter().collect();
+        let net_of_something = has_const || !self.terms.is_empty();
+        if net_of_something && (!matches!(vce, Vce::Unadjusted | Vce::Bootstrap(_)) || mode == OutMode::FitPartsOnly) {
+            let error = check::RowsError::of(d, out, e, &gxx, &inv_xx, cw, again.unwrap_or(out.x_tol), pool);
+            if let (None, Some(tol)) = (again, error.again(out.x_tol)) {
+                return Ok(Finished::Blurred(tol));
+            }
+            let error = error.left();
+            blurred.extend((error > check::SE_REL).then(|| {
+                format!(
+                    "warning: estimates that rest on observations with next to no weight (tiny fitted means or weights) may be off by up to about {} times the standard error",
+                    fmt_e(error.min(1.0), 1)
+                )
+            }));
+        }
         if mode == OutMode::FitPartsOnly {
             let cons = b0_s + if has_const && fam == Family::Poisson { sd_y.ln() } else { 0.0 };
-            let parts = self.glm_parts_out(f, &beta, &dropped, e, &status, cons, false, pool)?;
+            let mut parts = self.glm_parts_out(f, &beta, &dropped, e, &status, cons, false, pool)?;
+            parts.caveats.extend(blurred);
             return Ok(Finished::Done(Box::new((EstResult::default(), None, Some(parts), None))));
         }
         let dof = dof::estimate_dof_with_sorted(&self.terms, Some(&self.term_sorted), &self.clusters, n, &s.dof, s.want_groupvar, true, pool);
@@ -2497,6 +2545,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             );
         }
         notes.extend_from_slice(caveats);
+        notes.extend(blurred);
         let mut df_r = big_n - dof.df_a as f64 - df_m;
         let mut n_clust: Option<(f64, Vec<f64>)> = None;
         let row_order = self.absorber.row_order();
@@ -2818,16 +2867,9 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         // sqrt(rss / df_r) is 0 for rss == 0 and missing for any rss > 0, and rss there is rounding
         // noise whose size depends on the exp kernel: exactly 0 with the AVX-512 kernel, ~6e-32 with
         // the AVX2 table kernel on glm_p_hard2_keepsing (Fast absorber). An rss below the rounding
-        // floor of the working variable is taken as 0, as ppmlhdfe reports it. Runs only when df_r < 0.
-        // The weights w * cw sum to big_n, so big_n * (1 + max|eta|)^2 bounds sum(w * cw * z^2) at an
-        // exact fit (the Fast absorber's robust_stats leave `w` empty, so it is not read here).
-        if used_df_r < 0.0 && rss > 0.0 {
-            let eta_max = eta.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-            let scale = big_n * (1.0 + eta_max) * (1.0 + eta_max);
-            let tol = 64.0 * f64::EPSILON;
-            if rss <= tol * tol * scale {
-                rss = 0.0;
-            }
+        // floor of the working variable is taken as 0, as ppmlhdfe reports it.
+        if used_df_r < 0.0 && fits_perfectly(rss, big_n, eta) {
+            rss = 0.0;
         }
         let rmse = if used_df_r != 0.0 { (rss / used_df_r).sqrt() } else { rss.sqrt() };
 
@@ -3237,6 +3279,9 @@ enum Finished {
     Done(Box<(EstResult, Option<crate::wildboot::WildBootResult>, Option<GlmParts>, Option<GlmEngineExtra>)>),
     /// These regressors are combinations of the others at the final weights: the model has to be fitted without them.
     Collinear(Vec<bool>),
+    /// Errors of the solver may show in the standard errors: the fixed effects have to be taken out of what is
+    /// left of the regressors once more, to this tolerance. Then only the rounding of the single rows remains.
+    Blurred(f64),
 }
 
 /// Outcome of the IRLS phase, handed to [`Session::glm_finish`].
@@ -3258,4 +3303,6 @@ struct Finish<'a> {
     mode: OutMode,
     has_const: bool,
     keep_unadjusted_vce: bool,
+    /// The tolerance of the regressors after [`Finished::Blurred`].
+    again: Option<f64>,
 }

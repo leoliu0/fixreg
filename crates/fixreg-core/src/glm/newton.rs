@@ -236,6 +236,8 @@ pub(crate) fn solve_poisson(
     let g1 = fe.structure().g1;
     let r = 1 + k;
     let newton_highest = (0.1 * c.tol).max(c.highest);
+    // The tolerance of the regressors net of the fixed effects, at the end.
+    let x_tol = if c.exact { 0.0 } else { newton_highest };
 
     if init_simple.is_some() && mu.len() != n {
         let mu_u = par::take_f64_uninit(n)?;
@@ -814,10 +816,11 @@ pub(crate) fn solve_poisson(
         if judge || converged {
             let s = separation::scan_step(&d.y, eta, &eta_cand.0, level, pool);
             if converged {
-                let settled = c.last_step.is_none_or(|limit| s.max_rest <= limit);
-                unsettled = if settled { 0.0 } else { s.max_rest };
+                let step = if c.may_fall { s.max_pos } else { s.max_rest };
+                let settled = step <= separation::LAST_STEP;
+                unsettled = if settled { 0.0 } else { step };
                 waited += usize::from(!settled);
-                converged = settled || waited > separation::LAST_STEP_WAIT;
+                converged = settled || waited > separation::LAST_STEP_WAIT || c.may_fall && iter == c.maxiter;
             }
             fell |= s.max_zero >= 0.5;
             if judge && converged && s.max_zero < 0.5 {
@@ -977,6 +980,7 @@ pub(crate) fn solve_poisson(
             separated: Vec::new(),
             n_sep: 0,
             tol_in,
+            x_tol: 0.0,
             converged: eps < c.tol,
             excluded: vec![false; k],
             sep_candidates: candidates,
@@ -1009,6 +1013,7 @@ pub(crate) fn solve_poisson(
             separated: sep,
             n_sep,
             tol_in,
+            x_tol,
             converged: true,
             excluded: vec![false; k],
             sep_candidates: Vec::new(),
@@ -1122,7 +1127,7 @@ pub(crate) fn solve_poisson(
                 crate::vcov::sandwich_rounding(&bread, &meat, msize) > super::check::SE_REL
             };
             let nearly_collinear = crate::vcov::inflation(&gxx, &inv, k, &xbar, big_n) > crate::vcov::INFLATED && rounded();
-            let check_needs_rows = nearly_collinear || super::check::needs_rows(&inv, &meat_net, &raw.drift, floored[0] as usize, &beta_cur, cw, &d.x, pool);
+            let check_needs_rows = nearly_collinear || super::fits_perfectly(cw * raw.rss0, big_n, &eta_cand.0) || super::check::needs_rows(&gxx, &inv, &meat_net, raw.meat0_1, &raw.drift, floored[0] as usize, &beta_cur, cw, big_n, x_tol, &d.x, pool);
             if !dropped.iter().any(|&dr| dr) && !check_needs_rows {
                 let ln_sd = c.sd_y.ln();
                 let ll0_c = ll0mu * c.sd_y;
@@ -1165,6 +1170,7 @@ pub(crate) fn solve_poisson(
                     separated: sep,
                     n_sep: 0,
                     tol_in,
+                    x_tol,
                     converged: true,
                     excluded: vec![false; k],
                     sep_candidates: Vec::new(),
@@ -1268,6 +1274,7 @@ pub(crate) fn solve_poisson(
         });
         std::mem::swap(eta, &mut eta_cand.0);
         std::mem::swap(mu, &mut mu_cand.0);
+        let rss = if super::fits_perfectly(tail[1], big_n, eta) { 0.0 } else { tail[1] };
         return Ok(Some(IrlsOut {
             iter,
             subiter,
@@ -1284,8 +1291,8 @@ pub(crate) fn solve_poisson(
                 lin_mean: if c.has_const { (head[1] - head[2]) / sumw } else { 0.0 },
                 ll0mu,
                 gxx: Vec::new(),
-                meat: if c.has_const { vec![tail[0]] } else { Vec::new() },
-                rss: tail[1],
+                meat: if c.has_const { vec![if rss > 0.0 { tail[0] } else { 0.0 }] } else { Vec::new() },
+                rss,
                 ll: tail[2],
                 ll_0: tail[3],
                 meat_net: Vec::new(),
@@ -1295,6 +1302,7 @@ pub(crate) fn solve_poisson(
             separated: sep,
             n_sep: 0,
             tol_in,
+            x_tol: 0.0,
             converged: true,
             excluded: Vec::new(),
             sep_candidates: Vec::new(),
@@ -1413,6 +1421,7 @@ pub(crate) fn solve_poisson(
         separated: sep,
         n_sep: 0,
         tol_in,
+        x_tol,
         converged: true,
         excluded: vec![false; k],
         sep_candidates: Vec::new(),
@@ -1497,7 +1506,7 @@ mod tests {
             sd_y: 1.0,
             check_sep: false,
             fixest: false,
-            last_step: Some(separation::LAST_STEP),
+            may_fall: false,
             collinear: GlmCollinear::Ppmlhdfe,
             partial_out: true,
             ml_ltol: None,

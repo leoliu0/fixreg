@@ -936,6 +936,8 @@ impl Session {
         // Solver iterations, for the ado's "converged in # iterations" line (not an e() scalar).
         scal(&mut res, "ic", info.iterations as f64);
 
+        res.notes.extend(self.precision_notes().map(|note| format!("warning: {note}")));
+
         // Identification statistics (ranktest) and Stock-Yogo critical values.
         if k1 > 0 {
             let id = rank::id_stats(&model, &passes)?;

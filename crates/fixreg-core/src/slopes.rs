@@ -6618,6 +6618,8 @@ pub struct SlopeSolver {
     by_rows: bool,
     /// Vectors that may be lost ([`InBases::faint`]), in row order.
     faint: Vec<Vec<f64>>,
+    /// Something that slopes tell got lost in the rounding of their values ([`InBases::lost`]).
+    lost: bool,
     basic_fresh: bool,
     escalated: bool,
     large_fresh: bool,
@@ -6639,7 +6641,7 @@ impl SlopeSolver {
         if weights.is_some_and(|w| w.len() != n) {
             return Err(RfError::InvalidInput("weight length differs from the kept sample".into()));
         }
-        let InBases { terms, bases, faint } = in_level_bases(terms, n, pool)?;
+        let InBases { terms, bases, faint, lost } = in_level_bases(terms, n, pool)?;
         let terms = &terms[..];
         let mut st = build_structure(terms, n, cfg.small_limit, pool)?;
         st.acc_bytes_max = cfg.acc_bytes_max;
@@ -6695,6 +6697,7 @@ impl SlopeSolver {
             fe1: fe1_index(terms),
             bases,
             faint,
+            lost,
             st,
             ws,
             basic_fresh: false,
@@ -7299,6 +7302,14 @@ impl SlopeSolver {
 impl Absorber for SlopeSolver {
     fn n(&self) -> usize {
         self.st.n
+    }
+
+    fn note(&self) -> Option<&'static str> {
+        self.lost.then_some(
+            "some slopes in absorb() differ from each other or from other fixed effects by no more than the rounding of their values, and are \
+             treated as collinear; if they should not be, absorb the intercepts of that term too (## instead of #), and subtract a constant \
+             from a variable with a large mean before taking its powers",
+        )
     }
 
     fn slopes_stand_out(&self, sep: &[bool], times: f64) -> bool {

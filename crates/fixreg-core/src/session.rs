@@ -548,6 +548,31 @@ impl Session {
         self.terms.is_empty() || self.terms.iter().any(|t| t.intercept)
     }
 
+    /// A note for a linear model with weights so uneven that the smallest ones are lost in the rounding of the
+    /// totals of a group. What only such observations tell then goes missing, whatever the tolerance: the coefficient
+    /// of a regressor that varies in them alone was off by 1% of its standard error.
+    fn uneven_weights(&self) -> Option<String> {
+        // Largest ratio without errors that matter: 4e9 (from 4e10 on, there are some for a regressor with a mean of
+        // hundreds of times its variation, and from 1e12 on for all).
+        const UNEVEN: f64 = 1e10;
+        let w = self.weights.as_deref()?;
+        let (least, sum) = w.iter().fold((f64::INFINITY, 0.0), |(l, s), &w| (w.min(l), s + w));
+        let lost = |total: f64| total > UNEVEN * least;
+        let in_term = |t: &Term| {
+            let mut totals = vec![0.0; t.g];
+            t.codes.iter().zip(w).for_each(|(&c, w)| totals[c as usize] += w);
+            totals.into_iter().any(lost)
+        };
+        (lost(sum) && self.terms.iter().any(in_term)).then(|| {
+            format!("some weights are more than {UNEVEN:.0e} times smaller than the total weight of a group and get lost in rounding: estimates that rest on those observations alone may be wrong")
+        })
+    }
+
+    /// Notes of a linear model on what double precision loses.
+    pub(crate) fn precision_notes(&self) -> impl Iterator<Item = String> {
+        self.uneven_weights().into_iter().chain(self.absorber.note().map(str::to_string))
+    }
+
     /// Low-level access: residualize arbitrary row-order blocks against the absorbed FEs.
     pub fn absorber(&self) -> &dyn Absorber {
         self.absorber.as_ref()

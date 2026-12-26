@@ -255,3 +255,48 @@ fn slopes_that_rounding_hides_are_right_or_refused() {
         assert!(!refused.contains(&24), "{model:?}: refused at {refused:?}");
     }
 }
+
+/// Without intercepts, a date such as 20200220, its square and its cube contain a constant but for 1e-15 of it, which
+/// is less than the rounding of the cube. What that tells is lost, and a note says so. Slopes that contain one exactly
+/// (or each other) lose nothing.
+#[test]
+fn slopes_that_get_lost_in_rounding_are_announced() {
+    let mut d = data();
+    let date: Vec<f64> = (0..d.y.len()).map(|i| 20_200_000.0 + ((i / FIRMS) * 37 % 301) as f64).collect();
+    let odd: Vec<f64> = (0..d.y.len()).map(|i| (i / FIRMS % 2) as f64).collect();
+    let new = [
+        date.iter().map(|v| v * v).collect(),
+        date.iter().map(|v| v.powi(3)).collect(),
+        date,
+        d.factors[0].iter().map(|f| f / 7.0 + 0.1).collect(),
+        odd.iter().map(|v| 1.0 - v).collect(),
+        odd.iter().zip(&d.slopes[0]).map(|(o, z)| o * z / 3.0).collect(),
+        odd.iter().zip(&d.slopes[0]).map(|(o, z)| (1.0 - o) * z / 3.0).collect(),
+        odd,
+    ];
+    d.slopes.extend(new);
+    let [square, cube, date, constant, even, odd_z, even_z, odd] = std::array::from_fn(|j| 13 + j);
+    let cases = [
+        (false, vec![date, cube, square], true),
+        (true, vec![date, cube, square], true),
+        (false, vec![date], false),
+        (true, vec![6, 7, 8], false),
+        (false, vec![constant], false),
+        (true, vec![constant], false),
+        (false, vec![odd, even], false),
+        (false, vec![odd, even, 0], false),
+        (true, vec![odd, even, 0], false),
+        (false, vec![even, odd, odd_z, even_z], false),
+    ];
+    for (intercept, slopes, lost) in cases {
+        for (model, y) in [(Model::Ols, &d.y), (Model::Poisson, &d.count), (Model::Logit, &d.binary)] {
+            let terms: Terms = vec![(0, intercept, slopes.clone()), (1, true, vec![])];
+            let spec = FitSpec { model, intercept: false, ..FitSpec::default() };
+            let what = format!("{model:?}, intercept {intercept}, slopes {slopes:?}");
+            match fit::fit(&input(&d, &terms, y, false, false), &spec, &Ctx::quiet(2)) {
+                Ok(out) => assert_eq!(out.notes.iter().any(|n| n.contains("treated as collinear")), lost, "{what}: {:?}", out.notes),
+                Err(e) => assert!(slopes == [date] && e.to_string().contains("varies too little next to its mean"), "{what}: {e}"),
+            }
+        }
+    }
+}

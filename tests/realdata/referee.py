@@ -330,37 +330,44 @@ def judge(d, m, j, res, seconds):
     note, state, more = "", "OK", None
     if kind in ("ppml", "logit") and not empty:
         lo, hi = 0.0, 1.0 if kind == "logit" else np.inf
-        idx = np.flatnonzero(keep)
-        sign = np.where(y[idx] == lo, -1, np.where(y[idx] == hi, 1, 0))
-        # a group without variation in the outcome first: this shrinks the program
-        drop = np.zeros(len(idx), bool)
-        while groups:
-            before = drop.sum()
-            for g, s in zip(groups, slopes):
-                if s and not s[0]:
-                    continue
-                gi = np.unique(g[idx], return_inverse=True)[1]
-                for s in (-1, 1):
-                    full = np.bincount(gi[~drop], sign[~drop] != s, gi.max() + 1) == 0
-                    drop |= full[gi]
-            if drop.sum() == before:
+        found, more = 0, np.zeros(len(d), bool)
+        # Dropping singletons can take the last positive outcome of a group away: until nothing changes.
+        while not hopeless(kind, y[keep]):
+            idx, more_before = np.flatnonzero(keep), more.any()
+            sign = np.where(y[idx] == lo, -1, np.where(y[idx] == hi, 1, 0))
+            # a group without variation in the outcome first: this shrinks the program
+            drop = np.zeros(len(idx), bool)
+            while groups:
+                before = drop.sum()
+                for g, s in zip(groups, slopes):
+                    if s and not s[0]:
+                        continue
+                    gi = np.unique(g[idx], return_inverse=True)[1]
+                    for s in (-1, 1):
+                        full = np.bincount(gi[~drop], sign[~drop] != s, gi.max() + 1) == 0
+                        drop |= full[gi]
+                if drop.sum() == before:
+                    break
+            rest = idx[~drop]
+            if more_before:  # gone because of the rows separated by regressors
+                more[idx[drop]] = True
+            if not hopeless(kind, y[rest]):
+                sub = [np.unique(g[rest], return_inverse=True)[1] for g in groups]
+                sep = separated(sub, at(rest), X[rest], sign[~drop], seconds)
+                if sep.any() and not rc and (sep & (d[f"_s{j}"].to_numpy()[rest] == 1)).any():
+                    sep &= ~pinned(sub, at(rest), X[rest], sign[~drop])
+                found += int(sep.sum())
+                more[rest[sep]] = True
+                rest = rest[~sep]
+            keep = np.zeros(len(d), bool)
+            keep[rest] = True
+            if groups:
+                keep = drop_singletons(keep, groups)
+                if more.any():  # singletons once the separated rows are gone
+                    more[rest] |= ~keep[rest]
+            if keep.sum() == len(idx):
                 break
-        rest = idx[~drop]
-        if not hopeless(kind, y[rest]):
-            sub = [np.unique(g[rest], return_inverse=True)[1] for g in groups]
-            sep = separated(sub, at(rest), X[rest], sign[~drop], seconds)
-            if sep.any() and not rc and (sep & (d[f"_s{j}"].to_numpy()[rest] == 1)).any():
-                sep &= ~pinned(sub, at(rest), X[rest], sign[~drop])
-            note = f"{int(sep.sum())} separated by regressors" if sep.any() else ""
-            more = np.zeros(len(d), bool)
-            more[rest[sep]] = True
-            rest = rest[~sep]
-        keep = np.zeros(len(d), bool)
-        keep[rest] = True
-        if groups:
-            keep = drop_singletons(keep, groups)
-            if more is not None and more.any():  # singletons once the separated rows are gone
-                more[rest] |= ~keep[rest]
+        note = f"{found} separated by regressors" if found else ""
         empty = hopeless(kind, y[keep])
     nref = int(keep.sum())
     if rc:

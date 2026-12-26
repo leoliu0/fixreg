@@ -43,6 +43,7 @@ for 2SLS: same syntax, same defaults, same output and the same stored results, c
 solver.
 {it:indepvars} may contain factor variables and time-series operators; see {help fvvarlist} and {help tsvarlist}.
 {cmd:fweight}s, {cmd:aweight}s and {cmd:pweight}s are allowed; see {help weight}. The weight must be a variable.
+Weights more than 1e10 times smaller than the total of a group get lost in rounding, which a warning says.
 
 {pstd}
 The second form estimates two-stage least squares, as {cmd:ivreghdfe} does: the same sample, small-sample
