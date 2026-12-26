@@ -35,10 +35,9 @@ pub(crate) struct LastStep<'a> {
 
 /// Result of [`certify_by_levels`].
 pub(crate) struct LevelCert {
-    /// Rows with a certificate of separation, and the certificate (0 elsewhere).
-    pub separated: Vec<bool>,
+    /// The certificate: positive for the rows that are separated, 0 elsewhere.
     pub z: Vec<f64>,
-    /// Number of candidate rows with one, and without.
+    /// Number of candidate rows that it separates, and of the others.
     pub found: usize,
     pub left: usize,
 }
@@ -197,10 +196,9 @@ pub(crate) fn certify_by_levels(
             z[st.rows_of_cell(cells[i].cell as usize)].fill(v / top);
         }
     }
-    let separated: Vec<bool> = z.iter().map(|&v| v > 0.0).collect();
-    let found = separated.iter().filter(|s| **s).count();
+    let found = z.iter().filter(|z| **z > 0.0).count();
     let left = ncand.saturating_sub(found);
-    (found > 0).then_some(LevelCert { separated, z, found, left })
+    (found > 0).then_some(LevelCert { z, found, left })
 }
 
 /// Values of `a` levels that sum to 0 (up to rounding) over the levels of each row of `kept`, and
@@ -328,7 +326,6 @@ mod tests {
             certify_by_levels(&st, |i| c[i] > 0.0, c.iter().filter(|c| **c > 0.0).count(), &last, 0.05, pool).map(|v| {
                 let mut out = vec![0.0; n];
                 for (p, &i) in order.iter().enumerate() {
-                    assert_eq!(v.separated[p], v.z[p] > 0.0);
                     assert!(c[p] > 0.0 || v.z[p] == 0.0);
                     out[i] = v.z[p];
                 }

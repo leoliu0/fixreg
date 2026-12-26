@@ -12,9 +12,14 @@ use crate::error::RfError;
 use crate::factor::{self, Codes};
 use crate::par::{self, CHUNK, Pool};
 
-/// Relative pivot tolerance of [`invsym`]: a pivot is zero when it is <= `INVSYM_TOL`*(its
-/// original diagonal). Stata does not document the tolerance of Mata `invsym()`; plan sec. 3.2 fixes it.
+/// Relative pivot tolerance of [`invsym`] for inverting: a pivot is zero when it is <=
+/// `INVSYM_TOL`*(its original diagonal), below which rounding decides.
 pub(crate) const INVSYM_TOL: f64 = 1e-13;
+
+/// The same for which regressors to omit: the tolerance of Mata's `invsym()`, with which
+/// reghdfe and ivreghdfe decide. Stata does not document it; this is where bisection finds it to be,
+/// whatever the scale and the number of columns.
+pub(crate) const COLLINEAR_TOL: f64 = 1e-9;
 
 /// Mata `invsym(A, 1..k)`: generalized inverse of the symmetric k x k matrix `a` (row-major) by
 /// sweeping the pivots in column order. A pivot <= `tol`*(original diagonal) (or <= 0) marks the
@@ -64,6 +69,9 @@ pub(crate) fn invsym(a: &[f64], k: usize, tol: f64) -> (Vec<f64>, Vec<bool>) {
     (m, dropped)
 }
 
+/// Pivots this close are equal up to rounding, which must not choose among them.
+const TIE: f64 = 1e-10;
+
 /// Stata `invsym(A)` without a fixed order: sweeps unvisited pivots in decreasing order of
 /// remaining diagonal (first index on ties). A pivot `<= tol * orig_diag` (or `<= 0` or `NaN`)
 /// is dropped and its row and column zeroed.
@@ -76,7 +84,7 @@ pub(crate) fn invsym_greedy(a: &[f64], k: usize, tol: f64) -> (Vec<f64>, Vec<boo
     for _ in 0..k {
         let mut p = usize::MAX;
         for i in 0..k {
-            if !visited[i] && (p == usize::MAX || m[i * k + i] > m[p * k + p]) {
+            if !visited[i] && (p == usize::MAX || m[i * k + i] > (1.0 + TIE) * m[p * k + p]) {
                 p = i;
             }
         }
@@ -232,6 +240,34 @@ pub(crate) fn inv_ext(inv: &[f64], k: usize, means: &[f64], n_c: f64) -> Vec<f64
     out
 }
 
+/// The variance (m x m) of k coefficients and, if m > k, the constant, from `v`, that of the coefficients
+/// and the mean outcome: the regressors have the `means`. Sums over regressors as they are, far from 0,
+/// would lose digits instead.
+pub(crate) fn at_zero(mut v: Vec<f64>, k: usize, m: usize, means: &[f64]) -> Vec<f64> {
+    if m > k {
+        let side: Vec<f64> = (0..k).map(|a| v[a * m + k] - (0..k).map(|b| means[b] * v[a * m + b]).sum::<f64>()).collect();
+        let corner = v[k * m + k] - (0..k).map(|a| means[a] * (v[k * m + a] + side[a])).sum::<f64>();
+        for a in 0..k {
+            (v[a * m + k], v[k * m + a]) = (side[a], side[a]);
+        }
+        v[k * m + k] = corner;
+    }
+    v
+}
+
+/// The inverse `inv` (k x k) of the cross products of regressors net of their means with, if m > k, that of
+/// the constant: 1/n.
+pub(crate) fn inv_at_means(inv: &[f64], k: usize, m: usize, n: f64) -> Vec<f64> {
+    let mut out = vec![0.0; m * m];
+    for a in 0..k {
+        out[a * m..a * m + k].copy_from_slice(&inv[a * k..(a + 1) * k]);
+    }
+    if m > k {
+        out[k * m + k] = 1.0 / n;
+    }
+    out
+}
+
 /// A*B for row-major square matrices of order k.
 pub(crate) fn matmul(a: &[f64], b: &[f64], k: usize) -> Vec<f64> {
     let mut out = vec![0.0; k * k];
@@ -342,6 +378,11 @@ impl Basis {
         let (inner, lost) = invsym(&basis.cross, k, INVSYM_TOL);
         basis.inner = inner;
         (lost == dropped).then_some(basis)
+    }
+
+    /// T and its inverse (k x k).
+    pub(crate) fn matrices(&self) -> (&[f64], &[f64]) {
+        (&self.t, &self.u)
     }
 
     /// Makes the row x of X one of X T; also X's means.

@@ -15,11 +15,12 @@
 //! (e*w_v)^2 (aw/pw); cluster scores sum_{i in g} e_i*w_v,i*z_i. These are exactly reghdfe's
 //! [`Weights::robust_mult`] and cluster score, so no variant was needed.
 
-mod dense;
+pub(crate) mod dense;
 mod dist;
 mod first;
 mod rank;
 mod stock_yogo;
+pub(crate) mod turn;
 
 use rayon::prelude::*;
 
@@ -32,14 +33,20 @@ use crate::leverage::FeCols;
 use crate::ols::stata_vce::{self, KernelPlan};
 use crate::dof;
 use crate::error::RfError;
+use crate::explained::{self, Sizes};
 use crate::fe_recovery;
-use crate::ols::{STATUS_ABSORBED, STATUS_COLLINEAR, Weights, collinear_tol, effective_vce, kept_columns, missing_if_nonfinite, stage1_absorbed, stage2_collinear};
+use crate::ols::{STATUS_ABSORBED, STATUS_COLLINEAR, Weights, collinear_tol, effective_vce, kept_columns, missing_if_nonfinite, stage2_collinear_ordered};
 use crate::par::{self, CHUNK, Pool};
 use crate::session::{Session, VceData};
 use crate::stats;
 use crate::vcov::{self, ClusterCodes};
 
 use dense::M;
+use turn::Turn;
+
+/// Smallest squared canonical correlation of endogenous regressors and instruments (Cragg-Donald), below which
+/// it is 0 but for rounding. Chance alone makes it about 1 / N.
+const NOT_IDENTIFIED: f64 = 1e-14;
 
 /// Variance flavour of the moment conditions.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -411,14 +418,20 @@ impl Session {
         ctx.check()?;
         let cs = stats::col_stats(&rows, r, w.raw.as_deref(), pool);
         let want_coefs = !self.terms.is_empty() && (s.want_d || (s.want_fe && self.terms.iter().any(|t| t.save)));
-        let info = if skip_absorber {
+        let opts = SolveOpts { tol: s.tol, maxiter: s.maxiter, want_coefs };
+        let mut info = if skip_absorber {
             crate::absorber::SolveInfo { iterations: 0, escalated: false, exact: true, coefs: None }
         } else {
-            let opts = SolveOpts { tol: s.tol, maxiter: s.maxiter, want_coefs };
             self.absorber.residualize(&mut rows, r, &opts, None, pool, ctx)?
         };
         ctx.check()?;
-        let (graw, ss_res) = stats::gram(&rows, r, w.wv.as_deref(), pool);
+        let (mut graw, mut ss_res) = stats::gram(&rows, r, w.wv.as_deref(), pool);
+        let (sizes, ctol) = (Sizes::of(&cs, self.has_intercept()), collinear_tol(s.tol));
+        let hidden = if skip_absorber { Vec::new() } else { sizes.hidden(&ss_res, ctol) };
+        if !hidden.is_empty() {
+            explained::solve_again(self.absorber.as_mut(), &mut rows, r, &hidden, &opts, info.coefs.as_mut(), pool, ctx)?;
+            (graw, ss_res) = stats::gram(&rows, r, w.wv.as_deref(), pool);
+        }
         let gm = M { r, c: r, d: graw };
         let gm_c_opt = if no_absorb_const {
             let cc = cons_col.expect("no_absorb_const sets cons_col");
@@ -458,7 +471,7 @@ impl Session {
         let inst = |j: usize| 1 + nx + ne + j;
         let mut col_status = vec![0u8; r - 1];
         if !skip_absorber {
-            let absorbed = stage1_absorbed(&ss_res, &cs.sumsq, collinear_tol(s.tol));
+            let absorbed = sizes.explained(&ss_res, ctol);
             for c in 1..r {
                 if absorbed[c] {
                     col_status[c - 1] = STATUS_ABSORBED;
@@ -473,7 +486,7 @@ impl Session {
             .filter(|&c| alive(&col_status, c))
             .collect();
         let gm_collin = gm_c_opt.as_ref().unwrap_or(&gm);
-        let (dz, _) = stage2_collinear(&gm_collin.d, r, &zc, &cs.sd);
+        let dz = stage2_collinear_ordered(&gm_collin.d, r, &zc, &cs.sd);
         for (&c, &d) in zc.iter().zip(&dz) {
             if d {
                 col_status[c - 1] = STATUS_COLLINEAR;
@@ -486,7 +499,7 @@ impl Session {
             .chain(ex.iter().copied().filter(|&c| Some(c) != cons_col))
             .chain((0..ne).map(endog).filter(|&c| alive(&col_status, c)))
             .collect();
-        let (dx, _) = stage2_collinear(&gm_collin.d, r, &xc, &cs.sd);
+        let dx = stage2_collinear_ordered(&gm_collin.d, r, &xc, &cs.sd);
         for (&c, &d) in xc.iter().zip(&dx) {
             if d {
                 col_status[c - 1] = STATUS_COLLINEAR;
@@ -511,6 +524,16 @@ impl Session {
         let xcols: Vec<usize> = en.iter().chain(&ex).copied().collect();
         let zcols: Vec<usize> = iz.iter().chain(&ex).copied().collect();
         let (k, l) = (k1 + k2, l1 + k2);
+        // Condition numbers are about the regressors and instruments as they are; and so is psd0/psda of a
+        // kernel VCE, which therefore goes without the basis.
+        let (condxx, condzz) = (dense::cond_sym(&gm.pick(&xcols, &xcols)), dense::cond_sym(&gm.pick(&zcols, &zcols)));
+        let psd = kplan.as_ref().is_some_and(|p| p.psd != Psd::None);
+        let turn = if !psd && (Turn::needed(&gm, &zcols) || Turn::needed(&gm, &xcols)) {
+            Turn::new(&mut rows, &gm, &en, &ex, &iz, cons_col, |i| w.wv(i), pool)
+        } else {
+            None
+        };
+        let gm = if turn.is_some() { M { r, c: r, d: stats::gram(&rows, r, w.wv.as_deref(), pool).0 } } else { gm };
 
         let g_min = self.clusters.iter().map(|c| c.g).min().unwrap_or(0) as f64;
         let mode = match (&vce, &kplan) {
@@ -534,6 +557,7 @@ impl Session {
         let zy = gm.pick(&zcols, &[0]);
         let (zzinv, xpzx_inv, xxinv, beta, bmat) = if let (Some(gm_c), Some(cc)) = (&gm_c_opt, cons_col)
             && cons_kept
+            && turn.is_none()
         {
             debug_assert_eq!(xcols.last(), Some(&cc));
             debug_assert_eq!(zcols.last(), Some(&cc));
@@ -602,10 +626,11 @@ impl Session {
 
         // ivreghdfe `abw` on the 2SLS residuals and the row sums of Z (no weights).
         if let Some(p) = kplan.as_mut().filter(|p| p.auto_pending) {
+            let counts = turn.as_ref().map_or_else(|| vec![1.0; l], Turn::row_sums);
             let f: Vec<f64> = (0..n)
                 .map(|i| {
                     let row = &rows[i * r..(i + 1) * r];
-                    dot(row, &ce.d) * zcols.iter().map(|&c| row[c]).sum::<f64>()
+                    dot(row, &ce.d) * zcols.iter().zip(&counts).map(|(&c, s)| row[c] * s).sum::<f64>()
                 })
                 .collect();
             p.resolve_auto(&f, big_n, pool);
@@ -650,6 +675,9 @@ impl Session {
                 (v, v_sm, omega, rank_s, rank_v)
             }
         };
+        // From here on `beta` is about the regressors as they are, `beta_fit` about the columns of `rows`.
+        let beta_fit = beta;
+        let beta = turn.as_ref().map_or_else(|| beta_fit.clone(), |t| t.coefs(&beta_fit));
         // CRV3 / Bootstrap: replace V (S and the diagnostics stay cluster-robust or robust).
         let mut boot_summary: Option<BootstrapSummary> = None;
         let mut boot_notes: Vec<String> = Vec::new();
@@ -757,7 +785,7 @@ impl Session {
         let mut j = if l > k {
             match mode {
                 Mode::Iid => {
-                    let ze = zy.sub(&zx.mul(&M::col(&beta)));
+                    let ze = zy.sub(&zx.mul(&M::col(&beta_fit)));
                     (big_n - dofm) * zzinv.quad(&ze.d) / rss
                 }
                 _ => {
@@ -796,7 +824,9 @@ impl Session {
         let quad_stat = if k_nc > 0 {
             let non_cons: Vec<usize> = (0..k).filter(|&i| Some(xcols[i]) != cons_col).collect();
             let v_nc = v_small.pick(&non_cons, &non_cons);
-            let b_nc: Vec<f64> = non_cons.iter().map(|&i| beta[i]).collect();
+            // A V from refits is that of `beta`.
+            let b_test = if raw_cols.is_some() { &beta } else { &beta_fit };
+            let b_nc: Vec<f64> = non_cons.iter().map(|&i| b_test[i]).collect();
             let (vinv, _) = dense::ginv(&v_nc);
             vinv.quad(&b_nc)
         } else {
@@ -856,8 +886,8 @@ impl Session {
             scal(&mut res, "Fdf1", fdf1);
             scal(&mut res, "Fdf2", fdf2);
         }
-        scal(&mut res, "condxx", dense::cond_sym(&xx));
-        scal(&mut res, "condzz", dense::cond_sym(&zz));
+        scal(&mut res, "condxx", condxx);
+        scal(&mut res, "condzz", condzz);
         scal(&mut res, "rankxx", k as f64);
         scal(&mut res, "rankzz", l as f64);
         scal(&mut res, "rankS", rank_s as f64);
@@ -909,6 +939,9 @@ impl Session {
         // Identification statistics (ranktest) and Stock-Yogo critical values.
         if k1 > 0 {
             let id = rank::id_stats(&model, &passes)?;
+            if id.cd < NOT_IDENTIFIED {
+                res.notes.push("warning: the model is not identified: the instruments are not correlated with the endogenous regressors, or not with each of them on its own; the estimates mean nothing".into());
+            }
             scal(&mut res, "idstat", id.idstat);
             scal(&mut res, "iddf", id.iddf);
             scal(&mut res, "idp", dist::chi2tail(id.iddf, id.idstat));
@@ -977,17 +1010,31 @@ impl Session {
             }
             if s.iv.first {
                 let lz = ni + nx;
-                for (eq, &pe) in fs.eqs.iter().zip(&pos_x[..k1]) {
+                for (j, (eq, &pe)) in fs.eqs.iter().zip(&pos_x[..k1]).enumerate() {
+                    let (coefs, variance) = match &turn {
+                        Some(t) => (t.first(j, &eq.b), t.weighting(&eq.v)),
+                        None => (eq.b.clone(), eq.v.clone()),
+                    };
                     let mut b = vec![0.0; lz];
                     for (a, &p) in pos_z.iter().enumerate() {
-                        b[p] = eq.b[a];
+                        b[p] = coefs[a];
                     }
                     res.matrices.push(NamedMat { name: format!("bfirst{}", pe + 1), rows: 1, cols: lz, data: b });
-                    res.matrices.push(NamedMat { name: format!("Vfirst{}", pe + 1), rows: lz, cols: lz, data: scatter_sym(&eq.v, &pos_z, lz) });
+                    res.matrices.push(NamedMat { name: format!("Vfirst{}", pe + 1), rows: lz, cols: lz, data: scatter_sym(&variance, &pos_z, lz) });
                     res.matrices.push(NamedMat { name: format!("sfirst{}", pe + 1), rows: 1, cols: 4, data: eq.stats.to_vec() });
                 }
             }
         }
+
+        // The wild bootstrap works with the columns of `rows`.
+        let bread_fit = xpzx_inv.clone();
+        let (v, xpzx_inv, omega, wmat) = match &turn {
+            Some(t) => {
+                let v = if raw_cols.is_some() { v } else { t.variance(&v) };
+                (v, t.variance(&xpzx_inv), t.moments(&omega), t.weighting(&wmat))
+            }
+            None => (v, xpzx_inv, omega, wmat),
+        };
 
         // e(b), e(V) over every regressor sent (endog then exog, plus `_cons` when `no_absorb_const`); omitted entries are 0.
         let kall = ne + nx;
@@ -1021,7 +1068,7 @@ impl Session {
         }
         if want_coefs {
             let coefs = info.coefs.as_ref().ok_or_else(|| RfError::Internal("absorber returned no FE coefficients".into()))?;
-            let combined = coefs.combine(&ce.d);
+            let combined = coefs.combine(&resid_coef(r, 0, &xcols, &beta).d);
             if s.want_d {
                 res.d = Some(fe_recovery::d_values(self.absorber.as_ref(), &combined, 0.0, pool)?);
             }
@@ -1036,7 +1083,10 @@ impl Session {
             });
         }
         let wb_out = if let Some((wb_hyp, wb_spec)) = wb {
-            let hyp_kept = crate::wildboot::filter_hypothesis_by_kept(wb_hyp, &pos_x, kall)?;
+            let mut hyp_kept = crate::wildboot::filter_hypothesis_by_kept(wb_hyp, &pos_x, kall)?;
+            if let Some(t) = &turn {
+                hyp_kept = crate::wildboot::turned_hypothesis(&hyp_kept, t.jx());
+            }
             let mut x_wb = par::alloc_vec(n * k, 0.0)?;
             let mut z_wb = par::alloc_vec(n * l, 0.0)?;
             let mut resid_wb = par::alloc_vec(n, 0.0)?;
@@ -1046,7 +1096,7 @@ impl Session {
                 for (c, &col) in xcols.iter().enumerate() {
                     let v = row[col];
                     x_wb[i * k + c] = v;
-                    u -= beta[c] * v;
+                    u -= beta_fit[c] * v;
                 }
                 resid_wb[i] = u;
                 for (d, &col) in zcols.iter().enumerate() {
@@ -1128,8 +1178,8 @@ impl Session {
                     x: &x_wb,
                     z: &z_wb,
                     resid: &resid_wb,
-                    beta: &beta,
-                    bread: &xpzx_inv.d,
+                    beta: &beta_fit,
+                    bread: &bread_fit.d,
                     zz_inv: &zzinv.d,
                     pi_hat: &pi_hat,
                     u2_hat: &u2_hat,

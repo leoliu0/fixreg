@@ -5,7 +5,7 @@
 
 use rayon::prelude::*;
 
-use super::design::{eval, sparse};
+use super::design::{cross, eval, sparse};
 use super::{Flavor, GDf, KFixef, Ssc, TDf, VcovKind, VcovOutput};
 use crate::bootstrap::BootstrapSummary;
 use crate::conley::{self, ConleyOpts};
@@ -31,9 +31,10 @@ pub(crate) struct Model<'a> {
     pub iid_scale: f64,
     /// Normal (z) inference: `df_t` is `None`.
     pub normal: bool,
-    /// Row block (row order, `r` columns) the combos apply to.
+    /// Row block (row order, `r` columns) the combos apply to, and its weighted Gram matrix if known.
     pub rows: &'a [f64],
     pub r: usize,
+    pub gram: Option<&'a [f64]>,
     pub design: &'a [Vec<f64>],
     pub resid: &'a [f64],
     /// Weights in row order.
@@ -285,7 +286,7 @@ fn panel_or(p: Result<Panel, PanelError>, dup: &str) -> Result<Panel, RfError> {
     })
 }
 
-/// For a nonlinear model with nearly collinear regressors: the basis in which to compute the variance.
+/// For a model with nearly collinear regressors: the basis in which to compute the variance.
 /// None where the regressors themselves matter, for the default lag of a time series ([`hac::lag_fixest_ts`]),
 /// and where the model is estimated again.
 fn basis(m: &Model, kind: VcovKind, extra: &Extra, pool: &Pool) -> Option<vcov::Basis> {
@@ -295,7 +296,7 @@ fn basis(m: &Model, kind: VcovKind, extra: &Extra, pool: &Pool) -> Option<vcov::
         _ => false,
     };
     let k = m.design.len();
-    if !m.normal || own || k < 2 {
+    if own || k < 2 {
         return None;
     }
     let design: Vec<Vec<(usize, f64)>> = m.design.iter().map(|d| sparse(d)).collect();
@@ -305,13 +306,16 @@ fn basis(m: &Model, kind: VcovKind, extra: &Extra, pool: &Pool) -> Option<vcov::
         a.iter_mut().zip(&design).for_each(|(a, d)| *a = eval(row, d));
         m.w.map_or(1.0, |w| w[i])
     };
-    let squares = par::sum_chunks(pool, nrows, par::CHUNK, k, |range, acc| {
-        let mut a = vec![0.0; k];
-        for i in range {
-            let w = fill(i, &mut a);
-            acc.iter_mut().zip(&a).for_each(|(s, a)| *s += w * a * a);
-        }
-    });
+    let squares = match m.gram {
+        Some(g) => m.design.iter().map(|d| cross(g, m.r, d, d)).collect(),
+        None => par::sum_chunks(pool, nrows, par::CHUNK, k, |range, acc| {
+            let mut a = vec![0.0; k];
+            for i in range {
+                let w = fill(i, &mut a);
+                acc.iter_mut().zip(&a).for_each(|(s, a)| *s += w * a * a);
+            }
+        }),
+    };
     if !(0..k).any(|j| squares[j] * m.bread[j * k + j] > vcov::INFLATED) {
         return None;
     }

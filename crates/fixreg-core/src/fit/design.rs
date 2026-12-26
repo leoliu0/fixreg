@@ -8,7 +8,7 @@ use rayon::prelude::*;
 
 use crate::error::RfError;
 use crate::par::{self, CHUNK, Pool};
-use crate::vcov::chol_collin;
+use crate::vcov::{self, chol_collin};
 
 /// Column `c` of an R-column block as a combo.
 pub(crate) fn unit(r: usize, c: usize) -> Vec<f64> {
@@ -27,21 +27,28 @@ pub(crate) fn cross(g: &[f64], r: usize, a: &[f64], b: &[f64]) -> f64 {
     s
 }
 
-/// Moore-Penrose inverse of a symmetric k x k matrix (numpy `pinv`: eigenvalues below 1e-15 x the
-/// largest magnitude count as zero).
+/// Inverse of a symmetric k x k matrix, for unit diagonals so that it does not depend on the units of the
+/// variables; if there is none, the Moore-Penrose inverse as numpy's `pinv` has it. Eigenvalues up to 1e-15 x
+/// the largest magnitude count as zero.
 pub(crate) fn pinv_sym(a: &[f64], k: usize) -> Vec<f64> {
-    let (lambda, u) = crate::vcov::sym_eigen(a, k);
-    let cut = 1e-15 * lambda.iter().fold(0.0f64, |m, l| m.max(l.abs()));
-    let mut inv = vec![0.0; k * k];
-    for (e, &l) in lambda.iter().enumerate().filter(|(_, l)| l.abs() > cut) {
-        for i in 0..k {
-            let ui = u[i * k + e] / l;
-            for j in 0..k {
-                inv[i * k + j] += ui * u[j * k + e];
+    let units: Vec<f64> = (0..k).map(|i| if a[i * k + i] > 0.0 { a[i * k + i].sqrt() } else { 1.0 }).collect();
+    let within = |units: &[f64]| {
+        let scaled: Vec<f64> = (0..k * k).map(|p| a[p] / (units[p / k] * units[p % k])).collect();
+        let (lambda, u) = crate::vcov::sym_eigen(&scaled, k);
+        let cut = 1e-15 * lambda.iter().fold(0.0f64, |m, l| m.max(l.abs()));
+        let mut inv = vec![0.0; k * k];
+        for (e, &l) in lambda.iter().enumerate().filter(|(_, l)| l.abs() > cut) {
+            for i in 0..k {
+                let ui = u[i * k + e] / (l * units[i]);
+                for j in 0..k {
+                    inv[i * k + j] += ui * u[j * k + e] / units[j];
+                }
             }
         }
-    }
-    inv
+        (lambda.iter().all(|l| l.abs() > cut), inv)
+    };
+    let (regular, inv) = within(&units);
+    if regular { inv } else { within(&vec![1.0; k]).1 }
 }
 
 /// A least-squares fit of a target combo on design combos.
@@ -58,34 +65,85 @@ pub(crate) struct Reg {
     pub resid: Vec<f64>,
 }
 
-/// Regresses `target` on `design` with fixest's collinearity rule on the weighted Gram `g`.
-/// `g_collin` (pyfixest with weights: the unweighted Gram) decides the exclusions instead; the
-/// inverse is then that of the weighted kept block.
-pub(crate) fn regress(g: &[f64], g_collin: Option<&[f64]>, r: usize, target: &[f64], design: &[Vec<f64>], tol: f64) -> Result<Reg, RfError> {
+/// A row block (`r` columns, weights `w`) and its weighted Gram matrix `g`.
+pub(crate) struct Block<'a> {
+    pub rows: &'a [f64],
+    pub r: usize,
+    pub w: Option<&'a [f64]>,
+    pub g: &'a [f64],
+    /// Decides the exclusions instead of `g` (pyfixest with weights: the unweighted Gram).
+    pub g_collin: Option<&'a [f64]>,
+    pub pool: &'a Pool<'a>,
+}
+
+impl<'a> Block<'a> {
+    /// Whether the cross products of the columns behind `reg` lose too many digits.
+    pub(crate) fn inflated(&self, design: &[Vec<f64>], reg: &Reg) -> bool {
+        let m = reg.kept.len();
+        reg.kept.iter().enumerate().any(|(a, &j)| cross(self.g, self.r, &design[j], &design[j]) * reg.inv[a * m + a] > vcov::INFLATED)
+    }
+
+    /// Inverse and coefficients of `target` on `design` from an orthonormal basis of its rows: the Gram
+    /// matrix of nearly collinear columns has lost digits that the rows have.
+    fn from_rows(&self, target: &[f64], design: &[&Vec<f64>]) -> Option<(Vec<f64>, Vec<f64>)> {
+        let (r, m, n) = (self.r, design.len(), self.rows.len() / self.r);
+        let combos: Vec<_> = design.iter().map(|d| sparse(d)).collect();
+        let fill = |i: usize, a: &mut [f64]| {
+            let row = &self.rows[i * r..(i + 1) * r];
+            a.iter_mut().zip(&combos).for_each(|(a, d)| *a = eval(row, d));
+            self.w.map_or(1.0, |w| w[i])
+        };
+        let g: Vec<f64> = design.iter().flat_map(|a| design.iter().map(|b| cross(self.g, r, a, b))).collect();
+        let basis = vcov::Basis::new(&g, m, &vec![false; m], n, fill, self.pool)?;
+        let target = sparse(target);
+        let xy = par::sum_chunks(self.pool, n, CHUNK, m, |range, acc| {
+            let mut a = vec![0.0; m];
+            for i in range {
+                let wy = fill(i, &mut a) * eval(&self.rows[i * r..(i + 1) * r], &target);
+                basis.turn(&mut a);
+                acc.iter_mut().zip(&a).for_each(|(s, a)| *s += wy * a);
+            }
+        });
+        let product = |a: &[f64], x: &[f64]| -> Vec<f64> { a.chunks_exact(m).map(|row| row.iter().zip(x).map(|(a, x)| a * x).sum()).collect() };
+        let coef = product(basis.matrices().0, &product(&basis.inner, &xy));
+        Some((basis.back(&basis.inner, m, &[]).0, coef))
+    }
+}
+
+/// Regresses `target` on `design` with fixest's collinearity rule; on the rows of the block if `careful` or
+/// where the Gram matrix is not enough.
+pub(crate) fn regress(block: &Block, target: &[f64], design: &[Vec<f64>], tol: f64, careful: bool) -> Result<Reg, RfError> {
+    let (g, r) = (block.g, block.r);
     let k = design.len();
-    let block = |g: &[f64], cols: &[usize]| -> Vec<f64> { cols.iter().flat_map(|&a| cols.iter().map(move |&b| cross(g, r, &design[a], &design[b]))).collect() };
+    let gram = |g: &[f64], cols: &[usize]| -> Vec<f64> { cols.iter().flat_map(|&a| cols.iter().map(move |&b| cross(g, r, &design[a], &design[b]))).collect() };
     let all: Vec<usize> = (0..k).collect();
-    let (excluded, inv) = match g_collin {
+    let (excluded, inv) = match block.g_collin {
         Some(gc) => {
-            let (excluded, _) = chol_collin(&block(gc, &all), k, tol);
+            let (excluded, _) = chol_collin(&gram(gc, &all), k, tol);
             let kept: Vec<usize> = all.iter().copied().filter(|&j| !excluded[j]).collect();
-            let (singular, inv) = chol_collin(&block(g, &kept), kept.len(), f64::MIN_POSITIVE);
+            let (singular, inv) = chol_collin(&gram(g, &kept), kept.len(), f64::MIN_POSITIVE);
             if singular.contains(&true) {
                 return Err(RfError::InvalidInput("the weighted cross-product of the regressors is singular".into()));
             }
             (excluded, inv)
         }
-        None => chol_collin(&block(g, &all), k, tol),
+        None => chol_collin(&gram(g, &all), k, tol),
     };
     let kept: Vec<usize> = all.into_iter().filter(|&j| !excluded[j]).collect();
     let m = kept.len();
     let xty: Vec<f64> = kept.iter().map(|&a| cross(g, r, &design[a], target)).collect();
     let coef: Vec<f64> = (0..m).map(|a| (0..m).map(|b| inv[a * m + b] * xty[b]).sum()).collect();
-    let mut resid = target.to_vec();
-    for (&j, &c) in kept.iter().zip(&coef) {
-        resid.iter_mut().zip(&design[j]).for_each(|(v, d)| *v -= c * d);
+    let mut reg = Reg { excluded, kept, inv, coef, resid: target.to_vec() };
+    if m > 0 && (careful || block.inflated(design, &reg)) {
+        let kept: Vec<&Vec<f64>> = reg.kept.iter().map(|&j| &design[j]).collect();
+        if let Some((inv, coef)) = block.from_rows(target, &kept) {
+            (reg.inv, reg.coef) = (inv, coef);
+        }
     }
-    Ok(Reg { excluded, kept, inv, coef, resid })
+    for (&j, &c) in reg.kept.iter().zip(&reg.coef) {
+        reg.resid.iter_mut().zip(&design[j]).for_each(|(v, d)| *v -= c * d);
+    }
+    Ok(reg)
 }
 
 /// Nonzero entries of a combo (the per-row evaluation skips the zeros).

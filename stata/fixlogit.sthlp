@@ -161,7 +161,9 @@ combined with bias correction or {opt ape}.
 
 {phang}
 {opt separation(list)}: {cmd:fe} (the default; also {cmd:default}) drops, iteratively together with singletons,
-fixed-effect groups whose outcome is always 0 or always 1. {cmd:mu} additionally drops observations whose fitted
+fixed-effect groups whose outcome is always 0 or always 1. For slopes without intercepts
+({it:fe}{cmd:#c.}{it:x}), it drops the observations of a group with {it:x} other than 0 if they all have the same
+outcome and {it:x} has the same sign in them. {cmd:mu} additionally drops observations whose fitted
 probability reaches 0 (with y = 0) or 1 (with y = 1) during IRLS. {cmd:all} means {cmd:fe mu}; {cmd:none} disables
 both. The {cmd:relu} and {cmd:simplex} methods of {help fixppml} are Poisson-only and not allowed here.
 
@@ -248,8 +250,9 @@ the reporting options.
 {pstd}
 Solver-tuning options are accepted and ignored with a note: {opt technique()}, {opt transform()},
 {opt acceleration()} and {opt poolsize()}. The {cmd:fixppml} options {opt exposure()}, {opt eform}, {opt irr}
-and {opt guess()} are not allowed. {cmd:logit}'s {opt asis} is not available: perfect predictors are always
-dropped by the {cmd:fe} rule. {cmd:aweight}s and {cmd:iweight}s are not allowed.
+and {opt guess()} are not allowed. {cmd:logit}'s {opt asis} is not available: groups of the fixed effects that
+predict the outcome perfectly are always dropped by the {cmd:fe} rule. {cmd:aweight}s and {cmd:iweight}s are not
+allowed.
 
 
 {marker differences}{...}
@@ -263,6 +266,13 @@ that becomes all-0 or all-1 only after another group is dropped) this can drop m
 which drops perfect predictors once. Observations dropped by the {cmd:fe} and {cmd:mu} rules are counted in
 {cmd:e(num_separated)}; singletons in {cmd:e(num_singletons)}. Singleton groups are dropped by default (a
 singleton's dummy predicts its outcome perfectly, so {cmd:logit} drops it too).{p_end}
+{phang2}o Observations that regressors predict perfectly stay in the sample, as do those that slopes in
+{opt absorb()} predict perfectly in other ways than under {helpb fixlogit##options:separation(fe)}, whereas
+{cmd:logit} drops a regressor that predicts perfectly by itself, with its observations. They do not affect the other
+coefficients or the log likelihood, but they count in {cmd:e(N)}, and the coefficient of a regressor that predicts
+perfectly has no finite value: it comes out large, with a much larger standard error. If every outcome is predicted
+perfectly, {cmd:fixlogit} warns that there are no estimates. If their fitted values get in the way of convergence,
+{cmd:fixlogit} stops with r(430).{p_end}
 {phang2}o A regressor collinear with the fixed effects (for example a variable constant within {it:fe1}) is reported
 as omitted ({cmd:o.}{it:x}); {cmd:logit} omits it too when the dummies precede it in the varlist, and omits a dummy
 instead otherwise.{p_end}

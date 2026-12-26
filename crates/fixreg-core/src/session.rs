@@ -348,8 +348,15 @@ impl Session {
         } else {
             None
         };
-        let (counts, alive_opt, term_levels_intact) =
-            sample::drop_singletons_preencoded(&tc, &term_sorted, &mut term_pass1, n, fw, sep, drop_singletons, pool);
+        let intercept: Vec<bool> = absorb.iter().map(|t| t.intercept).collect();
+        let (counts, alive_opt, term_levels_intact) = if sep.is_some() && intercept.contains(&false) {
+            // The states of the first pass apply the `fe` rule to every term.
+            let mut alive = par::alloc_par(n, true, pool)?;
+            let (counts, intact) = sample::drop_by_terms(&tc, &intercept, &term_sorted, &mut alive, fw, sep, drop_singletons, pool);
+            (counts, (counts.singletons + counts.fe_separated > 0).then_some(alive), intact)
+        } else {
+            sample::drop_singletons_preencoded(&tc, &term_sorted, &mut term_pass1, n, fw, sep, drop_singletons, pool)
+        };
         crate::solve::log_phase(ctx, &mut t, "singletons");
         let (dropped, alive) = match alive_opt {
             Some(a) => (true, a),
@@ -614,8 +621,10 @@ impl Session {
                     .collect()
             })
         }).flatten();
-        let sep = y_sep_tmp.as_deref().map(|y| SepRule { y, family: self.family });
-        let counts = sample::drop_singletons(&term_codes, &mut alive, fw, sep, self.drop_singletons, pool);
+        let sep = y_sep_tmp.as_deref().map(|y| sample::SepInput::Values(SepRule { y, family: self.family }));
+        let intercept: Vec<bool> = self.terms.iter().map(|t| t.intercept).collect();
+        let sorted: Vec<bool> = term_codes.iter().map(|t| sample::is_non_decreasing(t.codes, pool)).collect();
+        let (counts, _) = sample::drop_by_terms(&term_codes, &intercept, &sorted, &mut alive, fw, sep, self.drop_singletons, pool);
         std::mem::drop(y_sep_tmp);
         let kept = alive.iter().filter(|a| **a).count();
         if kept < 2 {
@@ -1201,7 +1210,8 @@ fn prepare_in_pool(p: &Prep, y_flags: Option<Vec<u8>>, ctx: &Ctx, kind: Absorber
     } else {
         None
     };
-    let (counts, term_levels_intact) = sample::drop_singletons_with_sep_input(&tc, Some(&term_sorted), &mut alive, fw, sep, p.drop_singletons, pool);
+    let intercept: Vec<bool> = p.absorb.iter().map(|t| t.intercept).collect();
+    let (counts, term_levels_intact) = sample::drop_by_terms(&tc, &intercept, &term_sorted, &mut alive, fw, sep, p.drop_singletons, pool);
     crate::solve::log_phase(ctx, &mut t, "singletons");
     let parts = Parts {
         n_input: p.n,

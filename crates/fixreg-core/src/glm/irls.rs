@@ -20,6 +20,7 @@ use crate::api::{Ctx, Family, GlmCollinear};
 use crate::error::RfError;
 use crate::par::{self, CHUNK, Pool};
 use crate::stats;
+use crate::explained::only_rounding;
 use crate::vcov::{chol_collin, chol_collin_certain};
 
 /// ppmlhdfe `start_inner_tol`.
@@ -37,6 +38,7 @@ const LOW_MEAN: f64 = 1e-20;
 /// up to 0.99 over the window), and the certificate uses the coefficients of the loose columns.
 const COLLIN_MARGIN: f64 = 100.0;
 
+#[derive(Clone)]
 pub(crate) struct IrlsCfg {
     /// IRLS deviance tolerance.
     pub tol: f64,
@@ -59,9 +61,9 @@ pub(crate) struct IrlsCfg {
     pub check_sep: bool,
     /// fixest stopping rule and cap ([`crate::api::GlmConvention::Fixest`]).
     pub fixest: bool,
-    /// Largest last step of a converged Poisson fit ([`super::separation::LAST_STEP`]).
-    /// `None`: no such rule, for fixest fits of samples that were not checked for separation and
-    /// may therefore have rows that fall forever.
+    /// Largest last step of a converged fit ([`super::separation::LAST_STEP`]).
+    /// `None`: no such rule, for fixest Poisson fits of samples that were not checked for separation
+    /// and may therefore have rows that fall forever.
     pub last_step: Option<f64>,
     /// fixest / pyfixest collinearity rule, applied in the first iteration (`Ppmlhdfe`: the
     /// columns were checked before IRLS).
@@ -232,14 +234,29 @@ pub(crate) fn edit_to_zero(v: &mut [f64], tol: f64, pool: &Pool) {
 
 /// fixest `cpp_cholesky` input: the cross-product of the residualized X (columns 1.. of the
 /// [z, X] block) on its original scale (x*sd_x; the Poisson IRLS weights scale by sd_y),
-/// weighted by `w` (fixest) or not (pyfixest). Also returns the raw Gram `g` so weighted callers
+/// weighted by `w` (fixest) or not (pyfixest), and 0 for columns of which the fixed effects leave no
+/// more than rounding of their `size` ([`sizes`]). Also returns the raw Gram `g` so weighted callers
 /// can reuse it for the iteration's normal-equations WLS solve.
-fn collin_gram(block: &[f64], r: usize, w: Option<&[f64]>, sd_x: &[f64], sd_y: f64, pool: &Pool) -> (Vec<f64>, Vec<f64>) {
+fn collin_gram(block: &[f64], r: usize, w: Option<&[f64]>, d: &GlmData, size: &[f64], sd_y: f64, pool: &Pool) -> (Vec<f64>, Vec<f64>) {
     let k = r - 1;
     let g = stats::gram(block, r, w, pool).0;
     let wscale = if w.is_some() { sd_y } else { 1.0 };
-    let scaled = (0..k * k).map(|ab| g[(1 + ab / k) * r + 1 + ab % k] * sd_x[ab / k] * sd_x[ab % k] * wscale).collect();
+    let scale: Vec<f64> = (0..k).map(|j| if only_rounding(g[(1 + j) * (r + 1)], size[j]) { 0.0 } else { d.sd_x[j] }).collect();
+    let scaled = (0..k * k).map(|ab| g[(1 + ab / k) * r + 1 + ab % k] * scale[ab / k] * scale[ab % k] * wscale).collect();
     (scaled, g)
+}
+
+/// Sums of squares, weighted by `w`, of the regressors as they were before [`GlmData::center`] was taken out.
+fn sizes(d: &GlmData, w: Option<&[f64]>, pool: &Pool) -> Vec<f64> {
+    let k = d.k;
+    par::sum_chunks(pool, d.n, CHUNK, k, |range, acc| {
+        for i in range {
+            let wi = w.map_or(1.0, |w| w[i]);
+            for (j, s) in acc.iter_mut().enumerate() {
+                *s += wi * (d.x[i * k + j] + d.center[j]).powi(2);
+            }
+        }
+    })
 }
 
 /// sqrt(max w / min w) over the rows (+inf when some weight is 0).
@@ -288,6 +305,24 @@ pub(crate) fn finish_deviance(raw: f64, n: usize) -> f64 {
     }
     dev *= 2.0;
     if dev < 0.0 { 0.0 } else { dev }
+}
+
+/// Iteration from which a change in the deviance is compared with [`deviance_noise`].
+pub(crate) const NOISE_ITER: usize = 8;
+
+/// How far rounding can move the deviance of a Poisson fit. Its terms w (y ln(y / mu) - y + mu) are what is
+/// left of far larger ones, which matters where the fit is all but exact: the deviance then never settles
+/// to a share of itself. 0 for a logit, whose terms are no larger than what they add up to.
+pub(crate) fn deviance_noise(d: &GlmData, pool: &Pool) -> f64 {
+    if d.family == Family::Logit {
+        return 0.0;
+    }
+    let size = par::sum_chunks(pool, d.n, CHUNK, 1, |range, acc| {
+        for i in range.filter(|&i| d.y[i] > 0.0) {
+            acc[0] += d.tw.as_deref().map_or(1.0, |t| t[i]) * d.y[i] * (1.0 + d.y[i].ln().abs());
+        }
+    });
+    128.0 * f64::EPSILON * size[0]
 }
 
 /// ln y for y > 0 (0 otherwise), the per-observation constant of the Poisson deviance.
@@ -1749,16 +1784,15 @@ pub(crate) fn update_mu_deviance(fam: Family, d: &GlmData, eta: &[f64], sep: Opt
     finish_deviance(total, d.n)
 }
 
-/// Largest step of a Poisson iteration in the linear predictor, over all rows but the zero rows
-/// that fall by more than 1/2 (separated ones). The new eta is z - `resid`, with z = eta +
-/// (y - mu) / mu and mu from the iteration's weights `w`.
-fn poisson_max_step(d: &GlmData, w: &[f64], resid: &[f64], pool: &Pool) -> f64 {
+/// Largest step of an iteration in the linear predictor, over all rows but those whose fitted mean goes to
+/// an outcome of 0 (logit: or 1) by more than 1/2 (separated ones).
+fn max_step(d: &GlmData, old: &[f64], new: &[f64], pool: &Pool) -> f64 {
     par::map_chunks(pool, d.n, CHUNK, |_, range| {
         let mut top = 0.0f64;
         for i in range {
-            let mu = d.tw.as_deref().map_or(w[i], |t| w[i] / t[i]);
-            let step = (d.y[i] - mu) / mu - resid[i];
-            if d.y[i] > 0.0 || step >= -0.5 {
+            let (y, step) = (d.y[i], new[i] - old[i]);
+            let leaves = y == 0.0 && step < -0.5 || d.family == Family::Logit && y > 0.0 && step > 0.5;
+            if !leaves {
                 top = top.max(step.abs());
             }
         }
@@ -1862,6 +1896,8 @@ pub(crate) fn irls(
         f64::NAN
     };
     let mut dev_trace = if c.init_mean { vec![dev0 * c.sd_y] } else { Vec::new() };
+    let noise = std::cell::OnceCell::new();
+    let noise = || *noise.get_or_init(|| deviance_noise(d, pool));
     let mut iter = 0usize;
     loop {
         iter += 1;
@@ -1953,8 +1989,10 @@ pub(crate) fn irls(
         // residualized again at the final tolerance (its error lies in the FE space, so this
         // yields the exactly residualized block to that tolerance).
         if let Some((ctol, weighted)) = rule.filter(|_| iter == 1 && k > 0) {
+            let ctol = ctol.max(f64::MIN_POSITIVE);
             let wr = weighted.then_some(w.as_slice());
-            let (raw, g0) = collin_gram(&block, r, wr, &d.sd_x, c.sd_y, pool);
+            let size = sizes(d, wr, pool);
+            let (raw, g0) = collin_gram(&block, r, wr, d, &size, c.sd_y, pool);
             let certain = if info_exact {
                 Some(chol_collin(&raw, k, ctol).0)
             } else {
@@ -1975,7 +2013,7 @@ pub(crate) fn irls(
                     let opts = SolveOpts { tol: tol_in.min(c.highest), maxiter: c.inner_maxiter, want_coefs: false };
                     subiter += abs.residualize(&mut block, r, &opts, None, pool, ctx)?.iterations;
                     edit_to_zero(&mut block, ztol, pool);
-                    let (raw2, g2) = collin_gram(&block, r, wr, &d.sd_x, c.sd_y, pool);
+                    let (raw2, g2) = collin_gram(&block, r, wr, d, &size, c.sd_y, pool);
                     if weighted {
                         cached_wgram = Some(g2);
                     }
@@ -2149,7 +2187,7 @@ pub(crate) fn irls(
             // otherwise at most glm.iter times.
             let evol = |dev: f64| (dev - old_dev) * c.sd_y;
             let small = |dev: f64| dev.is_finite() && (evol(dev).abs() < c.tol || evol(dev).abs() / (0.1 + (dev * c.sd_y).abs()) < c.tol);
-            if !small(dev) && (!dev.is_finite() || evol(dev) > 0.0) {
+            if !small(dev) && (!dev.is_finite() || evol(dev) > 0.0) && !(iter > 1 && dev <= old_dev + noise()) {
                 let mut h = 0;
                 while (!dev.is_finite() || evol(dev) > 0.0) && !(iter == 1 && dev.is_finite() && h >= 2) && h < c.maxiter {
                     pool.install(|| eta.par_iter_mut().zip(old_eta.par_iter()).for_each(|(e, o)| *e = 0.5 * (*e + o)));
@@ -2292,11 +2330,13 @@ pub(crate) fn irls(
             if iter > 1 {
                 let denom = dev.min(old_dev).max(0.1);
                 eps = delta.abs() / denom;
+                if iter >= NOISE_ITER && eps >= c.tol && (old_dev - dev).abs() <= noise() {
+                    eps = 0.0;
+                }
             }
-            let limit = c.last_step.filter(|_| fam == Family::Poisson);
             let mut settles = || {
-                let Some(limit) = limit else { return true };
-                let step = poisson_max_step(d, &w, &resid, pool);
+                let Some(limit) = c.last_step else { return true };
+                let step = max_step(d, &old_eta, eta, pool);
                 if step <= limit {
                     unsettled = 0.0;
                     return true;
@@ -2312,7 +2352,7 @@ pub(crate) fn irls(
                 // iteration with step halving never converges (fixest sets dev_evol = Inf). The
                 // iteration's FE solve must have been exact or at the final inner tolerance, so
                 // the reported beta is as accurate as a fixest fit at fixef.tol = itol.
-                let crit = if halved { f64::INFINITY } else { ((old_dev - dev) * c.sd_y).abs() / (0.1 + (dev * c.sd_y).abs()) };
+                let crit = if halved { f64::INFINITY } else if eps == 0.0 { 0.0 } else { ((old_dev - dev) * c.sd_y).abs() / (0.1 + (dev * c.sd_y).abs()) };
                 // On samples free of separation the steps must have settled too, unlike in fixest: its
                 // rule alone leaves errors up to 1e-4 in the coefficients of nearly separated ones.
                 crit < c.tol && (info_exact || c.exact || tol_in <= 1.1 * c.highest) && settles()

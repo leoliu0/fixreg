@@ -132,15 +132,16 @@ pub(crate) fn qr_factor(rows: &[f64], r: usize, cols: &[usize], w: Option<&[f64]
 }
 
 /// Least-squares coefficients from the R factor of [X, y] (m = k + 1): solves R_xx b = R_xy by
-/// back substitution. Diagonal entries <= 1e-13*max|R_ii| are treated as zero (coefficient 0),
-/// as Mata `_solveupper` does for rank-deficient systems.
+/// back substitution. A diagonal entry <= 1e-13 times the norm of its own column is treated as zero
+/// (coefficient 0): the column is a combination of the earlier ones. The norm of another column says nothing
+/// about that, as each has its own units.
 pub(crate) fn qr_solve(rr: &[f64], m: usize) -> Vec<f64> {
     let k = m - 1;
-    let dmax = (0..k).map(|j| rr[j * m + j].abs()).fold(0.0f64, f64::max);
     let mut b = vec![0.0; k];
     for j in (0..k).rev() {
         let d = rr[j * m + j];
-        if d.abs() <= 1e-13 * dmax || d == 0.0 {
+        let norm = (0..=j).fold(0.0f64, |s, i| s.hypot(rr[i * m + j]));
+        if d.abs() <= 1e-13 * norm {
             b[j] = 0.0;
             continue;
         }

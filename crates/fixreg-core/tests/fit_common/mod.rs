@@ -484,6 +484,14 @@ pub fn check_coef(what: &str, coef: &[f64], names: &[String], want: &[f64], want
     assert_vec(&format!("{what} coef"), &got, want, rtol, 1e-12);
 }
 
+/// Tolerance for the variances of a logit, its weights and what follows from them: fixest and pyfixest take
+/// the weights from before their last step, which is off by up to 2.5e-6 (`logit_fe1_off`, against a fit in
+/// extended precision). Ours go on until that no longer matters: `check_case` compares them with the ones
+/// at the fitted values, and `fixest_convention_matches_fixest` the variances with the exact ones.
+pub fn variance_rtol(model: Model, rtol: f64) -> f64 {
+    if model == Model::Logit { rtol.max(5e-6) } else { rtol }
+}
+
 /// Runs a fixture case and checks every reported field against the fixture.
 pub fn check_case(j: &J, flavor: Flavor, kind: FactorKind, threads: usize, rtol: f64) -> (Case, FitOutput) {
     let name = j.at("name").str().to_string();
@@ -494,7 +502,8 @@ pub fn check_case(j: &J, flavor: Flavor, kind: FactorKind, threads: usize, rtol:
     let names: Vec<String> = out.coef_source.iter().map(|s| case.source_name(s, flavor)).collect();
     let want_names = e.at("coef_names").strs();
     check_coef(&name, &out.coef, &names, &e.at("coef").nums(), &want_names, rtol);
-    check_vcov(&name, &out.vcov, &names, e, &want_names, rtol);
+    let rtol_v = variance_rtol(case.model(), rtol);
+    check_vcov(&name, &out.vcov, &names, e, &want_names, rtol_v);
     assert_eq!(out.nobs as f64, e.at("nobs").num(), "{name}: nobs");
     let glm = case.model() != Model::Ols;
     assert_eq!(out.vcov.df_t.is_none(), glm, "{name}: normal inference iff GLM");
@@ -533,7 +542,7 @@ pub fn check_case(j: &J, flavor: Flavor, kind: FactorKind, threads: usize, rtol:
             continue;
         }
         if let Some(x) = e.get(k) {
-            assert_close(&what(k), v, x.num(), rtol);
+            assert_close(&what(k), v, x.num(), if k == "f_stat" { rtol_v } else { rtol });
         }
     }
     if let Some(p) = e.get("f_p") {
@@ -558,8 +567,13 @@ pub fn check_case(j: &J, flavor: Flavor, kind: FactorKind, threads: usize, rtol:
             // depends on when IRLS stops; their mu and weights are compared through `fitted`.
             let (a, b): (Vec<f64>, Vec<f64>) = ours.iter().zip(&want).filter(|(_, w)| k != "eta" || w.abs() <= 20.0).map(|(a, b)| (*a, *b)).unzip();
             let scale = b.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-            assert_vec(&what(k), &a, &b, rtol, scale);
+            assert_vec(&what(k), &a, &b, if k == "eta" { rtol } else { rtol_v }, scale);
         }
+    }
+    if let (Model::Logit, Some(ours), Some(mu)) = (case.model(), &out.irls_weights, &out.fitted) {
+        let input = case.input();
+        let exact: Vec<f64> = out.obs.iter().zip(mu).map(|(&i, m)| m * (1.0 - m) * input.weights.map_or(1.0, |w| w[i as usize])).collect();
+        assert_vec(&what("weights at the fitted values"), ours, &exact, 1e-6, exact.iter().fold(0.0, |m: f64, v| m.max(*v)));
     }
     let posthoc = case.posthoc();
     let requests = j.get("posthoc").map_or(Vec::new(), J::list);
@@ -576,7 +590,7 @@ pub fn check_case(j: &J, flavor: Flavor, kind: FactorKind, threads: usize, rtol:
             lon: case.col_of(req, "lon"),
         };
         let v = out.state.as_ref().expect("state").vcov(kind, &ssc, &data, &Ctx::quiet(threads)).unwrap_or_else(|err| panic!("{name} post-hoc: {err}"));
-        check_vcov(&what("post-hoc"), &v, &names, p, &want_names, rtol);
+        check_vcov(&what("post-hoc"), &v, &names, p, &want_names, rtol_v);
     }
     (case, out)
 }

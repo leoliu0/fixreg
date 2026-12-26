@@ -118,6 +118,10 @@ Each {it:absvar} is {cmd:[}{it:target}{cmd:=]}{it:term}, where {it:term} is one 
 {p2colreset}{...}
 
 {pstd}
+If {it:z} hardly varies next to its mean, its slopes without intercepts ({it:x}{cmd:#c.}{it:z}) can be impossible to tell
+from the other fixed effects. {cmd:fixreg} refuses such a model; {it:x}{cmd:##c.}{it:z} avoids the problem.
+
+{pstd}
 Categorical variables may be numeric or string; string variables may also appear inside interactions.
 Slope variables must be numeric. Time-series operators are allowed ({cmd:L.}{it:x}, {cmd:c.L.}{it:z}).
 Variable abbreviations are expanded.
@@ -156,7 +160,16 @@ of threads.
 {phang}
 {opt absorb(absvars)} lists the fixed effects; see {help fixreg##absorb:absorb syntax}.
 Without {opt absorb()} (or with {opt noabsorb}) only the constant is absorbed and {cmd:fixreg} is a
-plain least-squares regression.
+plain least-squares regression. The standard errors then use the same small-sample factors as with fixed effects,
+also with instrumental variables, where {cmd:ivreghdfe} uses none without {opt absorb()}.
+
+{pmore}
+A variable that the fixed effects explain is omitted: one of whose sum of squares they leave no more than 1e-9, as in
+{cmd:reghdfe}. {cmd:fixreg} counts the sum of squares around the mean, and {cmd:reghdfe} around 0, so that
+{cmd:reghdfe} also omits a variable whose mean is above about 30,000 times its variation within the fixed effects,
+such as a date and time in milliseconds. {cmd:fixreg} keeps it up to a mean of about 5 million times that variation;
+beyond that, rounding errors in the data could pass for variation. The same holds for the dependent variable, whose
+coefficients are then reported as 0 with a warning. If that happens, subtract a constant from the variable.
 
 {marker vce}{...}
 {dlgtab:Model}

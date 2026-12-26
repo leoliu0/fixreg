@@ -100,8 +100,10 @@ fn level_sums<const C: usize>(order: &[u32], codes: &[u32], g: usize, f: impl Fn
 /// of the means `mu`, or of the true ones at `eta` where those are at a bound): of the levels of the
 /// fixed effects, or the sample where a constant takes their place, and of the regressors and slopes
 /// (sums of y times and mu times them, relative to those of the absolute values). Levels in which
-/// every outcome is 0, or every one 1 in a logit, have no maximum and do not count.
-pub(crate) fn total_gap(d: &GlmData, mu: &[f64], eta: &[f64], terms: &[Term], order: &[u32], constant: bool, pool: &Pool) -> f64 {
+/// every outcome is 0, or every one 1 in a logit, have no maximum and do not count, nor do the `excluded`
+/// regressors, which are not in the model.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn total_gap(d: &GlmData, mu: &[f64], eta: &[f64], excluded: &[bool], terms: &[Term], order: &[u32], constant: bool, pool: &Pool) -> f64 {
     let (n, k) = (d.n, d.k);
     let logit = d.family == super::Family::Logit;
     let w = |i: usize| d.tw.as_deref().map_or(1.0, |t| t[i]);
@@ -124,7 +126,7 @@ pub(crate) fn total_gap(d: &GlmData, mu: &[f64], eta: &[f64], terms: &[Term], or
         s
     });
     let sum = |j: usize| parts.iter().fold([0.0; 3], |t: [f64; 3], p| std::array::from_fn(|c| t[c] + p[j][c]));
-    let mut top = (0..k).map(|j| gap(sum(j))).fold(0.0, worst);
+    let mut top = (0..k).filter(|&j| excluded.get(j) != Some(&true)).map(|j| gap(sum(j))).fold(0.0, worst);
     if constant && terms.is_empty() {
         top = worst(top, total(&sum(k)));
     }
@@ -199,6 +201,10 @@ pub(crate) struct CoefGap {
     /// not for one whose observations still move, see [`moved`]), and those standard errors.
     pub(crate) allowed: Vec<f64>,
     pub(crate) ses: Vec<f64>,
+    /// Which regressors of the fit are combinations of earlier ones at the weights of the last iteration.
+    /// Nothing else is known if there is one: it has no coefficient, and those of the others are not
+    /// the ones they have without it.
+    pub(crate) collinear: Vec<bool>,
 }
 
 /// How far the coefficients of `out` and their standard errors may be from the true ones, at the linear
@@ -215,7 +221,7 @@ pub(crate) struct CoefGap {
 pub(crate) fn coef_gap(d: &GlmData, out: &IrlsOut, mu: &[f64], eta: &[f64], terms: &[Term], order: &[u32], robust: bool, ahead: bool, pool: &Pool) -> CoefGap {
     let (n, k) = (d.n, d.k);
     if k == 0 {
-        return CoefGap { coef: [0.0; 3], se: 0.0, allowed: Vec::new(), ses: Vec::new() };
+        return CoefGap { coef: [0.0; 3], se: 0.0, allowed: Vec::new(), ses: Vec::new(), collinear: Vec::new() };
     }
     // The linear predictor besides the regressors: the fixed effects.
     let besides = |i: usize| {
@@ -251,7 +257,7 @@ pub(crate) fn coef_gap(d: &GlmData, out: &IrlsOut, mu: &[f64], eta: &[f64], term
         vcov::mirror_upper(&mut g, k);
         (g, v[..k].to_vec(), v[k..2 * k].to_vec(), v[2 * k], v[2 * k + 1] > 0.0)
     } else {
-        return CoefGap { coef: [f64::NAN; 3], se: f64::NAN, allowed: vec![0.0; k], ses: vec![f64::NAN; k] };
+        return CoefGap { coef: [f64::NAN; 3], se: f64::NAN, allowed: vec![0.0; k], ses: vec![f64::NAN; k], collinear: vec![false; k] };
     };
     for j in (0..k).filter(|&j| out.excluded.get(j).copied().unwrap_or(false)) {
         for l in 0..k {
@@ -259,6 +265,10 @@ pub(crate) fn coef_gap(d: &GlmData, out: &IrlsOut, mu: &[f64], eta: &[f64], term
         }
     }
     let (mut inv, dropped) = vcov::invsym(&g, k, INVSYM_TOL);
+    let collinear: Vec<bool> = (0..k).map(|j| dropped[j] && !out.excluded.get(j).copied().unwrap_or(false)).collect();
+    if collinear.contains(&true) {
+        return CoefGap { coef: [f64::INFINITY; 3], se: f64::INFINITY, allowed: vec![0.0; k], ses: vec![f64::NAN; k], collinear };
+    }
     let mut size: Vec<f64> = (0..k).map(|a| inv[a * k + a]).collect();
     // Nearly collinear regressors: all that follows is about the coefficients of an orthonormal basis,
     // except that the rows of `inv`, `size` (the diagonal of the inverse) and the results are those of the
@@ -308,7 +318,7 @@ pub(crate) fn coef_gap(d: &GlmData, out: &IrlsOut, mu: &[f64], eta: &[f64], term
     // Most fits are good to that many digits of the coefficients; what else is allowed takes a pass.
     let top = gaps(&drift, &|_| 0.0);
     if top.into_iter().fold(0.0, worst) <= 1.0 && out.unsettled == 0.0 && !floored && !ahead {
-        return CoefGap { coef: top, se: 0.0, allowed: out.beta.iter().map(|b| COEF_REL * b.abs()).collect(), ses: Vec::new() };
+        return CoefGap { coef: top, se: 0.0, allowed: out.beta.iter().map(|b| COEF_REL * b.abs()).collect(), ses: Vec::new(), collinear };
     }
     // Not the classical standard errors: a regressor that matters only where the means are tiny has huge
     // ones, but small robust ones, and those are what is reported.
@@ -382,7 +392,7 @@ pub(crate) fn coef_gap(d: &GlmData, out: &IrlsOut, mu: &[f64], eta: &[f64], term
     }
     let mut top = gaps(&drift, &allowed);
     if top[1] <= 1.0 || out.robust_stats.is_some() {
-        return CoefGap { coef: top, se, allowed: errors, ses };
+        return CoefGap { coef: top, se, allowed: errors, ses, collinear };
     }
     // X~ is net of the fixed effects only up to the solver's tolerance, and that times the size of the
     // fixed effects shows as drift. Without the means of the levels, which take nothing else away, there
@@ -402,7 +412,7 @@ pub(crate) fn coef_gap(d: &GlmData, out: &IrlsOut, mu: &[f64], eta: &[f64], term
             break;
         }
     }
-    CoefGap { coef: top, se, allowed: errors, ses }
+    CoefGap { coef: top, se, allowed: errors, ses, collinear }
 }
 
 /// The largest change of a coefficient in units of the error `allowed`.
@@ -483,7 +493,7 @@ mod tests {
             unsettled: 0.0,
             eps: 0.0,
         };
-        let d = GlmData { family: Family::Poisson, n: N, y, k: 2, x, cols: vec![0, 1], sd_x: vec![1.0; 2], off: None, tw: None, pre_const_lny: None };
+        let d = GlmData { family: Family::Poisson, n: N, y, k: 2, x, cols: vec![0, 1], sd_x: vec![1.0; 2], center: vec![0.0; 2], off: None, tw: None, pre_const_lny: None, raw: None };
         let term = Term { factors: vec![0], codes: Arc::new(codes), g: 7, intercept: true, slopes: Vec::new(), slope_vars: Vec::new(), save: false };
         Fit { d, term, order: (0..N as u32).collect(), out, eta }
     }
@@ -640,7 +650,7 @@ mod tests {
         let mut f = fit();
         let gap = |f: &Fit| {
             let mu: Vec<f64> = f.eta.iter().map(|e| e.exp()).collect();
-            total_gap(&f.d, &mu, &f.eta, std::slice::from_ref(&f.term), &f.order, true, &pool)
+            total_gap(&f.d, &mu, &f.eta, &[], std::slice::from_ref(&f.term), &f.order, true, &pool)
         };
         assert!(gap(&f) < 1e-12);
         for i in (3..N).step_by(7) {

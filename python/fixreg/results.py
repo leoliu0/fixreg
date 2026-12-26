@@ -79,6 +79,17 @@ def _coef_names(design: Any, sources: list[tuple[str, int]]) -> list[str]:
     return names
 
 
+def _wald(diff: np.ndarray, vcov: np.ndarray) -> float:
+    """``diff' V^-1 diff``. The pseudo-inverse drops directions whose variance is far below the largest one,
+    which must not be a matter of units: where ``V`` has an inverse, it is taken for variances of 1."""
+    unit = np.sqrt(np.diag(vcov))
+    if (unit > 0).all():
+        scaled = vcov / np.outer(unit, unit)
+        if np.linalg.cond(scaled) < 1e14:
+            return (diff / unit).T @ np.linalg.inv(scaled) @ (diff / unit)
+    return diff.T @ np.linalg.pinv(vcov) @ diff
+
+
 def _as_int(v: float) -> int | float:
     return int(v) if float(v).is_integer() else v
 
@@ -204,7 +215,8 @@ class Feols:
         """Standard errors, t statistics, p-values and confidence intervals."""
         b = self._beta_hat
         self._se = np.sqrt(np.diagonal(self._vcov)) if self._k else np.array([])
-        self._tstat = b / self._se if self._k else np.array([])
+        with np.errstate(divide="ignore", invalid="ignore"):  # an exact fit has standard errors of 0
+            self._tstat = b / self._se if self._k else np.array([])
         if self._method in _NORMAL_METHODS or self._vcov_spec.kind == "bootstrap":
             self._pvalue = 2.0 * np.asarray(pnorm(-np.abs(self._tstat)))
             z = abs(qnorm(alpha / 2))
@@ -312,7 +324,8 @@ class Feols:
         st = self._out.stats
         n, k = self._N, self._k
         has_intercept = not self._drop_intercept
-        ssu, ssy = st["ssr"], st["ssr_null"]
+        # An outcome without variation leaves a zero to divide by: NaN or -inf, as NumPy has it.
+        ssu, ssy = np.float64(st["ssr"]), np.float64(st["ssr_null"])
         if self._has_fixef:
             k_fe = int(np.sum(self._k_fe.to_numpy() - 1)) + 1
             adj_factor = (n - has_intercept) / (n - k - k_fe)
@@ -320,12 +333,13 @@ class Feols:
         else:
             adj_factor = (n - has_intercept) / (n - k)
         self._rmse = np.sqrt(ssu / n)
-        self._r2 = 1 - ssu / ssy
-        self._adj_r2 = 1 - (ssu / ssy) * adj_factor
-        if self._has_fixef:
-            ssy_within = st["ssr_fe_only"]
-            self._r2_within = 1 - ssu / ssy_within
-            self._adj_r2_within = 1 - (ssu / ssy_within) * adj_factor_within
+        with np.errstate(divide="ignore", invalid="ignore"):
+            self._r2 = 1 - ssu / ssy
+            self._adj_r2 = 1 - (ssu / ssy) * adj_factor
+            if self._has_fixef:
+                ssy_within = np.float64(st["ssr_fe_only"])
+                self._r2_within = 1 - ssu / ssy_within
+                self._adj_r2_within = 1 - (ssu / ssy_within) * adj_factor_within
 
     def wald_test(self, R=None, q=None, distribution: str = "F") -> pd.Series:
         """Wald test of ``R beta = q`` (default: all coefficients are zero), as pyfixest."""
@@ -348,7 +362,7 @@ class Feols:
         self._dfn = R.shape[0]
         self._dfd = np.min(np.array(self._G)) - 1 if self._is_clustered else self._N - self._k - k_fe
         diff = R @ self._beta_hat - q
-        w = diff.T @ np.linalg.pinv(R @ self._vcov @ R.T) @ diff
+        w = _wald(diff, R @ self._vcov @ R.T)
         self._wald_statistic = w
         is_boot = self._vcov_spec.kind == "bootstrap"
         if distribution == "F" and (is_boot or not np.array_equal(R, np.eye(self._k)) or not np.all(q == 0)):

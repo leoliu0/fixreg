@@ -299,6 +299,36 @@ pub(crate) fn drop_singletons_with_sep_input(
     (out, levels_intact)
 }
 
+/// [`drop_singletons_with_sep_input`] for terms of which some have only slopes. The `fe` rule holds for the
+/// others: without an intercept, outcomes that are all zero separate no observation by themselves.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drop_by_terms(
+    terms: &[TermCodes],
+    intercept: &[bool],
+    sorted_hints: &[bool],
+    alive: &mut [bool],
+    fw: Option<&[f64]>,
+    sep: Option<SepInput>,
+    singletons: bool,
+    pool: &Pool,
+) -> (DropCounts, Vec<bool>) {
+    if sep.is_none() || intercept.iter().all(|&i| i) {
+        return drop_singletons_with_sep_input(terms, Some(sorted_hints), alive, fw, sep, singletons, pool);
+    }
+    let own = || (0..terms.len()).filter(|&q| intercept[q]);
+    let (with, hints): (Vec<TermCodes>, Vec<bool>) = own().map(|q| (terms[q], sorted_hints[q])).unzip();
+    let mut out = DropCounts::default();
+    loop {
+        let (a, _) = drop_singletons_with_sep_input(&with, Some(&hints), alive, fw, sep, singletons, pool);
+        let (b, levels_intact) = drop_singletons_with_sep_input(terms, Some(sorted_hints), alive, fw, None, singletons, pool);
+        out.singletons += a.singletons + b.singletons;
+        out.fe_separated += a.fe_separated;
+        if b.singletons == 0 {
+            return (out, levels_intact);
+        }
+    }
+}
+
 /// Like [`drop_singletons_with_sep_input`], skipping `alive` allocation when every term's
 /// precomputed pass-1 state is [`Pass1State::Clean`]. Once any term drops observations,
 /// subsequent terms run normal parallel/cascading passes so drop attribution matches `reghdfe`.
@@ -1160,7 +1190,7 @@ fn level_counts(t: TermCodes, alive: &[bool], sep_bits: Option<(Family, &[u64])>
     HistBuf::Separate(count.into_iter().map(AtomicU32::into_inner).collect(), pos.into_iter().map(AtomicU32::into_inner).collect())
 }
 
-fn is_non_decreasing(codes: &[u32], pool: &Pool) -> bool {
+pub(crate) fn is_non_decreasing(codes: &[u32], pool: &Pool) -> bool {
     if codes.len() <= 1 {
         return true;
     }

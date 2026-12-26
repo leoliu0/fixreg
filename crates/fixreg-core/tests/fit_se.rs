@@ -70,7 +70,7 @@ fn run(j: &J, flavor: Flavor, threads: usize) -> Option<(FitOutput, Option<VcovO
         };
         let v = base.state.as_ref().unwrap().vcov(kind, &case.spec(flavor).ssc, &data, &Ctx::quiet(threads)).unwrap_or_else(|err| panic!("{name} post-hoc: {err}"));
         let names: Vec<String> = base.coef_source.iter().map(|s| case.source_name(s, flavor)).collect();
-        check_vcov(&format!("{name} post-hoc"), &v, &names, e, &e.at("coef_names").strs(), rtol);
+        check_vcov(&format!("{name} post-hoc"), &v, &names, e, &e.at("coef_names").strs(), variance_rtol(case.model(), rtol));
         Some(v)
     };
     Some((out, posthoc))

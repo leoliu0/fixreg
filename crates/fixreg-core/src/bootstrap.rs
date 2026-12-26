@@ -21,10 +21,9 @@ use std::time::Duration;
 
 use rayon::prelude::*;
 
-use crate::absorber::SolveOpts;
 use crate::api::{Ctx, Separation};
 use crate::crv3::{
-    JkModel, Lay, PartialNest, discard, fe_terms_of, n_coef_of, partial_nest, refit_bytes_of, refit_workers, sources_of,
+    self, JkModel, Lay, PartialNest, discard, fe_terms_of, n_coef_of, partial_nest, refit_bytes_of, refit_workers, sources_of,
 };
 use crate::error::RfError;
 use crate::factor::{self, Codes};
@@ -644,6 +643,7 @@ fn build_lay(p: &BootProblem, nd: usize) -> Lay {
         nx: p.x.len(),
         ne: p.endog.len(),
         nl: p.inst.len(),
+        back: None,
     }
 }
 
@@ -728,7 +728,7 @@ fn clustered_linear_fast_with(
     force_stream: Option<bool>,
 ) -> Result<Vec<Option<Vec<f64>>>, RfError> {
     let n = p.n;
-    let lay = build_lay(p, pn.dummies.len());
+    let mut lay = build_lay(p, pn.dummies.len());
     let r = lay.r;
     let cols = lay_cols(p, &pn.dummies);
 
@@ -739,14 +739,14 @@ fn clustered_linear_fast_with(
     };
     let mut rows = gather::gather_input(&order, None, &cols, pool)?;
     if let Some(a) = absorber.as_mut() {
-        let sopts = SolveOpts { tol: p.fixef_tol, maxiter: p.fixef_maxiter, want_coefs: false };
-        a.residualize(&mut rows, r, &sopts, None, pool, ctx)?;
+        crv3::residualize(a.as_mut(), &mut rows, r, p.fixef_tol, p.fixef_maxiter, pool, ctx)?;
     }
     ctx.check()?;
     let w: Option<&[f64]> = match &absorber {
         Some(a) => a.weights(),
         None => p.weights,
     };
+    lay.untangle(&mut rows, w, p.collin_tol, pool);
     let u_rows: Vec<u32> = pool.install(|| order.par_iter().map(|&i| unit_codes[i as usize]).collect());
     let u_count = plan.u_count;
     let (off, ids) = crate::structure::scatter_by_code(&u_rows, u_count, pool)?;
@@ -911,11 +911,12 @@ fn unclustered_linear_nofe_fast(
     pool: &Pool,
 ) -> Result<Vec<Option<Vec<f64>>>, RfError> {
     let n = p.n;
-    let lay = build_lay(p, 0);
+    let mut lay = build_lay(p, 0);
     let r = lay.r;
     let cols = lay_cols(p, &[]);
     let order: Vec<u32> = (0..n as u32).collect();
-    let rows = gather::gather_input(&order, None, &cols, pool)?;
+    let mut rows = gather::gather_input(&order, None, &cols, pool)?;
+    lay.untangle(&mut rows, p.weights, p.collin_tol, pool);
     ctx.check()?;
 
     let rr = r * r;

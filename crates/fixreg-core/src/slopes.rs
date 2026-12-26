@@ -6,6 +6,7 @@
 //! every row is its own "cell". Level g of a term with design row h_i = (1?, x_i...) of width b owns
 //! b consecutive reduced coordinates.
 //!
+//! - **Slope variables** enter in the bases of [`crate::level_basis`], which rounding does not spoil.
 //! - **Elimination.** E is eliminated exactly per level with a generalized inverse M_g^+ of
 //!   M_g = sum_{i in g} w_i h_i h_i'. reghdfe convention: with an intercept, the centered slope block
 //!   is inverted by a symmetric sweep that drops pivots <= [`LEVEL_TOL`]*sum w x^2, so a level whose
@@ -42,6 +43,7 @@ use crate::absorber::{Absorber, FeCoefs, SolveInfo, SolveOpts, fe1_index};
 use crate::api::Ctx;
 use crate::cg::{self, CgSystem};
 use crate::error::RfError;
+use crate::level_basis::{InBases, LevelBasis, in_level_bases, to_raw};
 use crate::operator::{BandBlockRaw, Csr, REDUNDANT};
 #[cfg(target_arch = "x86_64")]
 use crate::par::{loadu_pd256, storeu_pd256};
@@ -51,6 +53,7 @@ use crate::precond::coupled::{self, BlockFactor, CoupledPrecond, ExplicitOp};
 use crate::precond::dense::Dense;
 use crate::precond::sparse_chol::SparseChol;
 use crate::precond::{SOLVE_COLS, solve_tasks};
+use crate::rng::SplitMix64;
 use crate::session::Term;
 use crate::solve::{SolverConfig, log_phase};
 use crate::structure::{obs_groups, scatter_by_code, split_bounds};
@@ -59,6 +62,33 @@ use crate::structure::{obs_groups, scatter_by_code, split_bounds};
 pub const LEVEL_TOL: f64 = 1e-12;
 /// Relative pivot tolerance of the block-Jacobi inverses (as the dense factor's grounding).
 const JACOBI_TOL: f64 = 1e-10;
+/// Added to the unit diagonal of factored blocks for [`SlopeSolver::ridged`].
+const RIDGE: f64 = 1e-7;
+/// Multiple of the tolerance up to which the fixed effects may still explain something of the residuals.
+const LEFT_TOL: f64 = 3.0;
+/// The same as a share of the size of the columns, for rounding errors: in the diagonal of S and in the
+/// preconditioner.
+const LEFT_ROUNDING: [f64; 2] = [1e-13, 1e-12];
+/// Share of the residuals that may be left if it does not get less.
+const LEFT_ENOUGH: f64 = 1e-10;
+/// An error if more is left at the end: shares of the residuals and of the columns.
+const LEFT_MOST: [f64; 2] = [1e-7, 1e-11];
+/// Share of the residuals that rounding errors may have changed at the end. As these are random, they change an
+/// estimate by about this share of its standard error.
+const LOST_MOST: f64 = 3e-6;
+/// A step is not taken if its rounding errors are a larger share than this of what it takes from the residuals. Its
+/// rows then have next to no correct digits.
+const FEW_DIGITS: f64 = 1e-4;
+/// Rounds of solving for what is left by cross products.
+const ROUNDS: usize = 3;
+/// Iterations on the rows without progress after which only rounding errors may be left. With `m` coefficients in
+/// exact arithmetic, all of them take no more than `m`.
+const STALL: usize = 200;
+/// Multiple of [`LEFT_MOST`] that is accepted then. It changes the estimates much less than its size: the regressors are
+/// orthogonal to it, up to an error of the same kind.
+const STALLED: f64 = 30.0;
+/// Iterations on the rows after which what is left is looked at again if it was too much.
+const CHECK_EVERY: usize = 20;
 /// Widest column group of the row kernels; wider blocks run in groups of [`WIDE_GROUP`].
 pub const MAX_W: usize = 12;
 const WIDE_GROUP: usize = 8;
@@ -304,7 +334,7 @@ impl SlopeStructure {
 
 /// Row offsets per level when `codes` is non-decreasing (rows already in level order), else
 /// `None`.
-fn sorted_offsets(codes: &[u32], g: usize, pool: &Pool) -> Result<Option<Vec<u32>>, RfError> {
+pub(crate) fn sorted_offsets(codes: &[u32], g: usize, pool: &Pool) -> Result<Option<Vec<u32>>, RfError> {
     let n = codes.len();
     if pool.threads() <= 1 || n <= CHUNK {
         if codes.last().is_some_and(|&c| c as usize >= g) {
@@ -6163,6 +6193,8 @@ enum AssembledBlock {
 
 pub struct SPre {
     pub small: Option<Dense>,
+    /// Diagonal of S over the small coordinates.
+    small_diag: Vec<f64>,
     /// One entry per large block.
     pub large: Vec<LargePre>,
     pub coupled: Option<CoupledPrecond>,
@@ -6290,6 +6322,36 @@ impl SPre {
     }
 }
 
+/// The diagonal of an assembled block.
+trait Diagonal {
+    fn diagonal(&mut self, f: impl FnMut(&mut f64));
+}
+
+impl Diagonal for Csr {
+    fn diagonal(&mut self, mut f: impl FnMut(&mut f64)) {
+        for i in 0..self.n {
+            let (a, b) = (self.ptr[i] as usize, self.ptr[i + 1] as usize);
+            if let Ok(at) = self.col[a..b].binary_search(&(i as u32)) {
+                f(&mut self.val[a + at]);
+            }
+        }
+    }
+}
+
+impl Diagonal for BandBlockRaw {
+    fn diagonal(&mut self, f: impl FnMut(&mut f64)) {
+        self.diag.iter_mut().for_each(f);
+    }
+}
+
+/// The matrix to factor in place of `a`: with a [`RIDGE`] or as it is.
+fn with_ridge<A: Diagonal>(a: &mut A, ridge: bool) -> &A {
+    if ridge {
+        a.diagonal(|v| *v *= 1.0 + RIDGE);
+    }
+    a
+}
+
 /// Escalated preconditioner of large block `q`: exact banded+border or sparse Cholesky within the budgets,
 /// also returning the assembled block (and optional fused small-coupling matrices) when factorization succeeds.
 #[allow(clippy::type_complexity)]
@@ -6297,6 +6359,7 @@ fn escalate_block(
     ops: SOps,
     q: usize,
     small_keep: &[u32],
+    ridge: bool,
     cfg: &SolverConfig,
     pool: &Pool,
     ctx: &Ctx,
@@ -6309,7 +6372,7 @@ fn escalate_block(
         asm_s = t0.elapsed().as_secs_f64();
         let t1 = Instant::now();
         let res = match band_raw {
-            Some((raw, keep, fused)) => match BandBorderChol::try_from_band_raw(&raw)? {
+            Some((mut raw, keep, fused)) => match BandBorderChol::try_from_band_raw(with_ridge(&mut raw, ridge))? {
                 Some(f) => (LargePre::BandChol { keep, f: Box::new(f) }, Some((AssembledBlock::Band(raw), fused))),
                 None => {
                     let csr = band_raw_to_csr(&raw)?;
@@ -6324,7 +6387,7 @@ fn escalate_block(
                 asm_s = t0.elapsed().as_secs_f64();
                 let t2 = Instant::now();
                 let fb_res = match fallback {
-                    Some((csr, keep)) => match SparseChol::try_factor(&csr, pool)? {
+                    Some((mut csr, keep)) => match SparseChol::try_factor(with_ridge(&mut csr, ridge), pool)? {
                         Some(f) => (LargePre::Chol { keep, f: Box::new(f) }, Some((AssembledBlock::Csr(csr), None))),
                         None => (LargePre::Jacobi, None),
                     },
@@ -6353,7 +6416,7 @@ fn escalate_block(
             t0.elapsed().as_secs_f64()
         ));
     }
-    Ok((out, blk_ret))
+    Ok((out, blk_ret.filter(|_| !ridge)))
 }
 
 fn attach_slope_woodbury(
@@ -6507,7 +6570,7 @@ impl CgSystem for SSys<'_> {
         for k in 0..self.pre.large.len() {
             if matches!(self.pre.large[k], LargePre::Jacobi) {
                 let sk = if k == 0 { single_small } else { &[] };
-                let (lp, blk_opt) = escalate_block(self.ops, self.ops.st.nsmall + k, sk, self.cfg, pool, ctx)?;
+                let (lp, blk_opt) = escalate_block(self.ops, self.ops.st.nsmall + k, sk, false, self.cfg, pool, ctx)?;
                 changed |= !matches!(lp, LargePre::Jacobi);
                 self.pre.large[k] = lp;
                 if k == 0 && self.pre.large.len() == 1 {
@@ -6547,12 +6610,26 @@ pub struct SlopeSolver {
     /// Session terms: (intercept, slope count, levels) and FE1 for `term_values`.
     term_info: Vec<(bool, usize, usize)>,
     fe1: Option<usize>,
+    /// The bases of the session's slopes the structure works with, per term.
+    bases: Vec<Option<LevelBasis>>,
+    /// [`SlopeSolver::with_little_information`] for the current weights, once needed.
+    ridged: Option<(SPre, Vec<f64>)>,
+    /// Cross products do not tell all directions of this model apart: solve on the rows.
+    by_rows: bool,
+    /// Vectors that may be lost ([`InBases::faint`]), in row order.
+    faint: Vec<Vec<f64>>,
     basic_fresh: bool,
     escalated: bool,
     large_fresh: bool,
     base_iters: Option<usize>,
     need_refactor: bool,
     cfg: SolverConfig,
+}
+
+/// Whether the sum of squares `left` of a column with sum of squares `whole` consists of rounding errors: the
+/// fixed effects explain it. What is not a number stays so.
+fn only_rounding(left: f64, whole: f64) -> bool {
+    !whole.is_finite() || left <= LEFT_ROUNDING[0].powi(2) * whole
 }
 
 impl SlopeSolver {
@@ -6562,6 +6639,8 @@ impl SlopeSolver {
         if weights.is_some_and(|w| w.len() != n) {
             return Err(RfError::InvalidInput("weight length differs from the kept sample".into()));
         }
+        let InBases { terms, bases, faint } = in_level_bases(terms, n, pool)?;
+        let terms = &terms[..];
         let mut st = build_structure(terms, n, cfg.small_limit, pool)?;
         st.acc_bytes_max = cfg.acc_bytes_max;
         log_phase(ctx, &mut t, "slope structure");
@@ -6607,10 +6686,15 @@ impl SlopeSolver {
             ));
         }
         let nl = st.nb - st.nsmall;
-        Ok(SlopeSolver {
-            pre: SPre { small: None, large: (0..nl).map(|_| LargePre::Jacobi).collect(), coupled: None, explicit_op: None },
+        let faint = faint.iter().map(|v| st.pi.iter().map(|&i| v[i as usize]).collect()).collect();
+        let mut solver = SlopeSolver {
+            pre: SPre { small: None, small_diag: Vec::new(), large: (0..nl).map(|_| LargePre::Jacobi).collect(), coupled: None, explicit_op: None },
+            ridged: None,
+            by_rows: false,
             term_info: terms.iter().map(|t| (t.intercept, t.slopes.len(), t.g)).collect(),
             fe1: fe1_index(terms),
+            bases,
+            faint,
             st,
             ws,
             basic_fresh: false,
@@ -6619,7 +6703,479 @@ impl SlopeSolver {
             base_iters: None,
             need_refactor: false,
             cfg,
-        })
+        };
+        if solver.st.m > 0 {
+            solver.check_directions(terms, pool, ctx)?;
+        }
+        solver.check_faint(pool, ctx)?;
+        Ok(solver)
+    }
+
+    /// Takes the fixed effects out of the rows `z` by the reduced equations, starting from the coefficients `x`.
+    /// Returns the iterations, or None if that failed: `z` and the coefficients are then of no use.
+    ///
+    /// Cross products lose digits where slopes are nearly collinear with other effects, and PCG judges its error by
+    /// the preconditioner, which does not show directions that this one lacks. So the residuals themselves are
+    /// checked, and what the fixed effects still explain of them is solved for again, with the smaller
+    /// rounding errors of the smaller numbers.
+    #[allow(clippy::too_many_arguments)]
+    fn solve_reduced(
+        &mut self,
+        z: &mut [f64],
+        r: usize,
+        o: &SolveOpts,
+        x: &mut Vec<f64>,
+        mut alpha: Option<&mut [f64]>,
+        pool: &Pool,
+        ctx: &Ctx,
+    ) -> Result<Option<usize>, RfError> {
+        let m = self.st.m;
+        let mut t = Instant::now();
+        self.ensure_basic(pool)?;
+        if self.need_refactor {
+            self.refresh_large(pool, ctx)?;
+            self.need_refactor = false;
+        }
+        log_phase(ctx, &mut t, "preconditioner");
+        let mut scratch = PassScratch::default();
+        let mut iterations = 0;
+        // Sums of squares of the columns, of what the last round started from, and net of E; what was left before it.
+        let (mut whole, mut size, mut before, mut last) = (Vec::new(), Vec::new(), Vec::new(), vec![f64::INFINITY; r]);
+        for round in 0..=ROUNDS {
+            let (mut rhs, ex) = SOps { st: &self.st, ws: &self.ws }.rhs(z, r, &mut scratch, pool)?;
+            log_phase(ctx, &mut t, "rhs pass");
+            ctx.check()?;
+            let (wsq, wsum, ss1) = (&ex[..r], &ex[r..2 * r], &ex[2 * r..]);
+            let sw = self.ws.sw;
+            let mut ss0: Vec<f64> = (0..r)
+                .map(|j| {
+                    let s = wsq[j] - wsum[j] * wsum[j] / sw;
+                    if s > 1e-15 * wsq[j] { s } else { 0.0 }
+                })
+                .collect();
+            if round == 0 {
+                whole = wsq.to_vec();
+            } else {
+                let mut left = self.left(&self.pre, &rhs, ss1, &size, o.tol, pool)?;
+                for j in (0..r).filter(|&j| only_rounding(ss1[j], whole[j])) {
+                    left[j][1] = 0.0;
+                }
+                let most = left.iter().map(|l| l[1]).fold(0.0, f64::max);
+                if ctx.verbose >= 2 {
+                    ctx.log(&format!("fixreg: the fixed effects still explain {most:.1e} of the residuals (1 = allowed)"));
+                }
+                if most <= 1.0 {
+                    return Ok(Some(iterations));
+                }
+                if round == ROUNDS || (0..r).any(|j| left[j][1] > 1.0 && !(left[j][0] < 0.1 * last[j] && ss1[j] <= before[j])) {
+                    // No tolerance is worth more than this.
+                    let fine = |j: usize| left[j][1] <= 1.0 || left[j][0] <= LEFT_ENOUGH * ss1[j].sqrt();
+                    return Ok((0..r).all(fine).then_some(iterations));
+                }
+                for j in 0..r {
+                    last[j] = left[j][0];
+                    if left[j][1] <= 1.0 {
+                        ss0[j] = 0.0;
+                    }
+                }
+            }
+            let mut step = if round == 0 { std::mem::take(x) } else { alloc_vec(m * r, 0.0)? };
+            for j in (0..r).filter(|&j| ss0[j] == 0.0) {
+                (0..m).for_each(|i| (step[i * r + j], rhs[i * r + j]) = (0.0, 0.0));
+            }
+            let can_escalate = !self.escalated && self.st.has_large() && self.cfg.sparse_chol;
+            let mut sys = SSys {
+                ops: SOps { st: &self.st, ws: &self.ws },
+                pre: &mut self.pre,
+                scratch,
+                w: r,
+                can_escalate,
+                large_fresh: self.large_fresh,
+                cfg: &self.cfg,
+            };
+            let out = cg::pcg(&mut sys, &rhs, &mut step, r, ss1, &ss0, o.tol, o.maxiter, pool, ctx)?;
+            let steps = out.iterations.max(1);
+            iterations += steps;
+            let changed = out.escalated || !sys.can_escalate && can_escalate;
+            scratch = sys.scratch;
+            if changed {
+                self.escalated = true;
+                self.large_fresh = true;
+                self.base_iters = None;
+            }
+            if ctx.verbose >= 2 {
+                ctx.log(&format!("fixreg: pcg {} iterations (escalated: {})", out.iterations, out.escalated));
+            }
+            if self.escalated && round == 0 {
+                match self.base_iters {
+                    None => self.base_iters = Some(steps),
+                    Some(base) if !self.large_fresh && steps > 30.max(2 * base) => self.need_refactor = true,
+                    Some(_) => {}
+                }
+            }
+            log_phase(ctx, &mut t, "pcg");
+            ctx.check()?;
+            (size, before) = (wsq.to_vec(), ss1.to_vec());
+            let mut more = if round > 0 && alpha.is_some() { Some(alloc_vec(self.st.ge * self.st.be * r, 0.0)?) } else { None };
+            SOps { st: &self.st, ws: &self.ws }.residualize_rows(z, r, &step, if round == 0 { alpha.as_deref_mut() } else { more.as_deref_mut() }, pool);
+            log_phase(ctx, &mut t, "residualize pass");
+            if round == 0 {
+                *x = step;
+            } else {
+                x.iter_mut().zip(&step).for_each(|(x, s)| *x += s);
+                if let (Some(alpha), Some(more)) = (alpha.as_deref_mut(), &more) {
+                    alpha.iter_mut().zip(more).for_each(|(a, m)| *a += m);
+                }
+            }
+        }
+        unreachable!("the last round returns")
+    }
+
+    /// Factors the large blocks for the current weights. False: they were already, or cannot be.
+    fn factor_anew(&mut self, pool: &Pool, ctx: &Ctx) -> Result<bool, RfError> {
+        self.ensure_basic(pool)?;
+        if !self.st.has_large() || !self.cfg.sparse_chol || self.escalated && self.large_fresh {
+            return Ok(false);
+        }
+        if !self.escalated {
+            let ops = SOps { st: &self.st, ws: &self.ws };
+            for (k, block) in self.pre.large.iter_mut().enumerate() {
+                *block = escalate_block(ops, self.st.nsmall + k, &[], false, &self.cfg, pool, ctx)?.0;
+            }
+            self.escalated = true;
+        }
+        self.refresh_large(pool, ctx)?;
+        self.need_refactor = false;
+        Ok(true)
+    }
+
+    /// The factors of S + `RIDGE` diag(S). Rounding turns the pivot 0 of a direction without information into
+    /// 1e-16 / v^2, where v is the share of the coordinate in that direction, and that can exceed the cutoff
+    /// for pivots. The ridge makes it 1e-7 / v^2, which no rounding hides, so that no direction with little
+    /// information is lost. Also the sums of squares of all columns.
+    fn with_little_information(&self, pool: &Pool, ctx: &Ctx) -> Result<(SPre, Vec<f64>), RfError> {
+        let ops = SOps { st: &self.st, ws: &self.ws };
+        let ms = self.st.m_small;
+        let mut sizes = alloc_vec(self.st.m, 0.0)?;
+        for (q, blk) in self.st.blocks.iter().enumerate().filter(|(_, blk)| !blk.small) {
+            let (st, w, minv, b) = (&self.st, &self.ws.w_rows, &self.ws.minv, blk.b);
+            let gram = if st.diag_in_row_order(q) { diag_rows(st, w, minv, q, pool)? } else { diag_levels(st, w, minv, q, pool)? }.0;
+            (0..blk.g * b).for_each(|i| sizes[blk.off + i] = gram[i / b * b * b + i % b * (b + 1)]);
+        }
+        let mut pre = SPre { small: None, small_diag: Vec::new(), large: self.pre.large.iter().map(|_| LargePre::Jacobi).collect(), coupled: None, explicit_op: None };
+        if ms > 0 {
+            let (mut a, gram) = ops.assemble_small(pool)?;
+            sizes[..ms].copy_from_slice(&gram);
+            (0..ms).for_each(|k| a[k * ms + k] *= 1.0 + RIDGE);
+            pre.small = Some(Dense::factor(&a, ms, &self.ws.redundant[..ms], pool)?);
+        }
+        if self.cfg.sparse_chol {
+            for (k, block) in pre.large.iter_mut().enumerate() {
+                *block = escalate_block(ops, self.st.nsmall + k, &[], true, &self.cfg, pool, ctx)?.0;
+            }
+        }
+        Ok((pre, sizes))
+    }
+
+    /// The same by conjugate gradients on the rows (CGLS), for models whose cross products do not tell directions
+    /// with little information from those without. No digits are lost to cross products: every step takes from
+    /// the residuals `z` as much as it can, judged by the residuals, so that they never grow. The
+    /// preconditioner is the sum of that of `solve_reduced`, next to exact for all but the lost directions, and
+    /// of [`SlopeSolver::with_little_information`], which has them all.
+    ///
+    /// Among them are redundant directions, whose rows are only the rounding errors of their columns. A step along
+    /// one would take something from the residuals that the fixed effects do not explain, and leave them orthogonal
+    /// to these, so that nothing showed. Hence the rounding errors of all steps are added up and kept small.
+    ///
+    /// `whole` holds the sums of squares of the columns before anything was taken from them. A column of which no
+    /// more than `explained` is left (the root of the sum of squares) counts as explained, whatever it is.
+    #[allow(clippy::too_many_arguments)]
+    fn solve_rows(&mut self, z: &mut [f64], r: usize, o: &SolveOpts, whole: &[f64], explained: &[f64], x: &mut Vec<f64>, mut alpha: Option<&mut [f64]>, pool: &Pool, ctx: &Ctx) -> Result<usize, RfError> {
+        let (n, m) = (self.st.n, self.st.m);
+        self.factor_anew(pool, ctx)?;
+        if self.ridged.is_none() {
+            self.ridged = Some(self.with_little_information(pool, ctx)?);
+        }
+        let (ridged, sizes) = self.ridged.as_ref().expect("just made");
+        *x = alloc_vec(m * r, 0.0)?;
+        let mut scratch = PassScratch::default();
+        let ops = SOps { st: &self.st, ws: &self.ws };
+        let w = ops.ws.w_rows.as_deref();
+        ops.residualize_rows(z, r, x, alpha.as_deref_mut(), pool);
+        let (mut p, mut v) = (alloc_vec(m * r, 0.0)?, alloc_vec(n * r, 0.0)?);
+        let mut alpha_p = if alpha.is_some() { Some(alloc_vec(ops.st.ge * ops.st.be * r, 0.0)?) } else { None };
+        let mut old = vec![0.0; r];
+        // Columns that are worked on, those whose last step was not taken, and those for which there is none.
+        let (mut open, mut refused, mut broken) = (vec![true; r], vec![false; r], vec![false; r]);
+        // Bounds on the rounding errors of the steps, and the size of the contributions to rows of coefficients.
+        let mut lost = vec![0.0f64; r];
+        let size = |x: &[f64]| {
+            let ss = par::sum_chunks(pool, m, CHUNK, r, |range, acc| {
+                for i in range {
+                    acc.iter_mut().zip(&x[i * r..(i + 1) * r]).for_each(|(s, x)| *s += sizes[i] * x * x);
+                }
+            });
+            ss.into_iter().map(f64::sqrt).collect::<Vec<f64>>()
+        };
+        // The most that may be left.
+        let most = |j: usize, ss: &[f64]| (LEFT_MOST[0].max(10.0 * o.tol).powi(2) * ss[j] + LEFT_MOST[1].powi(2) * whole[j]).sqrt();
+        // Rounding errors do not matter where the column is explained with them or without.
+        let lost_share = |j: usize, lost: f64, ss: &[f64]| if ss[j].sqrt() + lost <= explained[j] { 0.0 } else { lost / (LOST_MOST * ss[j].sqrt()) };
+        // What the last steps took from the sums of squares: a lower bound on what was left before them.
+        let window = if o.tol >= 1e-5 { 3 } else { cg::WINDOW };
+        let mut taken = vec![[f64::INFINITY; cg::WINDOW]; r];
+        // The least of gamma, which measures what is left, and when; the first iteration of the next check.
+        let mut best = vec![(f64::INFINITY, 0); r];
+        let (mut stalled, mut patience) = (vec![false; r], vec![STALL.min(20 + 2 * m); r]);
+        let mut next = 0;
+        // Every column at about its best, to go back to from steps that only followed rounding errors.
+        let (mut kept, mut kept_gamma, mut kept_lost) = ([z.to_vec(), x.clone(), alpha.as_deref().map_or(Vec::new(), <[f64]>::to_vec)], vec![f64::INFINITY; r], vec![0.0; r]);
+        let copy = |to: &mut [f64], from: &[f64], j: usize| to.chunks_exact_mut(r).zip(from.chunks_exact(r)).for_each(|(to, from)| to[j] = from[j]);
+        for k in 0..=o.maxiter {
+            ctx.check()?;
+            let (rhs, ex) = ops.rhs(z, r, &mut scratch, pool)?;
+            let ss = &ex[2 * r..];
+            let mut g = alloc_vec(m * r, 0.0)?;
+            self.pre.apply(ops, &rhs, &mut g, r, pool);
+            let mut more = alloc_vec(m * r, 0.0)?;
+            ridged.apply(ops, &rhs, &mut more, r, pool);
+            g.iter_mut().zip(&more).for_each(|(g, m)| *g += m);
+            let gamma = cg::dots(&rhs, &g, r, pool);
+            // Signs of the end, but what is left decides.
+            let mut ended = vec![true; r];
+            for j in (0..r).filter(|&j| open[j]) {
+                let last: f64 = taken[j][..window].iter().sum();
+                let small = last <= o.tol.max(1e-12).powi(2) * ss[j] + LEFT_ROUNDING[0].powi(2) * whole[j];
+                // Rounding errors, of which the ridge makes up to 1 / RIDGE times as many.
+                let noise = gamma[j] <= 1e-30 / RIDGE * ss[j] || only_rounding(ss[j], whole[j]);
+                if gamma[j] < best[j].0 {
+                    best[j] = (gamma[j], k);
+                }
+                if gamma[j] < 0.25 * kept_gamma[j] {
+                    (kept_gamma[j], kept_lost[j]) = (gamma[j], lost[j]);
+                    let now: [&[f64]; 3] = [&*z, &*x, alpha.as_deref().unwrap_or(&[])];
+                    kept.iter_mut().zip(now).for_each(|(kept, now)| copy(kept, now, j));
+                }
+                broken[j] |= !gamma[j].is_finite();
+                ended[j] = broken[j] || small || noise || stalled[j] || k == o.maxiter;
+            }
+            if k == o.maxiter || (0..r).any(|j| open[j] && ended[j] && (k >= next || stalled[j])) {
+                let (sharp, all) = (self.left(&self.pre, &rhs, ss, whole, o.tol, pool)?, self.left(ridged, &rhs, ss, whole, o.tol, pool)?);
+                // The rows of the coefficients have rounding errors as well.
+                let fitted = if alpha.is_some() { size(x) } else { vec![0.0; r] };
+                // Shares of the most allowed: of what is left, and of the rounding errors.
+                let share: Vec<[f64; 2]> = (0..r)
+                    .map(|j| match sharp[j][0].max(all[j][0]) {
+                        _ if !whole[j].is_finite() => [0.0; 2],
+                        left => [if left == 0.0 { 0.0 } else { left / most(j, ss) }, lost_share(j, lost[j].max(0.5 * f64::EPSILON * fitted[j]), ss)],
+                    })
+                    .collect();
+                let within = |j: usize| share[j][0] <= if stalled[j] { STALLED } else { 1.0 } && share[j][1] <= 1.0;
+                let enough = (0..r).all(within);
+                let [top, top_lost] = [0, 1].map(|c| share.iter().fold(0.0, |a: f64, s| a.max(s[c])));
+                if ctx.verbose >= 2 {
+                    ctx.log(&format!("fixreg: {k} iterations on the rows, the fixed effects still explain {top:.1e} of the residuals, rounding {top_lost:.1e} (1 = most allowed)"));
+                }
+                (0..r).for_each(|j| open[j] &= !(broken[j] || ended[j] && within(j)));
+                for j in 0..r {
+                    if open[j] && stalled[j] {
+                        (stalled[j], best[j]) = (false, (f64::INFINITY, k));
+                        patience[j] *= 4;
+                    }
+                }
+                if k == o.maxiter || !open.contains(&true) {
+                    if !enough {
+                        let error = crate::glm::irls::fmt_e((top * LEFT_MOST[0].max(10.0 * o.tol)).max(top_lost * LOST_MOST), 1);
+                        return Err(RfError::Code(430, format!("the fixed effects could not be taken out with enough digits (error {error})")));
+                    }
+                    // The steps have left rounding errors that the first effect explains.
+                    let none = alloc_vec(m * r, 0.0)?;
+                    ops.residualize_rows(z, r, &none, alpha_p.as_deref_mut(), pool);
+                    if let (Some(alpha), Some(more)) = (alpha.as_deref_mut(), &alpha_p) {
+                        alpha.iter_mut().zip(more).for_each(|(a, m)| *a += m);
+                    }
+                    return Ok(k.max(1));
+                }
+                next = k + CHECK_EVERY;
+            }
+            // Where nothing has improved for long, back to the best, which the next iteration judges.
+            for j in 0..r {
+                if open[j] && k >= best[j].1 + patience[j] {
+                    (stalled[j], lost[j]) = (true, kept_lost[j]);
+                    copy(z, &kept[0], j);
+                    copy(x, &kept[1], j);
+                    if let Some(alpha) = alpha.as_deref_mut() {
+                        copy(alpha, &kept[2], j);
+                    }
+                }
+            }
+            for (p, g) in p.chunks_exact_mut(r).zip(g.chunks_exact(r)) {
+                for j in 0..r {
+                    p[j] = if !open[j] || stalled[j] { 0.0 } else { g[j] + if k > 0 { gamma[j] / old[j] * p[j] } else { 0.0 } };
+                }
+            }
+            old = gamma;
+            let sized = size(&p);
+            // The rows of the direction p, net of E and with the sign turned.
+            pool.install(|| v.par_chunks_mut(CHUNK).for_each(|v| v.fill(0.0)));
+            ops.residualize_rows(&mut v, r, &p, alpha_p.as_deref_mut(), pool);
+            let sums = par::sum_chunks(pool, n, CHUNK, 2 * r, |range, acc| {
+                let (zv, vv) = acc.split_at_mut(r);
+                for i in range {
+                    let w = w.map_or(1.0, |w| w[i]);
+                    for j in 0..r {
+                        let v = v[i * r + j];
+                        zv[j] += w * z[i * r + j] * v;
+                        vv[j] += w * v * v;
+                    }
+                }
+            });
+            let step: Vec<f64> = (0..r)
+                .map(|j| {
+                    let (zv, vv) = (sums[j], sums[r + j]);
+                    let step = -zv / vv;
+                    if !open[j] || stalled[j] {
+                        return 0.0;
+                    }
+                    if !step.is_finite() {
+                        broken[j] = true;
+                        return 0.0;
+                    }
+                    let more = 0.5 * f64::EPSILON * step.abs() * sized[j];
+                    let most = explained[j].max(LOST_MOST * ss[j].sqrt()).min(FEW_DIGITS * zv.abs() / vv.sqrt());
+                    if !more.is_finite() || more > most {
+                        // Once more from where it stands, without the earlier steps.
+                        (0..m).for_each(|i| p[i * r + j] = 0.0);
+                        broken[j] |= refused[j];
+                        refused[j] = true;
+                        return 0.0;
+                    }
+                    refused[j] = false;
+                    lost[j] += more;
+                    taken[j][k % window] = zv * zv / vv;
+                    step
+                })
+                .collect();
+            let add = |to: &mut [f64], by: &[f64]| {
+                for (to, by) in to.chunks_exact_mut(r).zip(by.chunks_exact(r)) {
+                    (0..r).for_each(|j| to[j] += step[j] * by[j]);
+                }
+            };
+            pool.install(|| z.par_chunks_mut(CHUNK * r).zip(v.par_chunks(CHUNK * r)).for_each(|(z, v)| add(z, v)));
+            add(x, &p);
+            if let (Some(alpha), Some(alpha_p)) = (alpha.as_deref_mut(), &alpha_p) {
+                add(alpha, alpha_p);
+            }
+        }
+        unreachable!("the last iteration returns")
+    }
+
+    /// How much the fixed effects still explain of each column of residuals: the size of that part, and the
+    /// same relative to what `tol` allows. `rhs` and `ss` are the reduced right-hand side and the sums of squares of
+    /// the residuals, `size` the sums of squares of what they were computed from. Measured in the diagonal of S,
+    /// which shows directions that the preconditioner `pre` has lost, and in `pre`, which gives those with little
+    /// information their weight.
+    fn left(&self, pre: &SPre, rhs: &[f64], ss: &[f64], size: &[f64], tol: f64, pool: &Pool) -> Result<Vec<[f64; 2]>, RfError> {
+        let (st, w) = (&self.st, ss.len());
+        let mut z = alloc_vec(rhs.len(), 0.0f64)?;
+        pre.apply(SOps { st, ws: &self.ws }, rhs, &mut z, w, pool);
+        let mut sums = vec![[0.0f64; 2]; w];
+        for (blk, d) in st.blocks.iter().zip(&self.ws.dblk) {
+            let b = blk.b;
+            for i in (0..blk.g * b).filter(|i| !self.ws.redundant[blk.off + i]) {
+                let (g, a, at) = (i / b, i % b, (blk.off + i) * w);
+                let d = if blk.small { self.pre.small_diag[blk.off + i] } else { d[g * b * b + a * (b + 1)] };
+                for (j, s) in sums.iter_mut().enumerate() {
+                    let left = rhs[at + j];
+                    s[0] += if d > 0.0 { left * left / d } else { 0.0 };
+                    s[1] += left * z[at + j];
+                }
+            }
+        }
+        let part = |j: usize, c: usize| {
+            let left = if sums[j][c].is_finite() { sums[j][c].max(0.0).sqrt() } else { f64::INFINITY };
+            let allowed = ((LEFT_TOL * tol).powi(2) * ss[j] + LEFT_ROUNDING[c].powi(2) * size[j]).sqrt();
+            let share = if left == 0.0 { 0.0 } else { left / allowed };
+            [left, if share.is_nan() { f64::INFINITY } else { share }]
+        };
+        Ok((0..w).map(|j| [0, 1].map(|u| part(j, 0)[u].max(part(j, 1)[u]))).collect())
+    }
+
+    /// Errors if a vector that the fixed effects contain is not absorbed with the current weights.
+    fn check_faint(&mut self, pool: &Pool, ctx: &Ctx) -> Result<(), RfError> {
+        let faint = std::mem::take(&mut self.faint);
+        for v in &faint {
+            let left = self.left_of(v, LOST_MOST, pool, ctx)?;
+            if left.is_nan() || left > 1e-12 {
+                return Err(RfError::InvalidInput(
+                    "a slope variable in absorb() varies too little next to its mean to tell its slopes from the other fixed effects; \
+                     absorb the intercepts of that term too (## instead of #)"
+                        .into(),
+                ));
+            }
+        }
+        self.faint = faint;
+        Ok(())
+    }
+
+    /// Whether the solution by cross products loses a direction, tried on a random combination of the columns of
+    /// all `terms`. If so, the model is solved on the rows from here on. The residuals do not tell: such a
+    /// direction has next to no weight in the reduced equations.
+    fn check_directions(&mut self, terms: &[Term], pool: &Pool, ctx: &Ctx) -> Result<(), RfError> {
+        let mut rng = SplitMix64::new(0x5eed);
+        let mut v = alloc_vec(self.st.n, 0.0f64)?;
+        for t in terms {
+            for x in t.intercept.then_some(None).into_iter().chain(t.slopes.iter().map(Some)) {
+                let x = |i: usize| x.map_or(1.0, |x| x[i]);
+                let mut size = alloc_vec(t.g, 0.0f64)?;
+                t.codes.iter().enumerate().for_each(|(i, &g)| size[g as usize] += x(i) * x(i));
+                let by: Vec<f64> = size.iter().map(|&s| (rng.next_f64() - 0.5) / if s > 0.0 { s.sqrt() } else { 1.0 }).collect();
+                self.st.pi.iter().zip(&mut v).for_each(|(&i, v)| *v += by[t.codes[i as usize] as usize] * x(i as usize));
+            }
+        }
+        let left = self.left_of(&v, 5e-9, pool, ctx)?;
+        if left.is_nan() || left > 1e-16 {
+            let error = crate::glm::irls::fmt_e(left.sqrt(), 1);
+            return Err(RfError::Code(430, format!("the slopes in absorb() are too close to other fixed effects for double precision (error {error})")));
+        }
+        Ok(())
+    }
+
+    /// Weighted sum of squares left of the vector `v`, which the fixed effects contain, taken out on the rows if
+    /// the reduced equations lose a part of it: one that stays however often they are solved for what is left.
+    /// Rounding errors up to `limit` do not matter.
+    fn left_of(&mut self, v: &[f64], limit: f64, pool: &Pool, ctx: &Ctx) -> Result<f64, RfError> {
+        let ss = |v: &[f64], ws: &SlopeWeights| v.iter().enumerate().map(|(i, v)| ws.w(i) * v * v).sum::<f64>();
+        let whole = ss(v, &self.ws);
+        let o = SolveOpts { tol: 1e-10, maxiter: 16_000, want_coefs: false };
+        loop {
+            let by_rows = self.by_rows;
+            let mut rest = v.to_vec();
+            let mut left = whole;
+            for _ in 0..3 {
+                let before = left;
+                let solved = if self.by_rows {
+                    self.solve_rows(&mut rest, 1, &o, &[whole], &[limit], &mut Vec::new(), None, pool, ctx).map(|_| ())
+                } else {
+                    self.residualize(&mut rest, 1, &o, None, pool, ctx).map(|_| ())
+                };
+                left = match solved {
+                    Ok(()) => ss(&rest, &self.ws),
+                    Err(RfError::Code(430, _)) => f64::INFINITY,
+                    Err(e) => return Err(e),
+                };
+                if ctx.verbose >= 2 {
+                    ctx.log(&format!("fixreg: {left:.1e} left of a combination of the fixed effects (sum of squares {whole:.1e})"));
+                }
+                if left <= 1e-20 + 1e-24 * whole || left.is_nan() || left > 1e-4 * before {
+                    break;
+                }
+            }
+            if by_rows || left <= 1e-20 + 1e-24 * whole {
+                return Ok(left);
+            }
+            self.by_rows = true;
+        }
     }
 
     /// Kernels bound to the current structure and weights.
@@ -6661,6 +7217,7 @@ impl SlopeSolver {
             for (k, red) in self.ws.redundant[..ms].iter_mut().enumerate() {
                 *red = !(a[k * ms + k] > REDUNDANT * gram[k]);
             }
+            self.pre.small_diag = (0..ms).map(|k| a[k * ms + k]).collect();
             Some(Dense::factor(&a, ms, &self.ws.redundant[..ms], pool)?)
         } else {
             None
@@ -6719,7 +7276,7 @@ impl SlopeSolver {
                     first_blk = refactored_blk;
                 }
             } else {
-                let (lp, blk_opt) = escalate_block(ops, q, sk, &self.cfg, pool, ctx)?;
+                let (lp, blk_opt) = escalate_block(ops, q, sk, false, &self.cfg, pool, ctx)?;
                 self.pre.large[k] = lp;
                 if k == 0 && self.pre.large.len() == 1 {
                     first_blk = blk_opt;
@@ -6752,10 +7309,20 @@ impl Absorber for SlopeSolver {
         };
         // A value of 1e-15 of the largest is a 0 that was computed.
         let out = |&[rest, own]: &[f64; 2]| own > times * rest && rest > 1e-15 * own;
+        // The slope variables themselves, from their values `z` in level `l` of term `q`.
+        let raw = |q: usize, l: usize, z: &[f64], x: &mut Vec<f64>| {
+            x.clear();
+            x.extend_from_slice(z);
+            if let Some(b) = &self.bases[q] {
+                b.raw(l, z, x);
+            }
+        };
+        let mut x = Vec::new();
         for s in 0..st.ge {
             let mut top = vec![[0.0f64; 2]; st.e_ns];
             for i in st.rows(s) {
-                for (t, &x) in top.iter_mut().zip(st.he_raw(i)) {
+                raw(st.e, s, st.he_raw(i), &mut x);
+                for (t, &x) in top.iter_mut().zip(&x) {
                     raise(t, i, x);
                 }
             }
@@ -6767,7 +7334,8 @@ impl Absorber for SlopeSolver {
         for i in 0..st.n {
             for (q, blk) in st.blocks.iter().enumerate() {
                 let c = st.coord(i, q) + usize::from(blk.icpt);
-                for (j, &x) in st.hq_raw(i, blk).iter().enumerate() {
+                raw(blk.term, st.code(i, q), st.hq_raw(i, blk), &mut x);
+                for (j, &x) in x.iter().enumerate() {
                     raise(&mut top[c + j], i, x);
                 }
             }
@@ -6793,10 +7361,11 @@ impl Absorber for SlopeSolver {
         self.basic_fresh = false;
         self.pre.coupled = None;
         self.pre.explicit_op = None;
+        self.ridged = None;
         if self.escalated {
             self.large_fresh = false;
         }
-        Ok(())
+        self.check_faint(pool, ctx)
     }
 
     fn residualize(
@@ -6825,75 +7394,43 @@ impl Absorber for SlopeSolver {
             Some(wc) => wc.data[..m * r].to_vec(),
             None => alloc_vec(m * r, 0.0)?,
         };
-        let mut iterations = 1;
-        let mut escalated_now = false;
-        if m > 0 {
-            self.ensure_basic(pool)?;
-            if self.need_refactor {
-                self.refresh_large(pool, ctx)?;
-                self.need_refactor = false;
-            }
-            log_phase(ctx, &mut t, "preconditioner");
-            let ops = SOps { st: &self.st, ws: &self.ws };
-            let mut scratch = PassScratch::default();
-            let (rhs, ex) = ops.rhs(z, r, &mut scratch, pool)?;
-            log_phase(ctx, &mut t, "rhs pass");
-            ctx.check()?;
-            let (wsq, wsum, ss1) = (&ex[..r], &ex[r..2 * r], &ex[2 * r..]);
-            let sw = self.ws.sw;
-            let ss0: Vec<f64> = (0..r)
-                .map(|j| {
-                    let s = wsq[j] - wsum[j] * wsum[j] / sw;
-                    if s > 1e-15 * wsq[j] { s } else { 0.0 }
-                })
-                .collect();
-            for j in 0..r {
-                if ss0[j] == 0.0 {
-                    for i in 0..m {
-                        x[i * r + j] = 0.0;
-                    }
-                }
-            }
-            let can_escalate = !self.escalated && self.st.has_large() && self.cfg.sparse_chol;
-            let mut sys = SSys {
-                ops: SOps { st: &self.st, ws: &self.ws },
-                pre: &mut self.pre,
-                scratch,
-                w: r,
-                can_escalate,
-                large_fresh: self.large_fresh,
-                cfg: &self.cfg,
-            };
-            let out = cg::pcg(&mut sys, &rhs, &mut x, r, ss1, &ss0, o.tol, o.maxiter, pool, ctx)?;
-            iterations = out.iterations.max(1);
-            if out.escalated || !sys.can_escalate && can_escalate {
-                self.escalated = true;
-                self.large_fresh = true;
-                self.base_iters = None;
-            }
-            escalated_now = out.escalated;
-            if ctx.verbose >= 2 {
-                ctx.log(&format!("fixreg: pcg {} iterations (escalated: {})", out.iterations, out.escalated));
-            }
-            if self.escalated {
-                match self.base_iters {
-                    None => self.base_iters = Some(iterations),
-                    Some(base) if !self.large_fresh && iterations > 30.max(2 * base) => self.need_refactor = true,
-                    Some(_) => {}
-                }
-            }
-            log_phase(ctx, &mut t, "pcg");
-            ctx.check()?;
-        }
         let mut alpha = if o.want_coefs { Some(alloc_vec(pe * r, 0.0)?) } else { None };
-        SOps { st: &self.st, ws: &self.ws }.residualize_rows(z, r, &x, alpha.as_deref_mut(), pool);
-        log_phase(ctx, &mut t, "residualize pass");
+        let mut iterations = 1;
+        if m == 0 {
+            SOps { st: &self.st, ws: &self.ws }.residualize_rows(z, r, &x, alpha.as_deref_mut(), pool);
+        } else {
+            let whole = par::copy_into(None, z, pool)?;
+            let mut done = if self.by_rows { None } else { self.solve_reduced(z, r, o, &mut x, alpha.as_deref_mut(), pool, ctx)? };
+            if !self.by_rows && done.is_none() && self.factor_anew(pool, ctx)? {
+                z.copy_from_slice(&whole);
+                x = alloc_vec(m * r, 0.0)?;
+                done = self.solve_reduced(z, r, o, &mut x, alpha.as_deref_mut(), pool, ctx)?;
+            }
+            iterations = match done {
+                Some(iterations) => iterations,
+                None => {
+                    self.by_rows = true;
+                    z.copy_from_slice(&whole);
+                    drop(whole);
+                    let ws = &self.ws;
+                    let whole = par::sum_chunks(pool, n, CHUNK, r, |range, acc| {
+                        for i in range {
+                            acc.iter_mut().zip(&z[i * r..(i + 1) * r]).for_each(|(s, v)| *s += ws.w(i) * v * v);
+                        }
+                    });
+                    let explained: Vec<f64> = whole.iter().map(|s| LEFT_MOST[0] * s.sqrt()).collect();
+                    self.solve_rows(z, r, o, &whole, &explained, &mut x, alpha.as_deref_mut(), pool, ctx)?
+                }
+            };
+        }
+        log_phase(ctx, &mut t, "slope effects");
         let coefs = alpha.map(|a| {
             let mut data = x;
             data.extend_from_slice(&a);
             FeCoefs { p: m + pe, r, data }
         });
-        Ok(SolveInfo { iterations, escalated: escalated_now, coefs, exact: false })
+        let escalated = self.pre.large.iter().any(|b| !matches!(b, LargePre::Jacobi));
+        Ok(SolveInfo { iterations, escalated, coefs, exact: false })
     }
 
     fn fit_rows(&self, c: &FeCoefs, col: usize, pool: &Pool) -> Vec<f64> {
@@ -6913,6 +7450,7 @@ impl Absorber for SlopeSolver {
             by_term[blk.term] = q;
             vals[blk.term] = (0..blk.b).map(|k| (0..blk.g).map(|g| v[blk.off + g * blk.b + k]).collect()).collect();
         }
+        to_raw(&self.bases, |q| self.term_info[q].0, &mut vals);
         if let Some(f) = self.fe1 {
             for (tq, &(icpt, ns, g)) in self.term_info.iter().enumerate() {
                 if tq == f || !icpt || ns > 0 {

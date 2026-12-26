@@ -148,7 +148,21 @@ fn fe_hat_with(terms: &[FeCols], w: Option<&[f64]>, n: usize, ctx: &Ctx, pool: &
     if active.len() == 1 && usize::from(active[0].intercept) + active[0].slopes.len() == 1 {
         return Ok((one_column(active[0], w, n, pool)?, Info::default()));
     }
-    general(&active, w, n, ctx, pool, tune)
+    // The same columns, without the rounding errors that nearly collinear ones would cause.
+    let cols: Vec<FeCols> =
+        active.iter().map(|t| FeCols { codes: t.codes, g: t.g, intercept: t.intercept, slopes: t.slopes.clone() }).collect();
+    let slopes = crate::level_basis::columns(&cols, pool)?;
+    let cols: Vec<FeCols> = cols
+        .iter()
+        .zip(&slopes)
+        .map(|(t, s)| FeCols {
+            slopes: s.as_ref().map_or_else(|| t.slopes.clone(), |s| s.iter().map(Vec::as_slice).collect()),
+            codes: t.codes,
+            g: t.g,
+            intercept: t.intercept,
+        })
+        .collect();
+    general(&cols.iter().collect::<Vec<_>>(), w, n, ctx, pool, tune)
 }
 
 fn validate(terms: &[FeCols], w: Option<&[f64]>, n: usize, pool: &Pool) -> Result<(), RfError> {

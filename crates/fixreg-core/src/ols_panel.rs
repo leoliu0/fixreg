@@ -8955,11 +8955,11 @@ fn build_col_stats_shifted(n: usize, r: usize, c0: &[f64], sum_d: &[f64], sum_d2
         sd.push((m2 / (nf - 1.0)).sqrt().max(1e-3));
     }
     Some(ColStats {
-        sumsq: sum_raw2.to_vec(),
+        sumsq: sum_raw2[..r].to_vec(),
         sd,
         wmean,
         wss,
-        wss_unc: sum_raw2.to_vec(),
+        wss_unc: sum_raw2[..r].to_vec(),
     })
 }
 

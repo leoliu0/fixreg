@@ -977,13 +977,9 @@ program _rf_glm, eclass
 	local post_clusters `clustervars'
 	if ("`vcetype'" == "dkraay") local post_clusters `tvar'
 	local post_ncl : word count `post_clusters'
-	local _rf_need_mata = (`post_ncl' > 1 | inlist("`vcetype'", "dkraay", "conley") | `hac')
-	* Stata posts a V that is not positive semidefinite only when the matrix was stored by Mata, as
-	* ppmlhdfe stores it; -matrix- or a plugin give "variance matrix is nonsymmetric or highly
-	* singular". Skip Mata on guaranteed-PSD VCEs with r(506) fallback.
-	if (`_rf_need_mata') {
-		mata: st_matrix(st_local("V"), st_matrix(st_local("V")))
-	}
+	* ppmlhdfe also stores V by Mata. Stata zeroes a V stored otherwise, without an error, if rounding
+	* errors make it not positive semidefinite, as with few clusters.
+	mata: st_matrix(st_local("V"), st_matrix(st_local("V")))
 	matrix colnames `b' = `colnames'
 	matrix colnames `V' = `colnames'
 	matrix rownames `V' = `colnames'
@@ -1000,24 +996,7 @@ program _rf_glm, eclass
 		local _rf_tmp : subinstr local _rf_fvchk "#" "", count(local _rf_gfv2)
 		local _rf_fvopt = cond(`_rf_gfv1' | `_rf_gfv2', "buildfvinfo", "")
 	}
-	if (`_rf_need_mata') {
-		ereturn post `b' `V', esample(`touse') `_rf_fvopt' depname(`depvar')
-	}
-	else {
-		tempname _rf_bsav _rf_Vsav
-		matrix `_rf_bsav' = `b'
-		matrix `_rf_Vsav' = `V'
-		capture ereturn post `b' `V', esample(`touse') `_rf_fvopt' depname(`depvar')
-		if (_rc == 506) {
-			mata: st_matrix(st_local("_rf_Vsav"), st_matrix(st_local("_rf_Vsav")))
-			ereturn post `_rf_bsav' `_rf_Vsav', esample(`touse') `_rf_fvopt' depname(`depvar')
-		}
-		else {
-			local _rf_erc = _rc
-			capture matrix drop `_rf_bsav' `_rf_Vsav'
-			if (`_rf_erc') exit `_rf_erc'
-		}
-	}
+	ereturn post `b' `V', esample(`touse') `_rf_fvopt' depname(`depvar')
 
 	local nsep = scalar(__rf_num_separated)
 	if ("`family'" == "poisson") {

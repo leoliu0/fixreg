@@ -2,7 +2,7 @@
 
 use rayon::prelude::*;
 
-use super::design::{regress, unit};
+use super::design::{Block, regress, unit};
 use super::extra::kept_values;
 use super::glm;
 use super::input::{self, Sample};
@@ -11,13 +11,15 @@ use super::{CoefSource, FactorCol, FitInput, FitSpec, Flavor, GDf, Model, VcovKi
 use crate::absorber::SolveOpts;
 use crate::api::Ctx;
 use crate::error::RfError;
+use crate::explained;
 use crate::factor::{self, Codes};
 use crate::gather::Col;
+use crate::iv::{dense::{self, M}, turn::Turn};
 use crate::par::{self, CHUNK, Pool};
 use crate::session::ClusterDim;
 use crate::stats;
 use crate::vcov as cvcov;
-use crate::wildboot::{ClusterConfig, Hypothesis, OwnedClusterSetup, WildBootResult, WildBootSpec, ols as wb_ols, score as wb_score, sym_pinv, wre as wb_wre};
+use crate::wildboot::{ClusterConfig, Hypothesis, OwnedClusterSetup, WildBootResult, WildBootSpec, ols as wb_ols, score as wb_score, sym_pinv, turned_hypothesis, wre as wb_wre};
 
 /// Options for [`wildboot`].
 #[derive(Clone, Debug)]
@@ -175,6 +177,7 @@ fn compute_fit_ssc(
         normal: spec.model != Model::Ols,
         rows: &dummy_rows,
         r: 1,
+        gram: None,
         design: &dummy_design,
         resid: &dummy_resid,
         w: None,
@@ -233,14 +236,17 @@ fn wildboot_linear(
 
     if has_fe {
         let opts = SolveOpts { tol: spec.fixef_tol, maxiter: spec.fixef_maxiter, want_coefs: false };
+        let raw = explained::squares(&rows, r, pool);
         session.absorber_mut().residualize(&mut rows, r, &opts, None, pool, ctx)?;
+        let left = explained::squares(&rows, r, pool);
+        explained::settle(session.absorber_mut(), &mut rows, r, &raw, &left, &opts, None, pool, ctx)?;
     }
 
     let w_rows = session.absorber().weights();
     let (g, _) = stats::gram(&rows, r, w_rows, pool);
     let g_u = (spec.flavor == Flavor::Pyfixest && w_rows.is_some()).then(|| stats::gram(&rows, r, None, pool).0);
-    let gc = g_u.as_deref();
-    let tol = spec.collin_tol;
+    let block = Block { rows: &rows, r, w: w_rows, g: &g, g_collin: g_u.as_deref(), pool };
+    let tol = spec.collin_tol.max(f64::MIN_POSITIVE);
     let y_unit = unit(r, 0);
 
     struct RegCol {
@@ -263,6 +269,7 @@ fn wildboot_linear(
     let mut z_sources: Vec<CoefSource> = Vec::new();
     let mut z_cols_idx: Vec<usize> = Vec::new();
     let mut first_kept: Vec<usize> = Vec::new();
+    let mut careful = false;
 
     if iv {
         let mut z_design: Vec<Vec<f64>> = Vec::new();
@@ -288,7 +295,8 @@ fn wildboot_linear(
         let mut firsts = Vec::with_capacity(m_en);
         for j in 0..m_en {
             let target = unit(r, col_endog(j));
-            let reg = regress(&g, gc, r, &target, &z_design, tol)?;
+            let reg = regress(&block, &target, &z_design, tol, false)?;
+            careful |= block.inflated(&z_design, &reg);
             firsts.push(reg);
         }
         if let Some(f0) = firsts.first() {
@@ -309,7 +317,8 @@ fn wildboot_linear(
     }
 
     let design2: Vec<Vec<f64>> = second.iter().map(|x| x.design.clone()).collect();
-    let reg2 = regress(&g, gc, r, &y_unit, &design2, tol)?;
+    let reg2 = regress(&block, &y_unit, &design2, tol, careful)?;
+    careful |= block.inflated(&design2, &reg2);
     if !design2.is_empty() && reg2.kept.is_empty() {
         return Err(RfError::InvalidInput("all the regressors are collinear (with the fixed effects)".into()));
     }
@@ -406,17 +415,25 @@ fn wildboot_linear(
 
     if !iv {
         let x_cols: Vec<usize> = order.iter().map(|&a| second[reg2.kept[a]].col_idx).collect();
+        // Nearly collinear regressors: the same bootstrap in an orthonormal basis.
+        let fill = |i: usize, a: &mut [f64]| {
+            a.iter_mut().zip(&x_cols).for_each(|(a, &c)| *a = rows[i * r + c]);
+            w_slice.map_or(1.0, |w| w[i])
+        };
+        let gram: Vec<f64> = x_cols.iter().flat_map(|&a| x_cols.iter().map(move |&b| (a, b))).map(|(a, b)| g[a * r + b]).collect();
+        let basis = if careful { cvcov::Basis::new(&gram, k, &vec![false; k], n, fill, pool) } else { None };
+        let (coef, bread, hyp) = match &basis {
+            Some(b) => (b.coefs(&coef), b.inner.clone(), turned_hypothesis(&wb.hyp, b.matrices().0)),
+            None => (coef, bread, wb.hyp.clone()),
+        };
         let mut x_kept = par::alloc_vec(n * k, 0.0)?;
         let mut resid = par::alloc_vec(n, 0.0)?;
-        for i in 0..n {
-            let row = &rows[i * r..(i + 1) * r];
-            let mut u = row[0];
-            for (c, &col) in x_cols.iter().enumerate() {
-                let v = row[col];
-                x_kept[i * k + c] = v;
-                u -= coef[c] * v;
+        for (i, (x, u)) in x_kept.chunks_exact_mut(k).zip(&mut resid).enumerate() {
+            fill(i, x);
+            if let Some(b) = &basis {
+                b.turn(x);
             }
-            resid[i] = u;
+            *u = rows[i * r] - x.iter().zip(&coef).map(|(x, b)| x * b).sum::<f64>();
         }
         let result = wb_ols::run(
             wb_ols::OlsBootInput {
@@ -431,7 +448,7 @@ fn wildboot_linear(
                 terms: &terms,
                 row_order: &row_order,
                 ssc_hetero,
-                hyp: &wb.hyp,
+                hyp: &hyp,
                 spec: &wb.spec,
                 cluster: cl_cfg.as_ref(),
                 fixef_tol: spec.fixef_tol,
@@ -482,9 +499,26 @@ fn wildboot_linear(
     let mut x_wre = par::alloc_vec(n * k, 0.0)?;
     let mut z_wre = par::alloc_vec(n * l, 0.0)?;
     let mut resid = par::alloc_vec(n, 0.0)?;
-    let beta_wre: Vec<f64> = perm.iter().map(|&p| coef[p]).collect();
+    let mut beta_wre: Vec<f64> = perm.iter().map(|&p| coef[p]).collect();
     let bread_ref = &bread;
-    let bread_wre: Vec<f64> = perm.iter().flat_map(|&pa| perm.iter().map(move |&pb| bread_ref[pa * k + pb])).collect();
+    let mut bread_wre: Vec<f64> = perm.iter().flat_map(|&pa| perm.iter().map(move |&pb| bread_ref[pa * k + pb])).collect();
+    let mut hyp_wre = wb.hyp.permute_cols(&perm);
+    // Nearly collinear regressors or instruments: the same bootstrap in an orthonormal basis.
+    let turn = if careful {
+        let (gram, cons) = (M { r, c: r, d: g }, intercept.then(col_one).filter(|c| wre_col_idx.contains(c)));
+        Turn::new(&mut rows, &gram, &en_col_idx, &wre_col_idx[m..], &z_wre_idx[..l2], cons, |i| w_slice.map_or(1.0, |w| w[i]), pool)
+    } else {
+        None
+    };
+    if let Some(turn) = &turn {
+        let gram = M { r, c: r, d: stats::gram(&rows, r, w_slice, pool).0 };
+        let zx = gram.pick(&z_wre_idx, &wre_col_idx);
+        let fit = dense::spd_solve(&gram.pick(&z_wre_idx, &z_wre_idx), &zx).t();
+        let inv = dense::spd_inv(&fit.mul(&zx));
+        beta_wre = inv.mul(&fit).mul(&gram.pick(&z_wre_idx, &[0])).d;
+        bread_wre = inv.d;
+        hyp_wre = turned_hypothesis(&hyp_wre, turn.jx());
+    }
 
     for i in 0..n {
         let row = &rows[i * r..(i + 1) * r];
@@ -545,7 +579,6 @@ fn wildboot_linear(
             u2_hat[i * m + j] = x_wre[i * k + j] - fit;
         }
     }
-    let hyp_wre = wb.hyp.permute_cols(&perm);
     let result = wb_wre::run(
         wb_wre::IvBootInput {
             n,

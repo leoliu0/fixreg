@@ -308,6 +308,13 @@ pub(crate) fn filter_hypothesis_by_kept(hyp: &Hypothesis, kept_pos: &[usize], k_
     Hypothesis::new(r_sub, hyp.r_vec.clone(), hyp.q, kk)
 }
 
+/// The hypothesis `hyp` about the coefficients b = J c as one about c (`j`: J, k x k).
+pub(crate) fn turned_hypothesis(hyp: &Hypothesis, j: &[f64]) -> Hypothesis {
+    let k = hyp.k;
+    let r_mat = (0..hyp.q * k).map(|p| (0..k).map(|b| hyp.r_mat[p / k * k + b] * j[b * k + p % k]).sum()).collect();
+    Hypothesis { r_mat, r_vec: hyp.r_vec.clone(), q: hyp.q, k }
+}
+
 /// Rejects testing `_cons` when fixed effects are absorbed (`report_cons_col == Some(idx)`).
 pub(crate) fn reject_absorbed_cons(hyp: &Hypothesis, cons_col: usize) -> Result<(), RfError> {
     if cons_col >= hyp.k {
@@ -436,21 +443,55 @@ pub(crate) fn sym_pinv(a: &[f64], n: usize, tol_rel: f64) -> Vec<f64> {
     if n == 0 {
         return Vec::new();
     }
-    let m = faer::Mat::<f64>::from_fn(n, n, |i, j| 0.5 * (a[i * n + j] + a[j * n + i]));
-    let Ok(evd) = m.self_adjoint_eigen(faer::Side::Lower) else {
-        return vec![0.0; n * n];
-    };
+    // An inverse, where there is one, must not depend on the units of the variables.
+    let units: Vec<f64> = (0..n).map(|i| if a[i * n + i] > 0.0 { a[i * n + i].sqrt() } else { 1.0 }).collect();
+    pinv_in(a, n, tol_rel, &units, true).or_else(|| pinv_in(a, n, tol_rel, &vec![1.0; n], false)).unwrap_or_else(|| vec![0.0; n * n])
+}
+
+/// `H` (n x r, row-major) and r with `H H'` a generalized inverse of the symmetric positive semidefinite `a`,
+/// the cross products of columns in whatever units: with unit diagonals, eigenvalues of at most `tol_rel`
+/// times the largest count as 0. For projections, for which any generalized inverse gives the same.
+pub(crate) fn half_ginv(a: &[f64], n: usize, tol_rel: f64) -> Result<(Vec<f64>, usize), RfError> {
+    let unit: Vec<f64> = (0..n).map(|i| if a[i * n + i] > 0.0 { a[i * n + i].sqrt().recip() } else { 0.0 }).collect();
+    let m = faer::Mat::<f64>::from_fn(n, n, |i, j| 0.5 * (a[i * n + j] + a[j * n + i]) * unit[i] * unit[j]);
+    let evd = m.self_adjoint_eigen(faer::Side::Lower).map_err(|_| RfError::Internal("EVD failed".into()))?;
+    let (s, u) = (evd.S().column_vector(), evd.U());
+    let lmax = (0..n).map(|i| s[i].abs()).fold(0.0f64, f64::max);
+    let keep: Vec<usize> = (0..n).filter(|&e| s[e] > tol_rel * lmax).collect();
+    let r = keep.len();
+    let mut h = vec![0.0; n * r];
+    for (i, row) in h.chunks_exact_mut(r.max(1)).enumerate() {
+        row.iter_mut().zip(&keep).for_each(|(h, &e)| *h = unit[i] * u[(i, e)] / s[e].sqrt());
+    }
+    Ok((h, r))
+}
+
+/// The generalized inverse `H H'` of [`half_ginv`].
+pub(crate) fn sym_ginv(a: &[f64], n: usize, tol_rel: f64) -> Result<Vec<f64>, RfError> {
+    let (h, r) = half_ginv(a, n, tol_rel)?;
+    let row = |i: usize| &h[i * r..(i + 1) * r];
+    Ok((0..n * n).map(|p| row(p / n).iter().zip(row(p % n)).map(|(a, b)| a * b).sum()).collect())
+}
+
+/// The pseudo-inverse of the symmetric n x n matrix `a` whose rows and columns have the given `units`. None if
+/// it is singular but must be `regular`.
+fn pinv_in(a: &[f64], n: usize, tol_rel: f64, units: &[f64], regular: bool) -> Option<Vec<f64>> {
+    let m = faer::Mat::<f64>::from_fn(n, n, |i, j| 0.5 * (a[i * n + j] + a[j * n + i]) / (units[i] * units[j]));
+    let evd = m.self_adjoint_eigen(faer::Side::Lower).ok()?;
     let s = evd.S().column_vector();
     let u = evd.U();
     let lmax = (0..n).map(|i| s[i].abs()).fold(0.0f64, f64::max);
     let cut = tol_rel * lmax;
     let mut inv = vec![0.0; n * n];
     if lmax == 0.0 {
-        return inv;
+        return (!regular).then_some(inv);
     }
     for e in 0..n {
         let lam = s[e];
         if lam <= cut {
+            if regular {
+                return None;
+            }
             continue;
         }
         let inv_l = 1.0 / lam;
@@ -465,7 +506,8 @@ pub(crate) fn sym_pinv(a: &[f64], n: usize, tol_rel: f64) -> Vec<f64> {
             }
         }
     }
-    inv
+    inv.iter_mut().enumerate().for_each(|(p, v)| *v /= units[p / n] * units[p % n]);
+    Some(inv)
 }
 
 /// Symmetric positive-semidefinite Cholesky / pseudoinverse quadratic form `x' V^{-1} x` (for `q x q`).
@@ -1062,15 +1104,9 @@ pub(crate) fn classify_non_nested(
                 }
             }
         });
-        let g_nn_pinv = sym_pinv(&g_nn, m_nn, 1e-10);
+        let g_nn_pinv = sym_ginv(&g_nn, m_nn, 1e-10)?;
         let q_nn = if want_q_nn && m_nn <= 256 {
-            let m = faer::Mat::<f64>::from_fn(m_nn, m_nn, |i, j| 0.5 * (g_nn[i * m_nn + j] + g_nn[j * m_nn + i]));
-            let evd = m.self_adjoint_eigen(faer::Side::Lower).map_err(|_| RfError::Internal("EVD failed".into()))?;
-            let s = evd.S().column_vector();
-            let u = evd.U();
-            let lmax = (0..m_nn).map(|i| s[i].abs()).fold(0.0f64, f64::max);
-            let keep: Vec<usize> = (0..m_nn).filter(|&e| s[e] > 1e-10 * lmax).collect();
-            let r_nn = keep.len();
+            let (half, r_nn) = half_ginv(&g_nn, m_nn, 1e-10)?;
             let mut qmat = par::alloc_vec(n * r_nn, 0.0)?;
             if r_nn > 0 {
                 pool.install(|| {
@@ -1083,16 +1119,16 @@ pub(crate) fn classify_non_nested(
                                 let mut slot = 0usize;
                                 if bt.intercept {
                                     let col = bt.col_offset + lvl;
-                                    for (e_idx, &e) in keep.iter().enumerate() {
-                                        row_q[e_idx] += u[(col, e)] / s[e].sqrt();
+                                    for (q, h) in row_q.iter_mut().zip(&half[col * r_nn..]) {
+                                        *q += h;
                                     }
                                     slot += 1;
                                 }
                                 for sl in bt.slopes {
                                     let col = bt.col_offset + slot * bt.g + lvl;
                                     let v = sl[ki];
-                                    for (e_idx, &e) in keep.iter().enumerate() {
-                                        row_q[e_idx] += v * u[(col, e)] / s[e].sqrt();
+                                    for (q, h) in row_q.iter_mut().zip(&half[col * r_nn..]) {
+                                        *q += v * h;
                                     }
                                     slot += 1;
                                 }
@@ -1196,19 +1232,7 @@ pub(crate) fn classify_non_nested(
             }
         }
         let q_nn = if let Some(d_tilde) = d_tilde_all {
-            let m = faer::Mat::<f64>::from_fn(m_nn, m_nn, |i, j| g_nn[i * m_nn + j]);
-            let evd = m.self_adjoint_eigen(faer::Side::Lower).map_err(|_| RfError::Internal("EVD failed".into()))?;
-            let s = evd.S().column_vector();
-            let u = evd.U();
-            let lmax = (0..m_nn).map(|i| s[i].abs()).fold(0.0f64, f64::max);
-            let keep: Vec<usize> = (0..m_nn).filter(|&e| s[e] > 1e-10 * lmax).collect();
-            let r_nn = keep.len();
-            let mut u_scaled = vec![0.0; m_nn * r_nn];
-            for col in 0..m_nn {
-                for (e_idx, &e) in keep.iter().enumerate() {
-                    u_scaled[col * r_nn + e_idx] = u[(col, e)] / s[e].sqrt();
-                }
-            }
+            let (half, r_nn) = half_ginv(&g_nn, m_nn, 1e-10)?;
             // Compute Q_nn in nest_abs order, then permute to caller's row_order via kept index.
             let mut q_nest = par::alloc_vec(n * r_nn, 0.0)?;
             if r_nn > 0 {
@@ -1218,7 +1242,7 @@ pub(crate) fn classify_non_nested(
                             for col in 0..m_nn {
                                 let dv = drow[col];
                                 if dv != 0.0 {
-                                    let ur = &u_scaled[col * r_nn..(col + 1) * r_nn];
+                                    let ur = &half[col * r_nn..(col + 1) * r_nn];
                                     for e in 0..r_nn {
                                         qrow[e] += dv * ur[e];
                                     }
@@ -1252,7 +1276,7 @@ pub(crate) fn classify_non_nested(
         };
         (g_nn, q_nn)
     };
-    let g_nn_pinv = sym_pinv(&g_nn, m_nn, 1e-10);
+    let g_nn_pinv = sym_ginv(&g_nn, m_nn, 1e-10)?;
     Ok(NonNestedPlan::Path1 { m_nn, nn_indices, g_nn_pinv, q_nn })
 }
 

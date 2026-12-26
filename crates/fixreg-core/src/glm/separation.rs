@@ -2,8 +2,8 @@
 //! direction z of the regressors and fixed effects that is 0 where y > 0 and nowhere negative
 //! (Correia, Guimaraes and Zylkin; ppmlhdfe `relu`, of which `simplex` is an alias here).
 //!
-//! No check runs over the whole sample before the fit, except [`rule_out`], which may prove in one
-//! pass that there is nothing to find. The fit starts with every row, and its own steps show the
+//! Two checks come before the fit: [`by_one_regressor`] finds the rows that a single regressor separates, and
+//! [`rule_out`] may prove in one pass that there is nothing to find. The fit then starts with every row, and its own steps show the
 //! rows that keep falling ([`scan_step`], [`vanishing`]) or, once it has converged, that none does
 //! ([`judge_fit`]). A row is dropped only with such a direction as its certificate, computed in
 //! [`certify_candidates`] and valid far beyond rounding ([`super::levels`] finds the certificates
@@ -22,6 +22,8 @@ use crate::absorber::{Absorber, SolveOpts};
 use crate::api::Ctx;
 use crate::error::RfError;
 use crate::par::{self, CHUNK, Pool};
+use crate::rng::SplitMix64;
+use crate::session::Term;
 use crate::structure::Structure;
 
 /// Relative deviance change below which [`scan_step`] is worth its pass over the rows.
@@ -30,9 +32,10 @@ pub(crate) const STEP_EPS: f64 = 1e-3;
 pub(crate) const STEP_EPS_EARLY: f64 = 1e-2;
 /// Loosest tolerance of the FE solve behind a step that [`scan_step`] may judge.
 pub(crate) const STEP_CG_TOL: f64 = 1e-2;
-/// Largest last step (in the linear predictor of any row that is not separated) of a Poisson fit
-/// that counts as converged. The deviance rule alone also accepts fits where a few rows with small
-/// means still move, and with them the coefficients; the VCE uses the weights before that step.
+/// Largest last step (in the linear predictor of any row that is not separated) of a fit that counts
+/// as converged. The deviance rule alone also accepts fits where a few rows with small means still
+/// move, and with them the coefficients. The VCE uses the weights before that step: logit fits had
+/// standard errors off by up to 1.5e-4 (relative) without this rule.
 pub(crate) const LAST_STEP: f64 = 1e-6;
 
 /// Iterations that a fit whose deviance has settled goes on for the sake of that rule. They are
@@ -182,8 +185,8 @@ pub(crate) fn step_candidates(y: &[f64], eta_old: &[f64], eta_new: &[f64], floor
 
 /// Outcome of [`certify_candidates`].
 pub(crate) enum Certified {
-    /// Rows with a certificate of separation, and the certificate (0 elsewhere).
-    Separated(Vec<bool>, Vec<f64>),
+    /// A certificate of separation: positive for the rows that are separated, 0 elsewhere.
+    Separated(Vec<f64>),
     /// No certificate is supported on the candidates.
     Nothing,
     /// Neither was established (a near-separation, within the solver's precision). The directions where the
@@ -682,7 +685,7 @@ fn certify_holding(
                     *v = 0.0;
                 }
             }
-            return Ok((Certified::Separated(sep, found), Vec::new()));
+            return Ok((Certified::Separated(found), Vec::new()));
         }
         if more == 0 {
             break;
@@ -889,6 +892,247 @@ fn weighted_fall(abs: &mut dyn Absorber, d: &GlmData, z: &[f64], w: &[f64], inne
     let xcols: Vec<usize> = (1..r).collect();
     let b = wls::qr_coefs(&block, r, 0, &xcols, Some(w), pool);
     Ok(Some(block.chunks_exact(r).zip(z).map(|(row, z)| row[0] - b.iter().zip(&row[1..]).map(|(b, x)| b * x).sum::<f64>() - z).collect()))
+}
+
+/// Weight in [`by_copy`] of rows that a difference may separate, beside the others. With 1e-12, a row whose values
+/// are 1e6 times those of all others would still pull at the coefficients.
+const COPY_ZEROS: f64 = 1e-26;
+/// Rows whose difference is above these shares of the largest are tried as the separated ones, in this order.
+const COPY_SHARES: [f64; 3] = [1e-1, 1e-3, 1e-6];
+/// Variance inflation factor from which a regressor counts as nearly a combination of others.
+pub(crate) const COPY_VIF: f64 = 1e3;
+/// Random columns that show how far an error reaches ([`Net::reach`]).
+const COPY_PROBES: usize = 4;
+
+/// What a regressor that nearly equals a combination of others has to do with separation ([`by_copy`]).
+pub(crate) enum Copy {
+    /// The difference separates observations: the certificate.
+    Separates(Vec<f64>),
+    /// It is not 0 where y > 0, so that no certificate contains it.
+    Apart,
+    /// It is 0 there. A certificate may contain it along with others, or there is none.
+    Open,
+}
+
+/// Whether the difference between nearly identical regressors separates observations: what is left of the last of the
+/// columns `with` net of the others and the fixed effects, if that is 0 where y > 0 and has one sign on the other rows.
+///
+/// A first regression, in which the rows with y = 0 have next to no weight, only suggests which are separated. These
+/// rows still pull at it, and what that does to a coefficient shows on other rows with y = 0 whose values are large.
+/// In a second one the suggested rows have next to no weight and all others their own. Nothing may be left on
+/// any of these: only that proves the separation. Nor is a suggested row separated if rounding errors of this size on
+/// the others would explain its difference: it then counts as one of them in a further regression.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn by_copy(abs: &mut dyn Absorber, d: &GlmData, with: &[usize], inner_maxiter: usize, partial_out: bool, pool: &Pool, ctx: &Ctx) -> Result<Copy, RfError> {
+    let mut net = |light: &dyn Fn(usize) -> bool, probes| net_of_others(abs, d, with, light, probes, inner_maxiter, partial_out, pool, ctx);
+    let last = with[with.len() - 1];
+    let noise = 10.0 * VALUE_NOISE * d.x.iter().skip(last).step_by(d.k).fold(0.0f64, |s, x| s.max(x.abs()));
+    let Some(Net { left, .. }) = net(&|i| d.y[i] == 0.0, 0)? else {
+        return Ok(Copy::Open);
+    };
+    let (mut above, mut below, mut rest) = (0.0f64, 0.0f64, 0.0f64);
+    for (&left, &y) in left.iter().zip(&d.y) {
+        if y > 0.0 {
+            rest = rest.max(left.abs());
+        } else {
+            (above, below) = (above.max(left), below.max(-left));
+        }
+    }
+    let (top, wrong, sign) = if above >= below { (above, below, 1.0) } else { (below, above, -1.0) };
+    if rest > noise || top <= noise {
+        return Ok(Copy::Apart);
+    }
+    let mut tried = 0;
+    for share in COPY_SHARES {
+        let limit = (share * top).max(noise);
+        if wrong > limit {
+            break;
+        }
+        let mut apart: Vec<bool> = left.iter().zip(&d.y).map(|(left, &y)| y == 0.0 && sign * left > limit).collect();
+        let count = apart.iter().filter(|a| **a).count();
+        if count == tried {
+            continue;
+        }
+        tried = count;
+        while apart.contains(&true) {
+            let Some(Net { left: z, reach }) = net(&|i| apart[i], COPY_PROBES)? else {
+                return Ok(Copy::Open);
+            };
+            if z.iter().zip(&apart).any(|(z, &apart)| !apart && z.abs() > noise) {
+                break;
+            }
+            let clear: Vec<bool> = (0..d.n).map(|i| apart[i] && sign * z[i] > 10.0 * noise * reach[i]).collect();
+            if clear == apart {
+                return Ok(Copy::Separates(z.iter().zip(&apart).map(|(z, &apart)| if apart { sign * z } else { 0.0 }).collect()));
+            }
+            apart = clear;
+        }
+    }
+    Ok(Copy::Open)
+}
+
+/// The result of [`net_of_others`].
+struct Net {
+    left: Vec<f64>,
+    /// How far an error of 1 on each of the rows with weight 1 may move `left` on the other rows. It is large where these
+    /// have values that are much larger than all values with weight 1. It is found with random columns, and 1 without.
+    reach: Vec<f64>,
+}
+
+/// What is left of the last of the columns `with` net of the others and the fixed effects, in a regression in which the
+/// rows `light` have the weight [`COPY_ZEROS`] and all others 1: separation has nothing to do with the user's weights.
+/// `None` when the solver does not get there. Leaves its own weights in the absorber.
+#[allow(clippy::too_many_arguments)]
+fn net_of_others(
+    abs: &mut dyn Absorber,
+    d: &GlmData,
+    with: &[usize],
+    light: &dyn Fn(usize) -> bool,
+    probes: usize,
+    inner_maxiter: usize,
+    partial_out: bool,
+    pool: &Pool,
+    ctx: &Ctx,
+) -> Result<Option<Net>, RfError> {
+    let last = with.len() - 1;
+    let r = with.len() + probes;
+    let w: Vec<f64> = (0..d.n).map(|i| if light(i) { COPY_ZEROS } else { 1.0 }).collect();
+    let mut rng = SplitMix64::new(64);
+    let mut block = par::take_f64_empty(d.n * r)?;
+    for (x, &w) in d.x.chunks_exact(d.k).zip(&w) {
+        block.extend(with.iter().map(|&j| x[j]));
+        let signs = rng.next_u64();
+        block.extend((0..probes).map(|p| if w < 1.0 { 0.0 } else { [-1.0, 1.0][(signs >> p & 1) as usize] }));
+    }
+    let others: Vec<usize> = (0..last).collect();
+    if partial_out {
+        abs.set_weights(Some(&w), pool, ctx)?;
+    }
+    let opts = SolveOpts { tol: 1e-10, maxiter: inner_maxiter, want_coefs: false };
+    // The second time on what the first has left, as that is so little.
+    for _ in 0..2 {
+        if partial_out && unless_stuck(abs.residualize(&mut block, r, &opts, None, pool, ctx))?.is_none() {
+            return Ok(None);
+        }
+        for j in last..r {
+            let b = wls::qr_coefs(&block, r, j, &others, Some(&w), pool);
+            for row in block.chunks_exact_mut(r) {
+                row[j] -= b.iter().zip(&*row).map(|(b, x)| b * x).sum::<f64>();
+            }
+        }
+    }
+    let reach = block.chunks_exact(r).map(|row| row[last + 1..].iter().fold(1.0f64, |s, p| s.max(p.abs()))).collect();
+    Ok(Some(Net { left: block.iter().skip(last).step_by(r).copied().collect(), reach }))
+}
+
+/// Rounding of a regressor, relative to its largest value: a difference this small is none.
+const VALUE_NOISE: f64 = 1e-14;
+
+/// A certificate of separation that rests on one regressor, alone or with the levels of one fixed effect: all
+/// rows with y > 0 have the same value of it, in each level, and no row with y = 0 has a smaller one (or none a
+/// larger one). It compares the values themselves, so it also sees separated rows whose values differ by so
+/// little from that one that their means would hardly fall during the fit. `codes`: the levels, by the index
+/// in `order` of each row; without fixed effects `None`, where that value must be 0 unless there is a `constant`.
+pub(crate) fn by_one_regressor(d: &GlmData, codes: &[Option<(&[u32], usize)>], order: &[u32], constant: bool) -> Option<Vec<f64>> {
+    let (n, k) = (d.n, d.k);
+    for j in 0..k {
+        let x = |i: usize| d.x[i * k + j];
+        'levels: for levels in codes {
+            let level = |i: usize| levels.map_or(0, |(codes, _)| codes[order[i] as usize] as usize);
+            // One plus the first row with y > 0 of each level.
+            let mut first = vec![0usize; levels.map_or(1, |(_, g)| g)];
+            for i in (0..n).filter(|&i| d.y[i] > 0.0) {
+                let f = &mut first[level(i)];
+                if *f == 0 {
+                    *f = i + 1;
+                }
+                if x(i) != x(*f - 1) || !constant && x(i) != 0.0 {
+                    continue 'levels;
+                }
+            }
+            let apart = |i: usize| match first[level(i)] {
+                f if f > 0 && d.y[i] == 0.0 => x(i) - x(f - 1),
+                _ => 0.0,
+            };
+            let (mut above, mut below, mut size) = (false, false, 0.0f64);
+            for i in 0..n {
+                let a = apart(i);
+                (above, below, size) = (above || a > 0.0, below || a < 0.0, size.max(x(i).abs()));
+                if above && below {
+                    continue 'levels;
+                }
+            }
+            let z: Vec<f64> = (0..n).map(|i| apart(i).abs()).map(|a| if a > VALUE_NOISE * size { a } else { 0.0 }).collect();
+            if z.iter().any(|&z| z > 0.0) {
+                return Some(z);
+            }
+        }
+    }
+    None
+}
+
+/// The same for the slopes `values` of the fixed effect `t`, of which each level has its own: the rows with y = 0 of
+/// the levels whose rows with y > 0 all have one value (0 if the term has no intercept) that is the least or the
+/// largest of the level.
+pub(crate) fn by_slope(d: &GlmData, t: &Term, values: &[f64], order: &[u32]) -> Option<Vec<f64>> {
+    #[derive(Clone)]
+    struct Level {
+        /// The value where y > 0, if there is one.
+        held: Option<f64>,
+        open: bool,
+        above: bool,
+        below: bool,
+    }
+    let held = (!t.intercept).then_some(0.0);
+    let mut levels = vec![Level { held, open: true, above: false, below: false }; t.g];
+    let at = |i: usize| (t.codes[order[i] as usize] as usize, values[order[i] as usize]);
+    for i in (0..d.n).filter(|&i| d.y[i] > 0.0) {
+        let (g, x) = at(i);
+        let l = &mut levels[g];
+        l.open &= *l.held.get_or_insert(x) == x;
+    }
+    for i in (0..d.n).filter(|&i| d.y[i] == 0.0) {
+        let (g, x) = at(i);
+        let l = &mut levels[g];
+        if let Some(held) = l.held {
+            (l.above, l.below) = (l.above || x > held, l.below || x < held);
+        }
+    }
+    // Over all levels, as what is 0 may have come out as 1e-17 in one of them.
+    let size = (0..d.n).fold(0.0f64, |s, i| s.max(at(i).1.abs()));
+    let apart = |i: usize| {
+        let (g, x) = at(i);
+        let l = &levels[g];
+        let a = l.held.map_or(0.0, |held| (x - held).abs());
+        if d.y[i] == 0.0 && l.open && l.above != l.below && a > VALUE_NOISE * size { a } else { 0.0 }
+    };
+    let z: Vec<f64> = (0..d.n).map(apart).collect();
+    z.iter().any(|&z| z > 0.0).then_some(z)
+}
+
+/// For a logit: the rows that slopes without an intercept, `values` of the term `t`, predict perfectly by themselves.
+/// In their level, all rows with a value other than 0 have the same outcome, and their values have the same sign.
+pub(crate) fn by_lone_slope(d: &GlmData, t: &Term, values: &[f64], order: &[u32]) -> Option<Vec<f64>> {
+    let at = |i: usize| (t.codes[order[i] as usize] as usize, values[order[i] as usize]);
+    let size = (0..d.n).fold(0.0f64, |s, i| s.max(at(i).1.abs()));
+    let apart = |x: f64| x.abs() > VALUE_NOISE * size;
+    // Per level the outcomes (0, 1) and the signs (+, -) of these rows.
+    let mut seen = vec![[[false; 2]; 2]; t.g];
+    for i in 0..d.n {
+        let (g, x) = at(i);
+        if apart(x) {
+            seen[g][0][usize::from(d.y[i] > 0.0)] = true;
+            seen[g][1][usize::from(x < 0.0)] = true;
+        }
+    }
+    let one = |[a, b]: [bool; 2]| a != b;
+    let z: Vec<f64> = (0..d.n)
+        .map(|i| {
+            let (g, x) = at(i);
+            if apart(x) && one(seen[g][0]) && one(seen[g][1]) { x.abs() } else { 0.0 }
+        })
+        .collect();
+    z.iter().any(|&z| z > 0.0).then_some(z)
 }
 
 /// Outcome of [`rule_out`].
@@ -3482,9 +3726,10 @@ mod tests {
             x,
             cols: d.cols.clone(),
             sd_x: d.sd_x.clone(),
+            center: d.center.clone(),
             off: None,
             tw: None,
-            pre_const_lny: None,
+            pre_const_lny: None, raw: None,
         }
     }
 
@@ -3515,7 +3760,7 @@ mod tests {
             }
         }
         let cand = y.iter().map(|&y| if y == 0.0 { 0.1 + below(1000) as f64 / 500.0 } else { 0.0 }).collect();
-        let d = GlmData { family: crate::api::Family::Poisson, n, y, k, x, cols: (0..k).collect(), sd_x: vec![1.0; k], off: None, tw: None, pre_const_lny: None };
+        let d = GlmData { family: crate::api::Family::Poisson, n, y, k, x, cols: (0..k).collect(), sd_x: vec![1.0; k], center: vec![0.0; k], off: None, tw: None, pre_const_lny: None, raw: None };
         (terms, d, cand)
     }
 
@@ -3535,8 +3780,8 @@ mod tests {
                 let hold = EPS1.powf(-0.5).ceil();
                 let mut by = |small: usize| certify_holding(&mut fe, &d, &cand, hold, small, 5000, true, pool, &ctx).unwrap().0;
                 match (by(usize::MAX), by(0)) {
-                    (Certified::Separated(a, _), Certified::Separated(b, z)) => {
-                        assert_eq!(a, b, "seed {seed}");
+                    (Certified::Separated(a), Certified::Separated(z)) => {
+                        assert_eq!(a.iter().map(|a| *a > 0.0).collect::<Vec<_>>(), z.iter().map(|z| *z > 0.0).collect::<Vec<_>>(), "seed {seed}");
                         assert!(z.iter().zip(&d.y).all(|(&z, &y)| z >= 0.0 && (y == 0.0 || z == 0.0)));
                         separated += 1;
                     }
@@ -3593,7 +3838,7 @@ mod tests {
                     let cand: Vec<f64> = order.iter().map(|&i| cand[i as usize]).collect();
                     let want: Vec<bool> = order.iter().map(|&i| sep[i as usize]).collect();
                     match certify_candidates(&mut fe, &d, &cand, None, 5000, true, pool, &ctx).unwrap() {
-                        Certified::Separated(got, _) if one_sided => assert_eq!(got, want, "seed {seed}"),
+                        Certified::Separated(z) if one_sided => assert_eq!(z.iter().map(|z| *z > 0.0).collect::<Vec<_>>(), want, "seed {seed}"),
                         Certified::Nothing if !one_sided => {}
                         other => panic!("seed {seed}: {}", name(&other)),
                     }
@@ -3601,6 +3846,49 @@ mod tests {
                 .unwrap();
             }
         }
+    }
+
+    /// The value where y > 0 may be any, one per level with fixed effects, but 0 without a constant; a
+    /// difference by rounding is none; and a single row on the other side is enough for a maximum.
+    #[test]
+    fn one_regressor_separates_rows_whatever_their_values() {
+        // Four rows of each of three levels, the first two with y > 0.
+        let (n, codes) = (12, [0u32, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2]);
+        let y: Vec<f64> = (0..n).map(|i| if i % 4 < 2 { 1.0 } else { 0.0 }).collect();
+        let order: Vec<u32> = (0..n as u32).collect();
+        let noise: Vec<f64> = (0..n).map(|i| (i as f64 * 1.3).sin()).collect();
+        let check = |x: [f64; 12], fe: bool, constant: bool| {
+            let rows = x.iter().zip(&noise).flat_map(|(x, e)| [*e, *x]).collect();
+            let d = GlmData { y: y.clone(), x: rows, tw: None, off: None, n, k: 2, cols: vec![0, 1], sd_x: vec![1.0; 2], center: vec![0.0; 2], family: crate::api::Family::Poisson, pre_const_lny: None, raw: None };
+            let levels = if fe { Some((&codes[..], 3)) } else { None };
+            by_one_regressor(&d, &[levels], &order, constant).map(|z| (0..n).filter(|&i| z[i] > 0.0).collect::<Vec<_>>())
+        };
+        let zeros = [0.0, 0.0, 1e-10, 180.0, 0.0, 0.0, 0.0, 1e-3, 0.0, 0.0, 7.0, 0.0];
+        assert_eq!(check(zeros, false, false), Some(vec![2, 3, 7, 10]));
+        assert_eq!(check(zeros, true, true), Some(vec![2, 3, 7, 10]));
+        assert_eq!(check(zeros.map(|x| -x), false, false), Some(vec![2, 3, 7, 10]));
+        let fives = zeros.map(|x| 5.0 - x);
+        assert_eq!(check(fives, false, true), Some(vec![2, 3, 7, 10]));
+        assert_eq!(check(fives, false, false), None);
+        // A value of its own in each level. Next to 1e6, 1e-10 is rounding.
+        for (large, want) in [(1e3, vec![2, 3, 7, 10]), (1e6, vec![3, 7, 10])] {
+            let mut by_level = zeros;
+            (0..n).for_each(|i| by_level[i] += [0.3, -2.0, large][codes[i] as usize]);
+            assert_eq!(check(by_level, true, true), Some(want));
+            assert_eq!(check(by_level, false, true), None);
+        }
+        // Both sides, and different values where y > 0.
+        let (mut both, mut varies) = (zeros, zeros);
+        (both[6], varies[5]) = (-1e-9, 1e-9);
+        assert_eq!(check(both, true, true), None);
+        assert_eq!(check(varies, true, true), None);
+        // Only rounding: 0.1 + 0.2 for 0.3.
+        let mut rounded = [0.3; 12];
+        rounded[6] = 0.1 + 0.2;
+        assert!(rounded[6] > 0.3);
+        assert_eq!(check(rounded, false, true), None);
+        rounded[10] = 0.4;
+        assert_eq!(check(rounded, false, true), Some(vec![10]));
     }
 
     #[test]
@@ -3650,7 +3938,7 @@ mod tests {
                 }
             }
             let terms = vec![mk_term(f1, g1), mk_term(f2, ks), mk_term(f3, nl)];
-            let d = GlmData { y, x, tw: None, off: None, n, k, cols: (0..k).collect(), sd_x: vec![1.0; k], family: Family::Poisson, pre_const_lny: None };
+            let d = GlmData { y, x, tw: None, off: None, n, k, cols: (0..k).collect(), sd_x: vec![1.0; k], center: vec![0.0; k], family: Family::Poisson, pre_const_lny: None, raw: None };
             for threads in [1usize, 4usize] {
                 crate::par::with_pool(threads, |pool| {
                     let ctx = Ctx::quiet(threads);
@@ -3701,8 +3989,9 @@ mod tests {
                 k,
                 cols: (0..k).collect(),
                 sd_x: vec![1.0; k],
+                center: vec![0.0; k],
                 family: Family::Poisson,
-                pre_const_lny: None,
+                pre_const_lny: None, raw: None,
             };
             crate::par::with_pool(1, |pool| {
                 let ctx = Ctx::quiet(1);
@@ -3791,8 +4080,9 @@ mod tests {
                 k,
                 cols: vec![0],
                 sd_x: vec![1.0],
+                center: vec![0.0],
                 family: Family::Poisson,
-                pre_const_lny: None,
+                pre_const_lny: None, raw: None,
             };
             for threads in [1usize, 4usize] {
                 crate::par::with_pool(threads, |pool| {

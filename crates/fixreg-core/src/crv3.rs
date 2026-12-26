@@ -36,15 +36,16 @@ use std::time::Duration;
 
 use rayon::prelude::*;
 
-use crate::absorber::SolveOpts;
+use crate::absorber::{Absorber, SolveOpts};
 use crate::api::{Ctx, Separation};
 use crate::error::RfError;
+use crate::explained;
 use crate::fit::{self, CoefSource, FactorCol, FeTerm, FitInput, FitOutput, FitSpec, Flavor, FixefRm, Model, VcovKind};
 use crate::gather::{self, Col};
 use crate::leverage::FeCols;
 use crate::par::{self, Pool};
 use crate::session::Term;
-use crate::vcov::chol_collin;
+use crate::vcov::{self, chol_collin};
 
 /// `Linear` = OLS, or 2SLS when `endog` is not empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,6 +296,9 @@ pub(crate) struct Lay {
     pub nx: usize,
     pub ne: usize,
     pub nl: usize,
+    /// From the coefficients on the columns that [`Lay::untangle`] leaves to those on the regressors
+    /// (order: intercept, x, endog).
+    pub back: Option<Vec<f64>>,
 }
 
 impl Lay {
@@ -317,6 +321,54 @@ impl Lay {
         let mut u = vec![0.0; self.r];
         u[c] = 1.0;
         u
+    }
+
+    /// If regressors or instruments are nearly collinear, makes each its residual on the ones before it: the
+    /// cross products of the columns as they are have lost the digits that tell them apart. Units and spans
+    /// stay, and so do the pivots of [`Lay::solve`], which leads back to the regressors.
+    pub(crate) fn untangle(&mut self, rows: &mut [f64], w: Option<&[f64]>, tol: f64, pool: &Pool) {
+        let r = self.r;
+        let g = crate::stats::gram(rows, r, w, pool).0;
+        let exog: Vec<usize> = (0..self.nd).map(|j| self.dummy(j)).chain(self.icpt.then(|| self.one())).chain((0..self.nx).map(|j| self.x(j))).collect();
+        let with = |last: Vec<usize>| -> Vec<usize> { exog.iter().copied().chain(last).collect() };
+        let sets = [with((0..self.ne).map(|j| self.endog(j)).collect()), with((0..self.nl).map(|j| self.inst(j)).collect())];
+        let mut ill = false;
+        let bases = sets.map(|cols| {
+            let k = cols.len();
+            let own = crate::ols::sub_block(&g, r, &cols);
+            let (dropped, inv) = chol_collin(&own, k, tol);
+            let kept: Vec<usize> = (0..k).filter(|&j| !dropped[j]).collect();
+            ill |= kept.iter().enumerate().any(|(a, &j)| own[j * (k + 1)] * inv[a * (kept.len() + 1)] > vcov::INFLATED);
+            (cols, own, dropped)
+        });
+        if !ill {
+            return;
+        }
+        let bases = bases.map(|(cols, own, dropped)| {
+            let fill = |i: usize, a: &mut [f64]| {
+                a.iter_mut().zip(&cols).for_each(|(a, &j)| *a = rows[i * r + j]);
+                w.map_or(1.0, |w| w[i])
+            };
+            let basis = vcov::Basis::new(&own, cols.len(), &dropped, rows.len() / r, fill, pool);
+            basis.map(|b| (cols, b))
+        });
+        let [Some((x_cols, x)), Some((z_cols, z))] = bases else { return };
+        // Each regressor keeps the coefficient 1 on itself.
+        let unit = |b: &vcov::Basis, j: usize| b.matrices().1[j * (b.matrices().1.len().isqrt() + 1)];
+        pool.install(|| {
+            rows.par_chunks_mut(par::CHUNK * r).for_each(|rows| {
+                for row in rows.chunks_exact_mut(r) {
+                    let raw = row.to_vec();
+                    for (cols, basis) in [(&x_cols, &x), (&z_cols, &z)] {
+                        let mut a: Vec<f64> = cols.iter().map(|&j| raw[j]).collect();
+                        basis.turn(&mut a);
+                        cols.iter().zip(&a).enumerate().for_each(|(p, (&j, v))| row[j] = v * unit(basis, p));
+                    }
+                }
+            });
+        });
+        let (k, nd, t) = (x_cols.len(), self.nd, x.matrices().0);
+        self.back = Some((nd..k).flat_map(|a| (nd..k).map(move |b| (a, b))).map(|(a, b)| t[a * k + b] * unit(&x, b)).collect());
     }
 
     /// Coefficients (fixest order: intercept, endog, x; the caller maps them) of the linear
@@ -371,7 +423,22 @@ impl Lay {
         let m = kept.len();
         let y = self.unit(0);
         let xty: Vec<f64> = kept.iter().map(|&a| cross(&d[a], &y)).collect();
-        Ok(kept.iter().enumerate().filter_map(|(ai, &a)| design[a].0.map(|s| (s, (0..m).map(|b| inv[ai * m + b] * xty[b]).sum()))).collect())
+        let mut coef: Vec<(CoefSource, f64)> =
+            kept.iter().enumerate().filter_map(|(ai, &a)| design[a].0.map(|s| (s, (0..m).map(|b| inv[ai * m + b] * xty[b]).sum()))).collect();
+        if let Some(t) = &self.back {
+            let place = |s: CoefSource| match s {
+                CoefSource::X(j) => usize::from(self.icpt) + j,
+                CoefSource::Endog(j) => usize::from(self.icpt) + self.nx + j,
+                _ => 0,
+            };
+            let q = coef.len();
+            let mut turned = vec![0.0; q];
+            coef.iter().for_each(|&(s, c)| turned[place(s)] = c);
+            for (s, b) in &mut coef {
+                *b = t[place(*s) * q..(place(*s) + 1) * q].iter().zip(&turned).map(|(t, c)| t * c).sum();
+            }
+        }
+        Ok(coef)
     }
 }
 
@@ -408,16 +475,26 @@ pub(crate) fn fe_terms_of(fe: &[FeCols]) -> Vec<Term> {
         .collect()
 }
 
+/// Residualizes the row block (n x r) of a linear problem on the fixed effects that stay as they are.
+pub(crate) fn residualize(a: &mut dyn Absorber, rows: &mut [f64], r: usize, tol: f64, maxiter: usize, pool: &Pool, ctx: &Ctx) -> Result<(), RfError> {
+    let opts = SolveOpts { tol, maxiter, want_coefs: false };
+    let raw = explained::squares(rows, r, pool);
+    a.residualize(rows, r, &opts, None, pool, ctx)?;
+    let left = explained::squares(rows, r, pool);
+    explained::settle(a, rows, r, &raw, &left, &opts, None, pool, ctx).map(|_| ())
+}
+
 fn closed_form(p: &JkProblem, pn: &PartialNest, cluster: &[u32], g_count: usize, ctx: &Ctx, pool: &Pool) -> Result<Vec<f64>, RfError> {
     let n = p.n;
     let nd = pn.dummies.len();
-    let lay = Lay {
+    let mut lay = Lay {
         r: 1 + usize::from(p.intercept) + nd + p.x.len() + p.endog.len() + p.inst.len(),
         icpt: p.intercept,
         nd,
         nx: p.x.len(),
         ne: p.endog.len(),
         nl: p.inst.len(),
+        back: None,
     };
     let r = lay.r;
     let k = n_coef(p);
@@ -436,14 +513,14 @@ fn closed_form(p: &JkProblem, pn: &PartialNest, cluster: &[u32], g_count: usize,
     };
     let mut rows = gather::gather_input(&order, None, &cols, pool)?;
     if let Some(a) = absorber.as_mut() {
-        let opts = SolveOpts { tol: p.fixef_tol, maxiter: p.fixef_maxiter, want_coefs: false };
-        a.residualize(&mut rows, r, &opts, None, pool, ctx)?;
+        residualize(a.as_mut(), &mut rows, r, p.fixef_tol, p.fixef_maxiter, pool, ctx)?;
     }
     ctx.check()?;
     let w: Option<&[f64]> = match &absorber {
         Some(a) => a.weights(),
         None => p.weights,
     };
+    lay.untangle(&mut rows, w, p.collin_tol, pool);
     let cl_rows: Vec<u32> = pool.install(|| order.par_iter().map(|&i| cluster[i as usize]).collect());
     let (full, _) = crate::stats::gram(&rows, r, w, pool);
     let (off, ids) = crate::structure::scatter_by_code(&cl_rows, g_count, pool)?;

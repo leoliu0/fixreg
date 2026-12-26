@@ -6,7 +6,7 @@
 
 use rayon::prelude::*;
 
-use super::design::{self, Reg, regress, residual_pass, unit};
+use super::design::{self, Block, Reg, regress, residual_pass, unit};
 use super::extra::{self, JkData, VcovInputs, fe_leverage, jk_model};
 use super::input::Sample;
 use super::fixef::{self, FeLevels};
@@ -17,6 +17,7 @@ use crate::absorber::SolveOpts;
 use crate::api::Ctx;
 use crate::bootstrap::BootstrapOptions;
 use crate::error::RfError;
+use crate::explained;
 use crate::gather::Col;
 use crate::par::{self, CHUNK, Pool};
 use crate::leverage::FeCols;
@@ -153,7 +154,9 @@ fn quad_form(c: &[f64], a: &[f64]) -> f64 {
 
 /// fixest `.wald` on the coefficients `idx` of a model with variance `v` (k x k): stat = c'V^-1 c / q
 /// with V^-1 by `cpp_cholesky` (tolerance 1e-10; dropped coefficients are left out), p from
-/// F(df1, df2). Pyfixest: c'*pinv(V)*c / q with p from chi^2 (q) on c'*pinv(V)*c.
+/// F(df1, df2). Pyfixest: c'*pinv(V)*c / q with p from chi^2 (q) on c'*pinv(V)*c. Both have cutoffs that
+/// depend on the units of the variables (fixest's statistic is 1e6 if all variances are below 1e-10); here
+/// they are for variances of 1.
 fn first_stage_wald(flavor: Flavor, coef: &[f64], v: &[f64], idx: &[usize], df1: f64, df2: f64) -> TestStat {
     let k = coef.len();
     if idx.is_empty() {
@@ -163,8 +166,10 @@ fn first_stage_wald(flavor: Flavor, coef: &[f64], v: &[f64], idx: &[usize], df1:
     let q = idx.len();
     match flavor {
         Flavor::Fixest => {
-            let (excl, inv) = crate::vcov::chol_collin(&sub, q, 1e-10);
-            let c: Vec<f64> = idx.iter().zip(&excl).filter(|(_, e)| !**e).map(|(&a, _)| coef[a]).collect();
+            let units: Vec<f64> = (0..q).map(|i| if sub[i * q + i] > 0.0 { sub[i * q + i].sqrt() } else { 1.0 }).collect();
+            let scaled: Vec<f64> = (0..q * q).map(|p| sub[p] / (units[p / q] * units[p % q])).collect();
+            let (excl, inv) = crate::vcov::chol_collin(&scaled, q, 1e-10);
+            let c: Vec<f64> = (0..q).filter(|&i| !excl[i]).map(|i| coef[idx[i]] / units[i]).collect();
             if c.is_empty() {
                 return TestStat { stat: 1e6, p: dist::pf_upper(1e6, df1, df2), df1, df2 };
             }
@@ -228,21 +233,29 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, coef_only
     let (sumw, _, ssr_null) = if lean { (f64::NAN, f64::NAN, f64::NAN) } else { y_stats(input.y, session.kept_index(), session.weights(), pool) };
     ctx.check()?;
     let want_coefs = (spec.keep_fixef || spec.keep_state) && has_fe;
-    let (fe_iterations, coefs) = if has_fe {
-        let opts = SolveOpts { tol: spec.fixef_tol, maxiter: spec.fixef_maxiter, want_coefs };
+    let opts = SolveOpts { tol: spec.fixef_tol, maxiter: spec.fixef_maxiter, want_coefs };
+    let raw = if has_fe { explained::squares(&rows, r, pool) } else { Vec::new() };
+    let (fe_iterations, mut coefs) = if has_fe {
         let info = session.absorber_mut().residualize(&mut rows, r, &opts, None, pool, ctx)?;
         (info.iterations, info.coefs)
     } else {
         (0, None)
     };
     let mut t = std::time::Instant::now();
+    let (mut g, left) = stats::gram(&rows, r, session.absorber().weights(), pool);
+    let mut y_explained = has_fe && left[0] == 0.0;
+    if has_fe {
+        if let Some(gone) = explained::settle(session.absorber_mut(), &mut rows, r, &raw, &left, &opts, coefs.as_mut(), pool, ctx)? {
+            y_explained |= gone.contains(&0);
+            g = stats::gram(&rows, r, session.absorber().weights(), pool).0;
+        }
+    }
     let w_rows = session.absorber().weights();
-    let (g, _) = stats::gram(&rows, r, w_rows, pool);
     // pyfixest drops collinear columns before applying the weights: unweighted Gram.
     let g_u = (spec.flavor == Flavor::Pyfixest && w_rows.is_some()).then(|| stats::gram(&rows, r, None, pool).0);
-    let gc = g_u.as_deref();
+    let block = Block { rows: &rows, r, w: w_rows, g: &g, g_collin: g_u.as_deref(), pool };
     crate::solve::log_phase(ctx, &mut t, "fit: gram");
-    let tol = spec.collin_tol;
+    let tol = spec.collin_tol.max(f64::MIN_POSITIVE);
     let y = unit(r, 0);
 
     // Exogenous regressors in fixest order (intercept first).
@@ -274,8 +287,8 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, coef_only
         z_design.extend((0..input.x.len()).map(|j| unit(r, lay.x(j))));
         for j in 0..lay.m {
             let target = unit(r, lay.endog(j));
-            let reg = regress(&g, gc, r, &target, &z_design, tol)?;
-            let no_inst = regress(&g, gc, r, &target, &exog_design, tol)?;
+            let reg = regress(&block, &target, &z_design, tol, false)?;
+            let no_inst = regress(&block, &target, &exog_design, tol, false)?;
             firsts.push(First { reg, no_inst });
         }
         if intercept {
@@ -291,7 +304,9 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, coef_only
         second = exog;
     }
     let design2: Vec<Vec<f64>> = second.iter().map(|x| x.design.clone()).collect();
-    let reg2 = regress(&g, gc, r, &y, &design2, tol)?;
+    // The fitted values of an ill-conditioned first stage are differences of large terms in the Gram matrix.
+    let careful = firsts.iter().any(|f| block.inflated(&z_design, &f.reg));
+    let reg2 = regress(&block, &y, &design2, tol, careful)?;
     if !design2.is_empty() && reg2.kept.is_empty() {
         return Err(RfError::InvalidInput("all the regressors are collinear (with the fixed effects)".into()));
     }
@@ -339,11 +354,11 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, coef_only
         aux.extend(firsts.iter().map(|f| f.reg.resid.clone()));
         aux.extend(firsts.iter().map(|f| f.no_inst.resid.clone()));
         let wh_design: Vec<Vec<f64>> = (0..lay.m).map(|j| unit(r, lay.endog(j))).chain(design2.iter().cloned()).collect();
-        let wh = regress(&g, gc, r, &y, &wh_design, tol)?;
+        let wh = regress(&block, &y, &wh_design, tol, careful)?;
         aux.push(wh.resid.clone());
         wh_reg = Some(wh);
         if lay.l > lay.m {
-            let s = regress(&g, gc, r, &e, &z_design, tol)?;
+            let s = regress(&block, &e, &z_design, tol, careful)?;
             aux.push(s.resid.clone());
             sargan_reg = Some(s);
         }
@@ -410,6 +425,7 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, coef_only
         normal: false,
         rows: &rows,
         r,
+        gram: Some(&g),
         design: &design_out,
         resid: &e,
         w: w_rows,
@@ -480,6 +496,9 @@ pub(crate) fn linear(input: &FitInput, spec: &FitSpec, sample: Sample, coef_only
     extra2.bootstrap = boot_fn.as_ref().map(|f| f as &BootstrapFn);
     let (vcov, mut notes) = vcov::compute(&model, spec.vcov, &spec.ssc, &fe_info, &cl_info, &extra2, &refs, pool)?;
     notes.extend(dropped.separation_note());
+    if y_explained {
+        notes.push("The fixed effects explain the dependent variable: what is left of it, and with it the coefficients, is of the size of rounding errors.".to_string());
+    }
     crate::solve::log_phase(ctx, &mut t, "fit: vcov");
 
     // IV statistics.

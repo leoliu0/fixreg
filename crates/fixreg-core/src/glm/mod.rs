@@ -50,13 +50,14 @@ use crate::leverage::FeCols;
 use crate::ols::stata_vce;
 use crate::dof;
 use crate::error::RfError;
+use crate::explained::Sizes;
 use crate::fe_recovery;
 use crate::ols::{self, STATUS_ABSORBED, STATUS_COLLINEAR, STATUS_OK, missing_if_nonfinite, sub_block};
 use crate::par::{self, CHUNK, Pool};
 use crate::sample::{self, SepRule, TermCodes};
 use crate::session::{DropReport, Session, Term};
 use crate::stats;
-use crate::vcov::{self, ClusterCodes, INVSYM_TOL};
+use crate::vcov::{self, COLLINEAR_TOL, ClusterCodes, INVSYM_TOL};
 
 use irls::{IrlsCfg, IrlsOut, fmt_e};
 use separation::unless_stuck;
@@ -74,16 +75,53 @@ pub(crate) struct GlmData {
     /// Original regressor index (0-based) of each column of `x`.
     pub cols: Vec<usize>,
     pub sd_x: Vec<f64>,
+    /// What was taken out of each column of `x`, on its scale: 0 but for columns very far from 0.
+    pub center: Vec<f64>,
     pub off: Option<Vec<f64>>,
     /// True (user) weights.
     pub tw: Option<Vec<f64>>,
     /// Optional precomputed `sum(y * ln(y))` over scaled `y` (invalidated if rows are dropped).
     pub pre_const_lny: Option<f64>,
+    /// The regressors before any was omitted and the fixed effects were taken out, while observations may still be
+    /// dropped. A smaller sample starts from these: a regressor that is collinear in the larger one, or that has its
+    /// large values in the observations dropped, may be neither there.
+    pub raw: Option<RawX>,
+}
+
+/// `x`, `k`, `cols`, `sd_x` and `center` of [`GlmData`] as they were.
+pub(crate) struct RawX {
+    x: Vec<f64>,
+    k: usize,
+    cols: Vec<usize>,
+    sd_x: Vec<f64>,
+    center: Vec<f64>,
+}
+
+impl GlmData {
+    /// Keeps the regressors as they are for the samples left after a drop ([`GlmData::raw`]), unless some are kept.
+    fn keep_raw(&mut self, pool: &Pool) -> Result<(), RfError> {
+        if self.raw.is_none() {
+            let mut x = par::alloc_uninit(self.x.len())?;
+            par::par_copy_uninit(&mut x, &self.x, pool);
+            // SAFETY: all of it has just been written.
+            let x = unsafe { par::assume_init(x) };
+            self.raw = Some(RawX { x, k: self.k, cols: self.cols.clone(), sd_x: self.sd_x.clone(), center: self.center.clone() });
+        }
+        Ok(())
+    }
+
+    /// Whether something was taken out of a column ([`GlmData::center`]).
+    fn is_centered(&self) -> bool {
+        self.center.iter().any(|c| *c != 0.0)
+    }
 }
 
 /// Fewest iterations allowed to a fit that only serves the separation check: it goes on until its
 /// steps vanish ([`separation::LAST_STEP`]), which the caller's limit may not have in mind.
 const SEP_MAXITER: usize = 200;
+
+/// Linear predictor of a logit beyond which an outcome is next to certain.
+const CERTAIN: f64 = 15.0;
 
 /// Fits the model from `mu` (or `eta`, see [`IrlsCfg::from_eta`]): with the coupled Newton solver if
 /// `newton` is set, and with IRLS if it is not or Newton gives up, which clears it for good.
@@ -124,6 +162,9 @@ struct Checked {
     /// Iterations that it took to get there.
     iter: usize,
     subiter: usize,
+    /// Regressors to refit without, as they are combinations of the others at the final weights
+    /// ([`check::CoefGap::collinear`]). Nothing is checked if there is one.
+    collinear: Vec<bool>,
 }
 
 /// Outcome of [`Session::glm_separate`].
@@ -141,6 +182,8 @@ struct SepRounds {
     origin: Option<Vec<f64>>,
     /// What [`separation::Certified::Doubtful`] left for the final fit to decide.
     near: Vec<Vec<f64>>,
+    /// A regressor to omit has stayed, as separation may depend on it. It goes once the check has ended.
+    spared: bool,
 }
 
 /// Engine extra outputs returned alongside `EstResult` by [`Session::glm_for_engine`].
@@ -245,8 +288,27 @@ fn keep_columns(d: &mut GlmData, keep: &[usize], pool: &Pool) -> Result<(), RfEr
     par::recycle_f64(old_x);
     d.cols = keep.iter().map(|&j| d.cols[j]).collect();
     d.sd_x = keep.iter().map(|&j| d.sd_x[j]).collect();
+    d.center = keep.iter().map(|&j| d.center[j]).collect();
     d.k = kk;
     Ok(())
+}
+
+/// Takes the means out of the columns `cols` of the regressors of `d` and standardizes them once more: the
+/// weights change in every iteration, and with them what the mean leaves behind for want of digits. For models
+/// with a constant.
+fn center_columns(d: &mut GlmData, cols: &[usize], pool: &Pool) {
+    let (n, k) = (d.n, d.k);
+    for &j in cols {
+        let first = d.x[j];
+        let sum = |f: &(dyn Fn(f64) -> f64 + Sync)| par::sum_chunks(pool, n, CHUNK, 1, |range, acc| range.for_each(|i| acc[0] += f(d.x[i * k + j])))[0];
+        let mean = first + sum(&|x| x - first) / n as f64;
+        let sd = (sum(&|x| (x - mean) * (x - mean)) / (n as f64 - 1.0)).sqrt();
+        if sd > 0.0 {
+            d.x.iter_mut().skip(j).step_by(k).for_each(|x| *x = (*x - mean) / sd);
+            d.sd_x[j] *= sd;
+            d.center[j] = (d.center[j] + mean) / sd;
+        }
+    }
 }
 
 fn plural(n: usize) -> &'static str {
@@ -262,9 +324,10 @@ pub(crate) fn map_exact(terms: &[Term]) -> bool {
     terms.len() <= 1 || terms.iter().enumerate().any(|(a, ta)| terms.iter().enumerate().all(|(b, tb)| a == b || spans(ta, tb)))
 }
 
-/// Codes in row order and number of levels, per term.
+/// Codes in row order and number of levels, per term with an intercept. All rows of a level of the others can have
+/// vanished, so that none of them shows it for the rest.
 fn level_codes(terms: &[Term], order: &[u32]) -> Vec<(Vec<u32>, usize)> {
-    terms.iter().map(|t| (order.iter().map(|&i| t.codes[i as usize]).collect(), t.g)).collect()
+    terms.iter().filter(|t| t.intercept).map(|t| (order.iter().map(|&i| t.codes[i as usize]).collect(), t.g)).collect()
 }
 
 /// The columns of term `b` lie in the span of those of term `a`: every level of `a` lies within
@@ -565,7 +628,34 @@ impl Session {
         Ok((res, extra))
     }
 
-    /// ppmlhdfe `remove_collinears` on the current sample, with the true weights.
+    /// [`Session::glm_collinear`] in a sample to be checked for separation: a regressor that differs from the others
+    /// in separated observations only is omitted once these are gone. `extra` as in [`Session::glm_drop`].
+    #[allow(clippy::too_many_arguments)]
+    fn glm_omit(
+        &mut self,
+        d: &mut GlmData,
+        status: &mut [u8],
+        rounds: &mut SepRounds,
+        extra: &mut [&mut Vec<f64>],
+        itol: f64,
+        inner_maxiter: usize,
+        partial_out: bool,
+        pool: &Pool,
+        ctx: &Ctx,
+    ) -> Result<(), RfError> {
+        d.keep_raw(pool)?;
+        while let Some(z) = self.glm_collinear(d, status, itol, inner_maxiter, partial_out, Some(&mut rounds.spared), pool, ctx)? {
+            let n_sep = z.iter().filter(|z| **z > 0.0).count();
+            ctx.log(&format!("{{txt}}(dropped {n_sep} observation{} separated by a small difference between regressors)", plural(n_sep)));
+            self.glm_drop_separated(d, &z, rounds, extra.iter_mut().map(|v| &mut **v).collect(), pool, ctx)?;
+        }
+        Ok(())
+    }
+
+    /// ppmlhdfe `remove_collinears` on the current sample, with the true weights. With `separate`, a certificate of
+    /// separation that would be lost with a regressor to omit ([`separation::by_copy`]) is returned instead, and a
+    /// regressor that may be part of a certificate stays, which `separate` then tells ([`SepRounds::spared`]).
+    #[allow(clippy::too_many_arguments)]
     fn glm_collinear(
         &mut self,
         d: &mut GlmData,
@@ -573,19 +663,23 @@ impl Session {
         itol: f64,
         inner_maxiter: usize,
         partial_out: bool,
+        separate: Option<&mut bool>,
         pool: &Pool,
         ctx: &Ctx,
-    ) -> Result<(), RfError> {
+    ) -> Result<Option<Vec<f64>>, RfError> {
         let k = d.k;
         if k == 0 {
-            return Ok(());
+            return Ok(None);
         }
+        // They may have been omitted in a larger sample.
+        d.cols.iter().for_each(|&c| status[c] = STATUS_OK);
+        let intercept = self.has_intercept();
         let (absorbed, gram) = if partial_out {
             self.absorber.set_weights(d.tw.as_deref(), pool, ctx)?;
             // Tolerance of the solve, and the share of a column's sum of squares that must be left
             // for it to settle the question.
             for (loose_tol, margin) in [(if k <= 4 { 5e-3 } else { 2e-3 }, 0.05), (1e-4, 2e-3)] {
-                if itol >= loose_tol {
+                if itol >= loose_tol || d.is_centered() {
                     break;
                 }
                 let loose = self.absorber.residualize_ols(
@@ -601,23 +695,32 @@ impl Session {
                 )?;
                 let sumsq = &loose.col_stats.as_ref().expect("col_stats").sumsq;
                 if certain_full_rank(&loose.ss_res, sumsq, &loose.gram, k, margin) {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
-            let res = self.absorber.residualize_ols(
-                &mut d.x,
-                k,
-                &SolveOpts { tol: itol, maxiter: inner_maxiter, want_coefs: false },
-                true,
-                None,
-                d.tw.as_deref(),
-                false,
-                pool,
-                ctx,
-            )?;
-            let sumsq = &res.col_stats.as_ref().expect("col_stats").sumsq;
-            let abs = ols::stage1_absorbed(&res.ss_res, sumsq, ols::collinear_tol(itol));
-            let mut gram = res.gram;
+            let ctol = ols::collinear_tol(itol);
+            let mut centered = false;
+            let (abs, mut gram) = loop {
+                let res = self.absorber.residualize_ols(
+                    &mut d.x,
+                    k,
+                    &SolveOpts { tol: itol, maxiter: inner_maxiter, want_coefs: false },
+                    true,
+                    None,
+                    d.tw.as_deref(),
+                    false,
+                    pool,
+                    ctx,
+                )?;
+                let mut sizes = Sizes::of(res.col_stats.as_ref().expect("col_stats"), intercept);
+                sizes.raw.iter_mut().zip(&d.center).for_each(|(s, c)| *s += d.n as f64 * c * c);
+                let hidden: Vec<usize> = sizes.hidden(&res.ss_res, ctol).into_iter().filter(|&j| d.center[j] == 0.0).collect();
+                if hidden.is_empty() || centered {
+                    break (sizes.explained(&res.ss_res, ctol), res.gram);
+                }
+                center_columns(d, &hidden, pool);
+                centered = true;
+            };
             for (a, &is_abs) in abs.iter().enumerate() {
                 if is_abs {
                     for b in 0..k {
@@ -631,7 +734,53 @@ impl Session {
             (vec![false; k], stats::gram(&d.x, k, d.tw.as_deref(), pool).0)
         };
         let all: Vec<usize> = (0..k).collect();
-        let (dropped, _) = ols::stage2_collinear(&gram, k, &all, &vec![1.0; k]);
+        let (mut dropped, _) = ols::stage2_collinear(&gram, k, &all, &vec![1.0; k], COLLINEAR_TOL);
+        if let Some(spared) = separate {
+            *spared = false;
+            let mut kept: Vec<usize> = (0..k).filter(|&j| !dropped[j]).collect();
+            // A difference that is too large to omit a regressor may still be too small for the search in the fit, which
+            // gives the rows with y > 0 a large weight.
+            let mut left: Vec<usize> = kept.iter().copied().filter(|&j| !absorbed[j]).collect();
+            for j in left.clone().into_iter().rev() {
+                let at = left.iter().position(|&l| l == j).expect("not tested yet");
+                let (inv, _) = vcov::invsym(&ols::sub_block(&gram, k, &left), left.len(), INVSYM_TOL);
+                left.remove(at);
+                if inv[at * (left.len() + 2)] * gram[j * (k + 1)] < separation::COPY_VIF {
+                    continue;
+                }
+                let with: Vec<usize> = left.iter().copied().chain([j]).collect();
+                let copy = separation::by_copy(self.absorber.as_mut(), d, &with, inner_maxiter, partial_out, pool, ctx)?;
+                if partial_out {
+                    self.absorber.set_weights(d.tw.as_deref(), pool, ctx)?;
+                }
+                if let separation::Copy::Separates(z) = copy {
+                    return Ok(Some(z));
+                }
+            }
+            for j in 0..k {
+                if !dropped[j] || absorbed[j] {
+                    continue;
+                }
+                let with: Vec<usize> = kept.iter().copied().chain([j]).collect();
+                // Unless there is no difference but rounding.
+                if vcov::invsym(&ols::sub_block(&gram, k, &with), with.len(), INVSYM_TOL).1[kept.len()] {
+                    continue;
+                }
+                let copy = separation::by_copy(self.absorber.as_mut(), d, &with, inner_maxiter, partial_out, pool, ctx)?;
+                if partial_out {
+                    self.absorber.set_weights(d.tw.as_deref(), pool, ctx)?;
+                }
+                match copy {
+                    separation::Copy::Separates(z) => return Ok(Some(z)),
+                    separation::Copy::Apart => {}
+                    separation::Copy::Open => {
+                        dropped[j] = false;
+                        kept.push(j);
+                        *spared = true;
+                    }
+                }
+            }
+        }
         let keep: Vec<usize> = (0..k).filter(|&j| !absorbed[j] && !dropped[j]).collect();
         for j in 0..k {
             if absorbed[j] {
@@ -643,7 +792,7 @@ impl Session {
         if keep.len() < k {
             keep_columns(d, &keep, pool)?;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Rows (row order) that the `fe` rule separates once the `seed` rows are dropped: rows with
@@ -667,7 +816,8 @@ impl Session {
     }
 
     /// Poisson separation before the fit: the `fe` rule (when the session did not apply it at
-    /// prepare: [`Session::fe_rule_rows`]), then the attempt to prove that nothing else is
+    /// prepare: [`Session::fe_rule_rows`]), the rows that a regressor or a slope separates
+    /// ([`separation::by_one_regressor`], [`separation::by_slope`]), then the attempt to prove that nothing else is
     /// separated ([`separation::rule_out`]). Without that proof the question is left to the fit
     /// ([`SepRounds::undecided`]).
     #[allow(clippy::too_many_arguments)]
@@ -682,29 +832,67 @@ impl Session {
         pool: &Pool,
         ctx: &Ctx,
     ) -> Result<SepRounds, RfError> {
-        let mut out = SepRounds { tagged: Vec::new(), complete: true, iterations: 0, undecided: false, origin: None, near: Vec::new() };
+        let mut out = SepRounds { tagged: Vec::new(), complete: true, iterations: 0, undecided: false, origin: None, near: Vec::new(), spared: false };
+        if deferred_x_sumsq.is_none() {
+            self.glm_omit(d, status, &mut out, &mut [], itol, inner_maxiter, partial_out, pool, ctx)?;
+        }
         if !self.sep_fe {
             let fe = self.fe_rule_rows(&d.y, None, pool);
             let nfe = fe.iter().filter(|v| **v).count();
             if nfe > 0 {
                 ctx.log(&format!("{{txt}}({nfe} observation{} separated by a fixed effect: all-zero outcomes in a group)", plural(nfe)));
-                let mut origin: Vec<f64> = self.row_order().iter().map(|&k| f64::from(k)).collect();
-                out.tagged.extend((0..d.n).filter(|&i| fe[i]).map(|i| (origin[i] as u32, 1.0)));
-                self.glm_drop(d, &fe, &mut [&mut origin], pool, ctx)?;
-                out.origin = Some(origin);
-                self.glm_collinear(d, status, itol, inner_maxiter, partial_out, pool, ctx)?;
+                let z: Vec<f64> = fe.iter().map(|&s| f64::from(u8::from(s))).collect();
+                self.glm_drop_separated(d, &z, &mut out, vec![], pool, ctx)?;
+                self.glm_omit(d, status, &mut out, &mut [], itol, inner_maxiter, partial_out, pool, ctx)?;
                 deferred_x_sumsq = None;
             }
+        }
+        loop {
+            let levels: Vec<_> = self.terms.iter().filter(|t| t.intercept).map(|t| Some((&t.codes[..], t.g))).collect();
+            // Terms with slopes only leave out the constant.
+            let constant = partial_out && (self.terms.is_empty() || !levels.is_empty());
+            let levels = if levels.is_empty() { vec![None] } else { levels };
+            let order = self.row_order();
+            let (z, what) = if let Some(z) = separation::by_one_regressor(d, &levels, order, constant) {
+                (z, "a regressor")
+            } else if let Some(z) = self.terms.iter().flat_map(|t| t.slopes.iter().map(move |s| (t, s))).find_map(|(t, s)| separation::by_slope(d, t, s, order)) {
+                (z, "the slope of a fixed effect")
+            } else {
+                break;
+            };
+            let n_sep = z.iter().filter(|z| **z > 0.0).count();
+            ctx.log(&format!("{{txt}}(dropped {n_sep} observation{} separated by {what})", plural(n_sep)));
+            self.glm_drop_separated(d, &z, &mut out, vec![], pool, ctx)?;
+            self.glm_omit(d, status, &mut out, &mut [], itol, inner_maxiter, partial_out, pool, ctx)?;
+            deferred_x_sumsq = None;
         }
         match separation::rule_out(self.absorber.as_mut(), d, deferred_x_sumsq.as_deref(), pool, ctx)? {
             separation::RuledOut::Yes => out.iterations = 1,
             separation::RuledOut::Undecided => out.undecided = true,
             separation::RuledOut::NeedCollinear => {
-                self.glm_collinear(d, status, itol, inner_maxiter, partial_out, pool, ctx)?;
+                self.glm_omit(d, status, &mut out, &mut [], itol, inner_maxiter, partial_out, pool, ctx)?;
                 out.undecided = true;
             }
         }
         Ok(out)
+    }
+
+    /// The `fe` rule of a logit for slopes without intercepts ([`separation::by_lone_slope`]), which
+    /// [`sample::drop_by_terms`] leaves out: drops the observations and returns their number.
+    #[allow(clippy::too_many_arguments)]
+    fn glm_drop_by_lone_slopes(&mut self, d: &mut GlmData, status: &mut [u8], itol: f64, inner_maxiter: usize, partial_out: bool, pool: &Pool, ctx: &Ctx) -> Result<u64, RfError> {
+        let mut out = SepRounds { tagged: Vec::new(), complete: true, iterations: 0, undecided: false, origin: None, near: Vec::new(), spared: false };
+        loop {
+            let lone = self.terms.iter().filter(|t| !t.intercept).flat_map(|t| t.slopes.iter().map(move |s| (t, s)));
+            let order = self.row_order();
+            let Some(z) = { lone }.find_map(|(t, s)| separation::by_lone_slope(d, t, s, order)) else {
+                return Ok(out.tagged.len() as u64);
+            };
+            let n_sep = z.iter().filter(|z| **z > 0.0).count();
+            ctx.log(&format!("{{txt}}(dropped {n_sep} observation{} that the slope of a fixed effect predicts perfectly)", plural(n_sep)));
+            self.glm_drop_separated(d, &z, &mut out, vec![], pool, ctx)?;
+            self.glm_collinear(d, status, itol, inner_maxiter, partial_out, None, pool, ctx)?;
+        }
     }
 
     /// The coupled Newton solver ([`newton::solve_poisson`]) handles `k` regressors.
@@ -753,16 +941,13 @@ impl Session {
             verdict = verdict.then(self.glm_plain_verdict(d, cfg, pool, ctx)?);
         }
         match verdict {
-            separation::Certified::Separated(sep, z) => {
-                let n_sep = sep.iter().filter(|s| **s).count();
+            separation::Certified::Separated(z) => {
+                let n_sep = z.iter().filter(|z| **z > 0.0).count();
                 ctx.log(&format!("{{txt}}(dropped {n_sep} separated observation{} found in the fit)", plural(n_sep)));
-                let mut origin = rounds.origin.take().unwrap_or_else(|| self.row_order().iter().map(|&k| f64::from(k)).collect());
-                rounds.tagged.extend((0..d.n).filter(|&i| sep[i]).map(|i| (origin[i] as u32, z[i])));
-                self.glm_drop(d, &sep, &mut [mu, eta, &mut origin], pool, ctx)?;
-                rounds.origin = Some(origin);
-                let k = d.k;
-                self.glm_collinear(d, status, itol, cfg.inner_maxiter, cfg.partial_out, pool, ctx)?;
-                if d.k != k {
+                let before = (d.cols.clone(), d.sd_x.clone());
+                self.glm_drop_separated(d, &z, rounds, vec![mu, eta], pool, ctx)?;
+                self.glm_omit(d, status, rounds, &mut [mu, eta], itol, cfg.inner_maxiter, cfg.partial_out, pool, ctx)?;
+                if (&d.cols, &d.sd_x) != (&before.0, &before.1) {
                     beta = None;
                 }
                 cfg.exact = map_exact(&self.terms);
@@ -798,9 +983,10 @@ impl Session {
             x: d.x.clone(),
             cols: d.cols.clone(),
             sd_x: d.sd_x.clone(),
+            center: d.center.clone(),
             off: None,
             tw: None,
-            pre_const_lny: None,
+            pre_const_lny: None, raw: None,
         };
         // Not too tight: the separated rows vanish in the end.
         let tol = cfg.tol.max(1e-8);
@@ -920,6 +1106,7 @@ impl Session {
                 }
                 break last.is_some_and(|last| last.converged) && separation::at_rest(d, &mu, &rounds.near, ctx);
             }
+            newton.set(newton.get() && self.newton_fits(d.k));
             cfg.start_tol = out.tol_in;
             cfg.from_eta = true;
         };
@@ -984,6 +1171,16 @@ impl Session {
         }
     }
 
+    /// Drops the rows with a certificate `z` > 0 of separation ([`Session::glm_drop`]) and notes them in `rounds`.
+    fn glm_drop_separated(&mut self, d: &mut GlmData, z: &[f64], rounds: &mut SepRounds, extra: Vec<&mut Vec<f64>>, pool: &Pool, ctx: &Ctx) -> Result<(), RfError> {
+        let mut origin = rounds.origin.take().unwrap_or_else(|| self.row_order().iter().map(|&k| f64::from(k)).collect());
+        rounds.tagged.extend((0..d.n).filter(|&i| z[i] > 0.0).map(|i| (origin[i] as u32, z[i])));
+        let mut all: Vec<&mut Vec<f64>> = extra.into_iter().chain([&mut origin]).collect();
+        self.glm_drop(d, &z.iter().map(|z| *z > 0.0).collect::<Vec<_>>(), &mut all, pool, ctx)?;
+        rounds.origin = Some(origin);
+        Ok(())
+    }
+
     /// Drops the separated rows (row order) through [`Session::drop_obs`] and remaps `d` and the
     /// `extra` row vectors to the new row order.
     fn glm_drop(&mut self, d: &mut GlmData, sep: &[bool], extra: &mut [&mut Vec<f64>], pool: &Pool, ctx: &Ctx) -> Result<DropReport, RfError> {
@@ -1012,9 +1209,15 @@ impl Session {
         }
         let map: Vec<usize> = self.row_order().iter().map(|&kk| inv[pos[kk as usize]]).collect();
         let pick = |v: &[f64]| -> Vec<f64> { map.iter().map(|&m| v[m]).collect() };
-        let k = d.k;
         d.y = pick(&d.y);
-        d.x = map.iter().flat_map(|&m| d.x[m * k..(m + 1) * k].iter().copied()).collect();
+        let rows = |x: &[f64], k: usize| -> Vec<f64> { map.iter().flat_map(|&m| x[m * k..(m + 1) * k].iter().copied()).collect() };
+        if let Some(raw) = &mut d.raw {
+            raw.x = rows(&raw.x, raw.k);
+            d.x = raw.x.clone();
+            (d.k, d.cols, d.sd_x, d.center) = (raw.k, raw.cols.clone(), raw.sd_x.clone(), raw.center.clone());
+        } else {
+            d.x = rows(&d.x, d.k);
+        }
         d.off = d.off.as_deref().map(pick);
         d.tw = self.weights.as_deref().map(|w| vcov::to_row_order(w, self.row_order(), pool)).transpose()?;
         d.n = map.len();
@@ -1427,22 +1630,35 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             }
             _ => None,
         };
-        let mut d = GlmData { family: fam, n: n0, y, k: nx, x, cols: (0..nx).collect(), sd_x, off: offset, tw, pre_const_lny };
+        let mut d = GlmData { family: fam, n: n0, y, k: nx, x, cols: (0..nx).collect(), sd_x, center: vec![0.0; nx], off: offset, tw, pre_const_lny, raw: None };
+        if self.has_intercept() && has_const {
+            // Means of more than 1e4 standard deviations.
+            let far = |j: &usize| {
+                let (sum, squares) = (sums[2 + 2 * j], sums[2 + 2 * j + 1]);
+                squares - sum * sum / nf <= 1e-8 * squares
+            };
+            center_columns(&mut d, &(0..nx).filter(far).collect::<Vec<_>>(), pool);
+        }
         let mut status = vec![STATUS_OK; nx];
         let defer_collinear = fam == Family::Poisson
             && g.separation.relu
             && self.sep_fe
             && nx > 0
             && d.tw.is_none()
+            && !d.is_centered()
             && !self.terms.is_empty()
             && self.absorber.as_fe_solver_mut().is_some_and(|fe| fe.can_rule_out_separation(nx));
         let deferred_x_sumsq = if defer_collinear {
             Some((0..nx).map(|j| sums[2 + 2 * j + 1] / (d.sd_x[j] * d.sd_x[j])).collect())
         } else {
-            // fixest / pyfixest rules: collinearity is decided in the first IRLS iteration, unless the
-            // The separation check (pyfixest `ir`) runs first, on full-rank columns.
-            if g.collinear == GlmCollinear::Ppmlhdfe || g.separation.relu {
-                self.glm_collinear(&mut d, &mut status, g.itol, inner_maxiter, has_const || !self.terms.is_empty(), pool, ctx)?;
+            // By the fixest and pyfixest rules the first IRLS iteration decides on collinearity. The separation
+            // check needs columns of full rank and sees to that itself ([`Session::glm_separate`]).
+            if g.collinear == GlmCollinear::Ppmlhdfe && !g.separation.relu {
+                // Observations may still be dropped by other rules.
+                if g.separation.mu || fam == Family::Logit && self.terms.iter().any(|t| !t.intercept) {
+                    d.keep_raw(pool)?;
+                }
+                self.glm_collinear(&mut d, &mut status, g.itol, inner_maxiter, has_const || !self.terms.is_empty(), None, pool, ctx)?;
             }
             None
         };
@@ -1505,6 +1721,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         let mut sep_complete = true;
         let can_newton = fam == Family::Poisson && conv != GlmConvention::Fixest && ml.1.is_none() && !ml.0 && partial_out && g.collinear == GlmCollinear::Ppmlhdfe;
         let mut in_fit: Option<SepRounds> = None;
+        let mut spared = false;
         if g.separation.relu {
             let mut rounds = self.glm_separate(&mut d, &mut status, g.itol, inner_maxiter, deferred_x_sumsq, partial_out, pool, ctx)?;
             if rounds.undecided && !can_newton {
@@ -1512,7 +1729,16 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             }
             sep_complete = rounds.complete;
             num_sep += rounds.tagged.len() as u64;
+            if rounds.spared && !rounds.undecided {
+                self.glm_collinear(&mut d, &mut status, g.itol, inner_maxiter, partial_out, None, pool, ctx)?;
+            }
             in_fit = rounds.undecided.then_some(SepRounds { tagged: Vec::new(), ..rounds });
+        }
+        if fam == Family::Logit && self.sep_fe && !ml.0 {
+            num_sep += self.glm_drop_by_lone_slopes(&mut d, &mut status, g.itol, inner_maxiter, partial_out, pool, ctx)?;
+        }
+        if in_fit.is_none() && (g.separation.relu || !g.separation.mu) {
+            d.raw = None;
         }
 
         // Initial values of mu: fixest's `family$initialize` in fixest mode (Poisson y + 0.1, on
@@ -1598,7 +1824,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             (v, ..) => v.clone(),
         };
         let lean_poisson_robust =
-            fam == Family::Poisson && matches!(effective_vce, Vce::Robust) && mode == OutMode::ResultOnly && !want_fe_coefs && wb.is_none() && d.tw.is_none() && d.k <= 32;
+            fam == Family::Poisson && matches!(effective_vce, Vce::Robust) && mode == OutMode::ResultOnly && !want_fe_coefs && wb.is_none() && d.tw.is_none() && !d.is_centered() && d.k <= 32;
 
         // IRLS.
         let highest = g.itol.min(0.1 * g.tol).max(1e-12);
@@ -1613,7 +1839,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             sd_y,
             check_sep: g.separation.mu && !g.separation.relu,
             fixest,
-            last_step: (!fixest || g.separation.relu).then_some(separation::LAST_STEP),
+            last_step: (!fixest || g.separation.relu || fam == Family::Logit).then_some(separation::LAST_STEP),
             collinear: g.collinear,
             partial_out,
             ml_ltol: ml.1,
@@ -1657,10 +1883,12 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             }
             let before = rounds.tagged.len();
             let done = self.glm_settle_candidates(&mut d, &mut status, &mut mu, &mut eta, &mut out, &mut cfg, rounds, g.itol, pool, ctx)?;
+            newton.set(newton.get() && self.newton_fits(d.k));
             num_sep += (rounds.tagged.len() - before) as u64;
             if let Some(complete) = done {
                 sep_complete = complete;
                 near = std::mem::take(&mut rounds.near);
+                spared = rounds.spared;
                 in_fit = None;
             }
             cfg.start_tol = out.tol_in;
@@ -1671,6 +1899,18 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             subiter += out.subiter;
             if in_fit.is_some() {
                 self.glm_doubt(&d, &mut mu, &eta, &mut out, pool);
+            }
+        }
+        if spared || in_fit.is_some_and(|rounds| rounds.spared) {
+            let k = d.k;
+            self.glm_collinear(&mut d, &mut status, g.itol, inner_maxiter, partial_out, None, pool, ctx)?;
+            if d.k < k {
+                (cfg.step_sep, cfg.resume) = (None, None);
+                cfg.start_tol = out.tol_in;
+                cfg.from_eta = true;
+                out = solve(self.absorber.as_mut(), &newton, &d, &mut mu, &mut eta, &cfg, None, pool, ctx)?;
+                iter += out.iter;
+                subiter += out.subiter;
             }
         }
         if out.unsettled > 0.0 && cfg.step_sep.take().is_some() && !newton.get() {
@@ -1689,9 +1929,12 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             let excluded = std::mem::take(&mut out.excluded);
             cfg.start_tol = out.tol_in;
             drop(out);
+            if g.collinear != GlmCollinear::Ppmlhdfe {
+                d.raw = None;
+            }
             self.glm_drop(&mut d, &sep, &mut [&mut mu, &mut eta], pool, ctx)?;
             if g.collinear == GlmCollinear::Ppmlhdfe {
-                self.glm_collinear(&mut d, &mut status, g.itol, inner_maxiter, partial_out, pool, ctx)?;
+                self.glm_collinear(&mut d, &mut status, g.itol, inner_maxiter, partial_out, None, pool, ctx)?;
             } else if excluded.iter().any(|e| *e) {
                 // The columns the first run excluded stay out; the re-run decides on the others.
                 for (j, _) in excluded.iter().enumerate().filter(|(_, e)| **e) {
@@ -1711,26 +1954,50 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             ctx.log("{txt}{hline 108}");
             ctx.log("{txt}(legend: {res}p{txt}: exact partial-out   {res}s{txt}: exact solver   {res}h{txt}: step-halving   {res}o{txt}: epsilon below tolerance)");
         }
-        let mut caveats = Vec::new();
-        if out.converged {
-            let checked = self.glm_check(&d, out, &mut mu, &mut eta, &mut cfg, has_const, !matches!(effective_vce, Vce::Unadjusted), pool, ctx)?;
-            out = checked.out;
-            iter += checked.iter;
-            subiter += checked.subiter;
-            caveats.extend(checked.caveats);
-        }
-        sep_complete &= near.is_empty() || out.converged && separation::at_rest(&d, &mu, &near, ctx);
-        if out.converged && out.unsettled > 0.0 {
-            caveats.push(format!(
-                "warning: the last iteration still moved the linear predictor of some observations, by up to {} (totals, coefficients and standard errors have settled)",
-                fmt_e(out.unsettled, 1)
-            ));
-        }
-        ctx.log(&format!("{{txt}}Converged in {iter} iterations and {subiter} HDFE sub-iterations (tol = {})", fmt_e(g.tol, 1)));
-        ctx.check()?;
-        let res = {
-            let fin = Finish { d: &d, out: &out, mu: &mu, eta: &eta, nx, sd_y, num_sep, sep_complete, caveats: &caveats, iter, subiter, conv, mode, has_const, keep_unadjusted_vce };
-            self.glm_finish(&fin, status, s, g, wb, pool, ctx)
+        // Regressors that are combinations of the others at the final weights are omitted, and the model is fitted
+        // again: the coefficients of the others are not the ones that they have without them.
+        let res = loop {
+            let (mut caveats, mut collinear) = (Vec::new(), Vec::new());
+            if out.converged {
+                let checked = self.glm_check(&d, out, &mut mu, &mut eta, &mut cfg.clone(), has_const, !matches!(effective_vce, Vce::Unadjusted), pool, ctx)?;
+                iter += checked.iter;
+                subiter += checked.subiter;
+                (out, caveats, collinear) = (checked.out, checked.caveats, checked.collinear);
+            }
+            if !collinear.contains(&true) {
+                let sep_complete = sep_complete && (near.is_empty() || out.converged && separation::at_rest(&d, &mu, &near, ctx));
+                if out.converged && out.unsettled > 0.0 {
+                    caveats.push(format!(
+                        "warning: the last iteration still moved the linear predictor of some observations, by up to {} (totals, coefficients and standard errors have settled)",
+                        fmt_e(out.unsettled, 1)
+                    ));
+                }
+                if out.converged && fam == Family::Logit && !eta.is_empty() && eta.iter().all(|e| e.abs() > CERTAIN) {
+                    caveats.push(
+                        "warning: the model predicts every outcome perfectly (complete separation), so no finite estimates exist: the coefficients and standard errors below mean nothing"
+                            .into(),
+                    );
+                }
+                ctx.log(&format!("{{txt}}Converged in {iter} iterations and {subiter} HDFE sub-iterations (tol = {})", fmt_e(g.tol, 1)));
+                ctx.check()?;
+                let fin = Finish { d: &d, out: &out, mu: &mu, eta: &eta, nx, sd_y, num_sep, sep_complete, caveats: &caveats, iter, subiter, conv, mode, has_const, keep_unadjusted_vce };
+                match self.glm_finish(&fin, status.clone(), s, g, wb, pool, ctx) {
+                    Ok(Finished::Done(res)) => break Ok(*res),
+                    Ok(Finished::Collinear(c)) => collinear = c,
+                    Err(e) => break Err(e),
+                }
+            }
+            let (keep, omit): (Vec<usize>, Vec<usize>) = (0..d.k).partition(|&j| !collinear[j] && !out.excluded[j]);
+            for j in omit {
+                status[d.cols[j]] = STATUS_COLLINEAR;
+            }
+            keep_columns(&mut d, &keep, pool)?;
+            // From the means, not the linear predictor: that one is not of the smaller model, whose
+            // deviance is higher.
+            (cfg.from_eta, cfg.check_sep, cfg.step_sep, cfg.start_tol) = (false, false, None, out.tol_in);
+            out = solve(self.absorber.as_mut(), &newton, &d, &mut mu, &mut eta, &cfg, None, pool, ctx)?;
+            iter += out.iter;
+            subiter += out.subiter;
         };
         par::recycle_f64(d.y);
         par::recycle_f64(d.x);
@@ -1840,9 +2107,12 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             if mu.len() != d.n {
                 *mu = eta.iter().map(|e| e.exp()).collect();
             }
-            let total = check::total_gap(d, mu, eta, &self.terms, self.absorber.row_order(), constant, pool);
-            let check::CoefGap { coef: [short, drift, noise], se, allowed, ses } =
+            let total = check::total_gap(d, mu, eta, &out.excluded, &self.terms, self.absorber.row_order(), constant, pool);
+            let check::CoefGap { coef: [short, drift, noise], se, allowed, ses, collinear } =
                 check::coef_gap(d, &out, mu, eta, &self.terms, self.absorber.row_order(), robust, false, pool);
+            if collinear.contains(&true) {
+                return Ok(Checked { out, caveats: Vec::new(), iter, subiter, collinear });
+            }
             if ctx.verbose >= 2 {
                 ctx.log(&format!("fixreg: final check: totals differ by up to {total:.1e}, coefficients (1 = error allowed) by {short:.1e}, {drift:.1e} and {noise:.1e}, standard errors (relative) by {se:.1e}"));
             }
@@ -1860,7 +2130,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             }
             before = Some((out.beta.clone(), ses));
             if total <= loose * check::TOTAL_GAP && coef <= loose && se <= check::SE_REL {
-                return Ok(Checked { out, caveats: Vec::new(), iter, subiter });
+                return Ok(Checked { out, caveats: Vec::new(), iter, subiter, collinear });
             }
             let gap = check::worst(check::worst(coef, total / check::TOTAL_GAP), se / check::SE_REL);
             let gap = if gap.is_nan() { f64::INFINITY } else { gap };
@@ -1911,11 +2181,11 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                     fmt_e(check::COEF_LEFT * se, 1)
                 )
             };
-            return Ok(Checked { out, caveats: vec![caveat], iter, subiter });
+            return Ok(Checked { out, caveats: vec![caveat], iter, subiter, collinear: Vec::new() });
         }
         if fixest {
             out.converged = false;
-            return Ok(Checked { out, caveats: Vec::new(), iter, subiter });
+            return Ok(Checked { out, caveats: Vec::new(), iter, subiter, collinear: Vec::new() });
         }
         let what = if total <= loose * check::TOTAL_GAP && out.unsettled > 0.0 {
             format!("the last iteration still moved observations by up to {}, and coefficients with them", fmt_e(out.unsettled, 1))
@@ -1926,7 +2196,9 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         } else {
             format!("the actual and the fitted total of a group or regressor differ by {} (relative), so it is not the maximum", fmt_e(total, 1))
         };
-        Err(RfError::Code(430, format!("Failed to converge: at the point where the fit stopped, {what}")))
+        let certain = d.family == Family::Logit && eta.iter().any(|e| e.abs() > CERTAIN);
+        let hint = if certain { ". Some outcomes are predicted next to perfectly (separation), so there may be no maximum" } else { "" };
+        Err(RfError::Code(430, format!("Failed to converge: at the point where the fit stopped, {what}{hint}")))
     }
 
     /// Final beta, VCE, statistics and outputs (ppmlhdfe `GLM::solve` after IRLS).
@@ -1940,7 +2212,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         wb: Option<(&crate::wildboot::Hypothesis, &crate::wildboot::WildBootSpec)>,
         pool: &Pool,
         ctx: &Ctx,
-    ) -> Result<(EstResult, Option<crate::wildboot::WildBootResult>, Option<GlmParts>, Option<GlmEngineExtra>), RfError> {
+    ) -> Result<Finished, RfError> {
         let Finish { d, out, mu, eta, nx, sd_y, num_sep, sep_complete, caveats, iter, subiter, conv, mode, has_const, keep_unadjusted_vce } = *f;
         let fam = d.family;
         let n = d.n;
@@ -1973,7 +2245,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         let fuse_pr = fam == Family::Poisson && matches!(vce, Vce::Robust) && need_fit_ll && !has_excluded && k <= 32;
 
         let (big_n, cw, xbar, lin_mean, ll0mu, mut gxx, fused_pr) =
-            if let Some(rs) = out.robust_stats.as_ref().filter(|_| fuse_pr && !fw) {
+            if let Some(rs) = out.robust_stats.as_ref().filter(|_| fuse_pr && !fw && !d.is_centered()) {
                 let big_n = n as f64;
                 let sumw = rs.sumw;
                 let cw = big_n / sumw;
@@ -2031,7 +2303,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                 let sumw = p1[1];
                 let cw = big_n / sumw;
                 let (xbar, lin_mean) = if has_const {
-                    let xbar: Vec<f64> = (0..k).map(|j| p1[2 + j] / sumw).collect();
+                    let xbar: Vec<f64> = (0..k).map(|j| p1[2 + j] / sumw + d.center[j]).collect();
                     let lin_mean = p1[2 + k] / sumw - if fam == Family::Poisson && off.is_some() { p1[3 + k] / sumw } else { 0.0 };
                     (xbar, lin_mean)
                 } else {
@@ -2112,6 +2384,10 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         let mut beta = out.beta.clone();
         let mut resid_owned: Option<Vec<f64>> = None;
         let new_drops = dropped.iter().zip(&out.excluded).any(|(&dr, &ex)| dr && !ex);
+        if new_drops && out.converged {
+            // Rounding decided the other way in the check of the fit.
+            return Ok(Finished::Collinear(dropped));
+        }
         if new_drops {
             let kept_cols: Vec<usize> = (0..k).filter(|&j| !dropped[j]).map(|j| j + 1).collect();
             let bk = wls::qr_coefs(block, r, 0, &kept_cols, Some(w), pool);
@@ -2147,7 +2423,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         if mode == OutMode::FitPartsOnly {
             let cons = b0_s + if has_const && fam == Family::Poisson { sd_y.ln() } else { 0.0 };
             let parts = self.glm_parts_out(f, &beta, &dropped, e, &status, cons, false, pool)?;
-            return Ok((EstResult::default(), None, Some(parts), None));
+            return Ok(Finished::Done(Box::new((EstResult::default(), None, Some(parts), None))));
         }
         let dof = dof::estimate_dof_with_sorted(&self.terms, Some(&self.term_sorted), &self.clusters, n, &s.dof, s.want_groupvar, true, pool);
         // Nearly collinear regressors go through an orthonormal basis, and so do the rows, `inv_xx` and
@@ -2281,7 +2557,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                 let kept: Vec<usize> = (0..k).filter(|&j| !dropped[j]).collect();
                 let kc = |v: &[f64]| fe_recovery::to_kept_order(v, row_order, pool);
                 let y = kc(&d.y)?;
-                let xs: Vec<Vec<f64>> = kept.iter().map(|&j| kc(&(0..n).map(|i| d.x[i * k + j]).collect::<Vec<_>>())).collect::<Result<_, _>>()?;
+                let xs: Vec<Vec<f64>> = kept.iter().map(|&j| kc(&(0..n).map(|i| d.x[i * k + j] + d.center[j]).collect::<Vec<_>>())).collect::<Result<_, _>>()?;
                 let xr: Vec<&[f64]> = xs.iter().map(Vec::as_slice).collect();
                 let off = d.off.as_deref().map(kc).transpose()?;
                 let twk = tw.map(kc).transpose()?;
@@ -2341,7 +2617,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                 let kept_cols: Vec<usize> = (0..k).filter(|&j| !dropped[j]).collect();
                 let kc = |v: &[f64]| fe_recovery::to_kept_order(v, row_order, pool);
                 let y = kc(&d.y)?;
-                let xs: Vec<Vec<f64>> = kept_cols.iter().map(|&j| kc(&(0..n).map(|i| d.x[i * k + j]).collect::<Vec<_>>())).collect::<Result<_, _>>()?;
+                let xs: Vec<Vec<f64>> = kept_cols.iter().map(|&j| kc(&(0..n).map(|i| d.x[i * k + j] + d.center[j]).collect::<Vec<_>>())).collect::<Result<_, _>>()?;
                 let xr: Vec<&[f64]> = xs.iter().map(Vec::as_slice).collect();
                 let off = d.off.as_deref().map(kc).transpose()?;
                 let twk = tw.map(kc).transpose()?;
@@ -2753,7 +3029,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                 let bl_row = &block[i * r + 1..(i + 1) * r];
                 for (p, &j) in kept_idxs.iter().enumerate() {
                     let sdx = d.sd_x[j];
-                    let xraw = dx_row[j] * sdx;
+                    let xraw = (dx_row[j] + d.center[j]) * sdx;
                     x_raw_wb[i * k_eff + p] = xraw;
                     x_tilde_wb[i * k_eff + p] = if explicit_cons { xraw } else { bl_row[j] * sdx };
                 }
@@ -2821,7 +3097,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         } else {
             None
         };
-        Ok((res, wb_out, parts, engine_extra))
+        Ok(Finished::Done(Box::new((res, wb_out, parts, engine_extra))))
     }
 
     /// [`GlmParts`] in kept order on the original scale (see its field docs). `beta` and `dropped`
@@ -2845,6 +3121,8 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         // y was divided by sd_y (Poisson): mu, the IRLS weights and the deviance scale by sd_y and
         // eta shifts by ln sd_y; x'beta, the offset and the working residuals are scale-free.
         let ln_sd = sd_y.ln();
+        // Of the means that the regressors have lost ([`GlmData::center`]).
+        let lost: f64 = beta.iter().zip(&d.center).map(|(b, c)| b * c).sum();
         let kept: Vec<usize> = (0..k).filter(|&j| !dropped[j]).collect();
         let kk = kept.len();
         let mut coef = vec![f64::NAN; nx];
@@ -2859,7 +3137,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                 for (i, &p) in order.iter().enumerate() {
                     let xb: f64 = beta.iter().zip(&d.x[i * k..(i + 1) * k]).map(|(b, x)| b * x).sum();
                     // SAFETY: `order` is a permutation of `0..n`.
-                    unsafe { ptr.write(p as usize, std::mem::MaybeUninit::new(eta[i] - off.map_or(0.0, |o| o[i]) - xb + ln_sd)) };
+                    unsafe { ptr.write(p as usize, std::mem::MaybeUninit::new(eta[i] - off.map_or(0.0, |o| o[i]) - xb - lost + ln_sd)) };
                 }
             } else {
                 pool.install(|| {
@@ -2869,7 +3147,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                             let i = base + j;
                             let xb: f64 = beta.iter().zip(&d.x[i * k..(i + 1) * k]).map(|(b, x)| b * x).sum();
                             // SAFETY: `order` is a permutation of `0..n`, so chunks write disjoint indices.
-                            unsafe { ptr.write(p as usize, std::mem::MaybeUninit::new(eta[i] - off.map_or(0.0, |o| o[i]) - xb + ln_sd)) };
+                            unsafe { ptr.write(p as usize, std::mem::MaybeUninit::new(eta[i] - off.map_or(0.0, |o| o[i]) - xb - lost + ln_sd)) };
                         }
                     })
                 });
@@ -2929,7 +3207,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
         let fe = if self.terms.iter().any(|t| t.save) {
             let coefs = out.coefs.as_ref().ok_or_else(|| RfError::Internal("absorber returned no FE coefficients".into()))?;
             let c: Vec<f64> = std::iter::once(1.0).chain(beta.iter().map(|b| -b)).collect();
-            fe_recovery::saved_fe(self.absorber.as_ref(), &self.terms, &coefs.combine(&c), -ln_sd)
+            fe_recovery::saved_fe(self.absorber.as_ref(), &self.terms, &coefs.combine(&c), lost - ln_sd)
         } else {
             Vec::new()
         };
@@ -2952,6 +3230,13 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             caveats: f.caveats.to_vec(),
         })
     }
+}
+
+/// Outcome of [`Session::glm_finish`].
+enum Finished {
+    Done(Box<(EstResult, Option<crate::wildboot::WildBootResult>, Option<GlmParts>, Option<GlmEngineExtra>)>),
+    /// These regressors are combinations of the others at the final weights: the model has to be fitted without them.
+    Collinear(Vec<bool>),
 }
 
 /// Outcome of the IRLS phase, handed to [`Session::glm_finish`].

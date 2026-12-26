@@ -1098,10 +1098,12 @@ program Estimate, eclass
 		mata: _rf_k = selectindex(strtoreal(tokens(st_local("zstat"))) :== 0)
 		mata: st_matrix(st_local("S"), st_matrix(st_local("S"))[_rf_k, _rf_k]); st_matrix(st_local("W"), st_matrix(st_local("W"))[_rf_k, _rf_k])
 		mata: mata drop _rf_k
-		foreach m in S W {
-			matrix colnames ``m'' = `inst1' `exog1'
-			matrix rownames ``m'' = `inst1' `exog1'
-			ereturn matrix `m' = ``m''
+		if ("`inst1'`exog1'" != "") {
+			foreach m in S W {
+				matrix colnames ``m'' = `inst1' `exog1'
+				matrix rownames ``m'' = `inst1' `exog1'
+				ereturn matrix `m' = ``m''
+			}
 		}
 		if (`k1' > 0) {
 			mata: _rf_k = selectindex(strtoreal(tokens(st_local("stat_endog"))) :== 0)
@@ -1264,19 +1266,14 @@ program Estimate, eclass
 	local post_clusters `clustervars'
 	if ("`vcetype'" == "dkraay") local post_clusters `tvar'
 	local post_ncl : word count `post_clusters'
-	local _rf_need_mata = (`post_ncl' > 1 | inlist("`vcetype'", "dkraay", "conley") | `hac')
 	* clearing first is much cheaper than letting -ereturn post- replace an existing e(sample)
 	* (reghdfe's EreturnPost also clears first)
 	if (`"`e(cmd)'"' != "" | !missing(e(N))) ereturn clear
 	local _rf_noomit 0
 	if (`K_full' > 0) {
-		* Stata posts a V that is not positive semidefinite (as after the Cameron-Gelbach-Miller
-		* fix with a constant) only when the matrix was stored by Mata, as reghdfe stores it;
-		* -matrix- or a plugin give "variance matrix is nonsymmetric or highly singular".
-		* Skip the Mata round-trip on guaranteed-PSD VCEs and fall back only on r(506).
-		if (`_rf_need_mata') {
-			mata: st_matrix(st_local("V"), st_matrix(st_local("V")))
-		}
+		* reghdfe also stores V by Mata. Stata zeroes a V stored otherwise, without an error, if rounding
+		* errors make it not positive semidefinite, as with few clusters.
+		mata: st_matrix(st_local("V"), st_matrix(st_local("V")))
 		matrix colnames `b' = `colnames'
 		matrix colnames `V' = `colnames'
 		matrix rownames `V' = `colnames'
@@ -1287,27 +1284,8 @@ program Estimate, eclass
 			if (`_rf_nd' == 0) local _rf_noomit 1
 		}
 		local _rf_fvopt = cond(`_rf_m1' | `_rf_m2' | (!`_rf_noomit' & `K_full' > 0), "buildfvinfo", "")
-		if (`_rf_need_mata') {
-			if ("`vcetype'" == "bootstrap") ereturn post `b' `V', esample(`touse') `_rf_fvopt' depname(`depvar') obs(`N')
-			else ereturn post `b' `V', esample(`touse') `_rf_fvopt' depname(`depvar') obs(`N') dof(`df_r')
-		}
-		else {
-			tempname _rf_bsav _rf_Vsav
-			matrix `_rf_bsav' = `b'
-			matrix `_rf_Vsav' = `V'
-			if ("`vcetype'" == "bootstrap") capture ereturn post `b' `V', esample(`touse') `_rf_fvopt' depname(`depvar') obs(`N')
-			else capture ereturn post `b' `V', esample(`touse') `_rf_fvopt' depname(`depvar') obs(`N') dof(`df_r')
-			if (_rc == 506) {
-				mata: st_matrix(st_local("_rf_Vsav"), st_matrix(st_local("_rf_Vsav")))
-				if ("`vcetype'" == "bootstrap") ereturn post `_rf_bsav' `_rf_Vsav', esample(`touse') `_rf_fvopt' depname(`depvar') obs(`N')
-				else ereturn post `_rf_bsav' `_rf_Vsav', esample(`touse') `_rf_fvopt' depname(`depvar') obs(`N') dof(`df_r')
-			}
-			else {
-				local _rf_erc = _rc
-				capture matrix drop `_rf_bsav' `_rf_Vsav'
-				if (`_rf_erc') exit `_rf_erc'
-			}
-		}
+		if ("`vcetype'" == "bootstrap") ereturn post `b' `V', esample(`touse') `_rf_fvopt' depname(`depvar') obs(`N')
+		else ereturn post `b' `V', esample(`touse') `_rf_fvopt' depname(`depvar') obs(`N') dof(`df_r')
 	}
 	else {
 		local _rf_fvopt = cond(`_rf_m1' | `_rf_m2', "buildfvinfo", "")
@@ -1983,7 +1961,8 @@ void _rf_rtable(string scalar name, real scalar level, | real scalar noomit)
 		omit = st_matrix("r(omit)")
 		se = se :/ (omit :== 0)
 	}
-	df = st_numscalar("e(df_r)")
+	// The bootstrap leaves no e(df_r).
+	df = length(st_numscalar("e(df_r)")) ? st_numscalar("e(df_r)") : .
 	if (missing(df)) {
 		crit = invnormal(1 - (100 - level) / 200)
 		t = b :/ se

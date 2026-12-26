@@ -8,11 +8,12 @@ use super::ols::{ConstraintProj, eval_stat_and_se, linear_num_obs, matvec};
 use super::weights::{ClusterDraws, draw_chunk, fill_from_rng, hetero_chunk_rng, resolve_reps};
 use super::{
     BootMethod, BootType, Cells, ClusterConfig, Hypothesis, NonNestedPlan, StatType, WildBootResult, WildBootSpec, accumulate_dnn_groups,
-    classify_non_nested, compute_pvalue, invert_ci_search, invert_ci_wcu, path2_project_matrices, sym_pinv, to_kept_u32,
+    classify_non_nested, compute_pvalue, invert_ci_search, invert_ci_wcu, path2_project_matrices, sym_ginv, sym_pinv, to_kept_u32,
 };
 use crate::absorber::Absorber;
 use crate::api::Ctx;
 use crate::error::RfError;
+use crate::level_basis::in_level_bases;
 use crate::par::{self, CHUNK, Pool};
 use crate::session::Term;
 
@@ -55,6 +56,8 @@ pub(crate) struct IvBootInput<'a> {
 
 /// Dispatches IV/2SLS wild bootstrap (WRE or Score).
 pub(crate) fn run(input: IvBootInput<'_>, absorber: Option<&mut dyn Absorber>, ctx: &Ctx, pool: &Pool) -> Result<WildBootResult, RfError> {
+    let terms = in_level_bases(input.terms, input.n, pool)?.terms;
+    let input = IvBootInput { terms: &terms, ..input };
     input.spec.validate(input.hyp.q)?;
     let k = input.m + input.k1;
     let l = input.l2 + input.k1;
@@ -1147,7 +1150,7 @@ fn run_wre_unclustered(input: IvBootInput<'_>, k: usize, l: usize, ctx: &Ctx, po
                     }
                 }
             });
-            FeProjWre::Dense { m_fe, g_pinv: sym_pinv(&g_fe, m_fe, 1e-10) }
+            FeProjWre::Dense { m_fe, g_pinv: sym_ginv(&g_fe, m_fe, 1e-10)? }
         } else {
             notes.push("warning: unclustered WRE with large multi-term fixed effects approximates residual FE partial-out".into());
             FeProjWre::Approx

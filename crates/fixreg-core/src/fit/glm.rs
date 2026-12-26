@@ -590,6 +590,7 @@ pub(crate) fn output(input: &FitInput, spec: &FitSpec, est: Estimated, ctx: &Ctx
         normal: true,
         rows: &block,
         r,
+        gram: None,
         design: &design,
         resid: &resid_combo,
         w: Some(&rep.w),

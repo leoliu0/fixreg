@@ -27,7 +27,7 @@ pub struct SolveOpts {
 pub struct SolveInfo {
     /// Solver iterations (closed-form cases report 1, as reghdfe `e(ic)`).
     pub iterations: usize,
-    /// The preconditioner was escalated during this solve.
+    /// The preconditioner was escalated during this solve (with slopes in absorb(): during or before it).
     pub escalated: bool,
     /// FE coefficients of every column, when requested (also usable as the next warm start).
     pub coefs: Option<FeCoefs>,

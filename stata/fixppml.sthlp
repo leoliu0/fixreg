@@ -240,6 +240,10 @@ The following {cmd:ppmlhdfe} options are not available and stop with an error: {
 {marker differences}{...}
 {title:Differences from ppmlhdfe}
 
+{phang2}o {cmd:ppmlhdfe} omits a regressor whose mean is above about 10,000 times its variation within the fixed
+effects, such as a date and time in milliseconds, as if they explained it. {cmd:fixppml} keeps it up to a mean of
+about 5 million times that variation.{p_end}
+
 {phang2}o {cmd:relu}, {cmd:ir} and {cmd:simplex} name the same check, which is {cmd:fixppml}'s own: the fit starts on
 the whole sample, and its steps either prove that no observation is separated or point to observations whose
 fitted means keep falling. Of these, only the ones with a certificate of separation (a combination of regressors

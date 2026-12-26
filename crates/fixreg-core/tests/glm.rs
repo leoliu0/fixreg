@@ -845,8 +845,9 @@ fn large_problems_are_thread_count_invariant() {
 // fixest convention ([`GlmConvention::Fixest`]) and [`GlmParts`]: ground truth from fixest 0.14.2
 // `fepois` / `feglm(family = "logit")` at glm.tol = 1e-12 (`tests/data/gen_glm_parts_fixtures.R`,
 // data `glm_parts.csv`, fixtures `glm_fx_*.json`): sample, coefficients (rtol 1e-7), deviance,
-// log-likelihood, sumFE, IRLS iterations, and the inverse Hessian inv(xt'*diag(w)*xt) (rtol 1e-7
-// vs fixest's cov.iid and vcov(iid)*(n - K)/(n - 1); 1e-6 vs the one at the converged estimate).
+// log-likelihood, sumFE, IRLS iterations, and the inverse Hessian inv(xt'*diag(w)*xt) (Poisson: rtol 1e-7
+// vs fixest's cov.iid and vcov(iid)*(n - K)/(n - 1), 1e-6 vs the one at the converged estimate; logit:
+// 1e-6 and 1e-7, as fixest's is off by up to 8e-7).
 
 const FX_MODELS: &[&str] = &["fe1", "fe2", "fe3", "w", "off", "w_off", "nofe", "nofe_w_off"];
 
@@ -995,17 +996,18 @@ fn check_fx(name: &str, kind: AbsorberKind) {
         let o = k - 2;
         vec![m[o * k + o], m[o * k + o + 1], m[(o + 1) * k + o], m[(o + 1) * k + o + 1]]
     };
-    e.vec("cov.iid", &inv, &slope(&fx.get("cov_iid").unwrap().nums()), 1e-7);
+    let (as_fixest, exact) = if poisson { (1e-7, 1e-6) } else { (1e-6, 1e-7) };
+    e.vec("cov.iid", &inv, &slope(&fx.get("cov_iid").unwrap().nums()), as_fixest);
     let nf = n as f64;
     let adj = (nf - 1.0) / (nf - fx.get("nparams").unwrap().num());
     let v_iid: Vec<f64> = slope(&fx.get("vcov_iid").unwrap().nums()).iter().map(|v| v / adj).collect();
-    e.vec("vcov iid / adj", &inv, &v_iid, 1e-7);
+    e.vec("vcov iid / adj", &inv, &v_iid, as_fixest);
     // Like fixest, `w` comes from the start of the last iteration, whose mu is accurate to about
-    // sqrt(glm.tol): 3e-7 relative from the Hessian at the converged estimate on the logits.
-    e.vec("inverse Hessian at the estimate", &inv, &slope(&fx.get("cov_iid_conv").unwrap().nums()), 1e-6);
+    // sqrt(glm.tol). A logit goes on until the step from there no longer matters.
+    e.vec("inverse Hessian at the estimate", &inv, &slope(&fx.get("cov_iid_conv").unwrap().nums()), exact);
     // Same starting values, step halving and stopping rule as fixest: the same IRLS path.
-    let fx_iter = fx.get("iterations").unwrap().num();
-    assert_eq!(parts.iterations as f64, fx_iter, "{name}: IRLS iterations");
+    let (fx_iter, more) = (fx.get("iterations").unwrap().num(), if poisson { 0.0 } else { 1.0 });
+    assert!((0.0..=more).contains(&(parts.iterations as f64 - fx_iter)), "{name}: {} IRLS iterations, fixest {fx_iter}", parts.iterations);
     e.report(&format!("fx_{name} {kind:?} it={}/{fx_iter}", parts.iterations));
 }
 
@@ -1457,5 +1459,106 @@ fn poisson_sinkhorn_newton_matches_dense_multi_fe_and_deterministic() {
                 assert!(mat(&f1_res, "V").iter().zip(mat(other, "V")).all(|(a, b)| a.to_bits() == b.to_bits()), "{nfe}FE {label}: V det");
             }
         }
+    }
+}
+
+/// A slope without an intercept predicts outcomes perfectly only where, in its level, all observations with a value
+/// other than 0 have the same outcome and values of the same sign. The `fe` rule of a logit drops exactly those, and
+/// the estimates are those of the slopes as regressors on what is left, as in Stata's `logit`.
+#[test]
+fn logit_slopes_that_predict_perfectly() {
+    let mut state = 21u64;
+    let mut unit = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 33) as f64 + 0.5) / (1u64 << 31) as f64
+    };
+    let (n, groups, places) = (2400usize, 12usize, 9usize);
+    let mut cols: [Vec<f64>; 7] = std::array::from_fn(|_| vec![]); // y, x, z, v, group, place, year
+    let mut want = vec![];
+    for i in 0..n {
+        let (group, mut place, year) = (i % groups, i / 7 % places, i / 11 % 10);
+        let (x, mut z, mut v) = (unit() - 0.5, unit() - 0.5, unit() - 0.5);
+        let mut y = f64::from(u8::from(unit() < 1.0 / (1.0 + (-x - z - 0.1 * year as f64 + 0.4).exp())));
+        // Only this group has the other outcome in the first place.
+        if place == 0 {
+            (y, v) = (1.0, v.abs() + 0.01);
+        }
+        match group {
+            // One outcome, values of both signs: the slope predicts nothing perfectly.
+            0 if place != 0 => y = 0.0,
+            // One sign, and 0 for some, of which the slope says nothing.
+            1 => (y, z) = (1.0, if i % 5 == 0 { 0.0 } else { z.abs() + 0.01 }),
+            2 => {
+                (y, z) = (0.0, -z.abs() - 0.01);
+                place = if i % 2 == 0 { 0 } else { place };
+            }
+            _ => {}
+        }
+        // The first place has only one outcome once the third group is gone.
+        if !(group == 2 || group == 1 && z != 0.0 || place == 0) {
+            want.push(i);
+        }
+        for (col, value) in cols.iter_mut().zip([y, x, z, v, group as f64, place as f64, year as f64]) {
+            col.push(value);
+        }
+    }
+    let fit = |on: &[usize], slopes: bool, kind: AbsorberKind| {
+        let pick = |v: &[f64]| -> Vec<f64> { on.iter().map(|&i| v[i]).collect() };
+        let [y, x, z, v, group, place, year] = std::array::from_fn(|c| pick(&cols[c]));
+        let term = |factor: usize, slope: Option<usize>| AbsorbTerm { factors: vec![factor], intercept: slope.is_none(), slopes: slope.into_iter().collect(), save: false };
+        let mut absorb = vec![term(2, None)];
+        let mut xs = vec![x];
+        if slopes {
+            absorb.extend([term(0, Some(0)), term(1, Some(1))]);
+        } else {
+            for (codes, values, levels) in [(&group, &z, groups), (&place, &v, places)] {
+                for level in 0..levels {
+                    let one: Vec<f64> = codes.iter().zip(values).map(|(c, v)| if *c == level as f64 { *v } else { 0.0 }).collect();
+                    if one.iter().any(|v| *v != 0.0) {
+                        xs.push(one);
+                    }
+                }
+            }
+        }
+        let prep = Prep {
+            n: y.len(),
+            factors: [&group, &place, &year].into_iter().map(|c| FactorValues::Num(c)).collect(),
+            absorb,
+            slope_vars: vec![&z, &v],
+            weights: None,
+            weight_kind: WeightKind::None,
+            vce: Vce::Robust,
+            drop_singletons: true,
+            family: Family::Logit,
+            y_for_sep: Some(&y),
+            sep_fe: true,
+        };
+        let ctx = Ctx::quiet(2);
+        let mut session = Session::prepare_with(prep, &ctx, kind).unwrap();
+        assert_eq!(session.n(), y.len());
+        let refs: Vec<&[f64]> = std::iter::once(&y).chain(&xs).map(Vec::as_slice).collect();
+        let rows = session.gather(&refs, &ctx).unwrap();
+        let opts = GlmOptions {
+            family: Family::Logit,
+            tol: 1e-12,
+            maxiter: 1000,
+            itol: 1e-12,
+            separation: Separation { relu: false, mu: false },
+            guess: Guess::Simple,
+            log: false,
+            collinear: GlmCollinear::Ppmlhdfe,
+        };
+        let res = session.glm(rows, &Layout::ols(xs.len()), None, &Spec::default(), &opts, &ctx).unwrap();
+        let kept: Vec<usize> = session.kept_index().iter().map(|&i| on[i as usize]).collect();
+        (kept, mat(&res, "b")[0], mat(&res, "V")[0].sqrt(), scalar(&res, "num_separated"))
+    };
+    let every: Vec<usize> = (0..n).collect();
+    let (_, right_b, right_se, _) = fit(&want, false, AbsorberKind::Fast);
+    for kind in [AbsorberKind::Fast, AbsorberKind::Dense] {
+        let (kept, b, se, separated) = fit(&every, true, kind);
+        assert_eq!(kept, want);
+        assert_eq!(separated, (n - want.len()) as f64);
+        println!("{b} ({se}), as regressors {right_b} ({right_se})");
+        assert!((b - right_b).abs() < 1e-6 * right_se && (se / right_se - 1.0).abs() < 1e-6, "{b} ({se}) instead of {right_b} ({right_se})");
     }
 }

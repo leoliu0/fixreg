@@ -18,11 +18,13 @@ use crate::fit::dist;
 use crate::leverage::FeCols;
 use crate::dof::{self, Dof};
 use crate::error::RfError;
+use crate::explained::{self, Sizes};
 use crate::fe_recovery;
+use crate::glm::{check::SE_REL, irls::fmt_e, wls};
 use crate::par::{self, CHUNK, Pool};
 use crate::session::Session;
 use crate::stats::{self, ColStats};
-use crate::vcov::{self, ClusterCodes, INVSYM_TOL};
+use crate::vcov::{self, COLLINEAR_TOL, ClusterCodes};
 
 /// Regressor status codes of [`EstResult::status`].
 pub(crate) const STATUS_OK: u8 = 0;
@@ -34,26 +36,33 @@ pub(crate) fn collinear_tol(tol: f64) -> f64 {
     1e-6f64.min(tol / 10.0)
 }
 
-/// Stage 1 (reghdfe `check_collinear_with_fe`): column j is explained by the fixed effects when
-/// sum z~_j^2 / sum x_j^2 <= `ctol` (unweighted, raw uncentered denominator). A zero denominator gives a
-/// missing ratio, which Stata treats as "not collinear" (the sweep then drops the column).
-pub(crate) fn stage1_absorbed(ss_resid: &[f64], ss_raw: &[f64], ctol: f64) -> Vec<bool> {
-    ss_resid.iter().zip(ss_raw).map(|(a, b)| a / b <= ctol).collect()
-}
-
-/// Stage 2 (reghdfe `reghdfe_rmcoll`, Mata `invsym(xx, 1..K)`): sweeps the columns `cols` of the
-/// r x r Gram `g` in order on the standardized scale (entry (a,b) divided by sd_a*sd_b).
+/// Stage 2 (reghdfe and reghdfe5 `reghdfe_rmcoll`): the collinear columns among `cols` of the r x r
+/// Gram `g`, on the standardized scale (entry (a,b) divided by sd_a*sd_b), by a sweep in order; by
+/// one that takes the largest pivot first where the two do not drop equally many. A pivot is zero up to `tol`.
 /// Returns (collinear flag per entry of `cols`, generalized inverse of the standardized block with
 /// zero rows/columns for collinear entries, |cols|x|cols|).
-pub(crate) fn stage2_collinear(g: &[f64], r: usize, cols: &[usize], sd: &[f64]) -> (Vec<bool>, Vec<f64>) {
+pub(crate) fn stage2_collinear(g: &[f64], r: usize, cols: &[usize], sd: &[f64], tol: f64) -> (Vec<bool>, Vec<f64>) {
     let k = cols.len();
-    let gs: Vec<f64> = (0..k * k).map(|ab| {
-        let (a, b) = (cols[ab / k], cols[ab % k]);
-        g[a * r + b] / (sd[a] * sd[b])
-    })
-    .collect();
-    let (inv, dropped) = vcov::invsym(&gs, k, INVSYM_TOL);
+    let gs = standardized(g, r, cols, sd);
+    let count = |dropped: &[bool]| dropped.iter().filter(|d| **d).count();
+    let (mut inv, mut dropped) = vcov::invsym(&gs, k, tol);
+    if count(&dropped) > 0 {
+        let other = vcov::invsym_greedy(&gs, k, tol);
+        if count(&other.1) != count(&dropped) {
+            (inv, dropped) = other;
+        }
+    }
     (dropped, inv)
+}
+
+/// Stage 2 of ivreghdfe (ivreg2 `s_rmcoll2`): the sweep in order only.
+pub(crate) fn stage2_collinear_ordered(g: &[f64], r: usize, cols: &[usize], sd: &[f64]) -> Vec<bool> {
+    vcov::invsym(&standardized(g, r, cols, sd), cols.len(), COLLINEAR_TOL).1
+}
+
+/// The block `cols` of the r x r Gram `g`, entry (a,b) divided by sd_a*sd_b.
+fn standardized(g: &[f64], r: usize, cols: &[usize], sd: &[f64]) -> Vec<f64> {
+    cols.iter().flat_map(|&a| cols.iter().map(move |&b| g[a * r + b] / (sd[a] * sd[b]))).collect()
 }
 
 /// Extracts the sub-block of a k x k matrix on `keep` (indices into 0..k).
@@ -495,7 +504,8 @@ impl Session {
         let need_e = s.want_resid || wb.is_some() || !matches!(vce, Vce::Unadjusted | Vce::Robust | Vce::Cluster(_));
         let want_coefs = s.want_d || (s.want_fe && self.terms.iter().any(|t| t.save));
         let opts = SolveOpts { tol: s.tol, maxiter: s.maxiter, want_coefs };
-        let (OlsResidualize { info, col_stats, gram: mut g, ss_res }, fe1_t) = if let Some(pc) = precomputed_fe1 {
+        let from_pass_a = precomputed_fe1.is_some();
+        let (OlsResidualize { mut info, col_stats, gram: mut g, mut ss_res }, mut fe1_t) = if let Some(pc) = precomputed_fe1 {
             let fe = self.absorber.as_fe_solver_mut().expect("fe solver");
             let Some((info, gram, ss_res, tm)) =
                 fe.solve_and_fe1_t_from_precomputed_pass_a(&pc.rhs, &pc.wsq, &pc.wsum, &pc.b1sq, &mut rows, r, &opts, pool, ctx)?
@@ -536,7 +546,25 @@ impl Session {
 
         // Collinearity, stage 1 (with the fixed effects).
         let ctol = collinear_tol(s.tol);
-        let absorbed = stage1_absorbed(&ss_res, &cs.sumsq, ctol);
+        let sizes = Sizes::of(&cs, has_intercept);
+        let hidden = sizes.hidden(&ss_res, ctol);
+        if !hidden.is_empty() {
+            if from_pass_a {
+                par::recycle_f64(rows);
+                return Ok(None);
+            }
+            if !rows_residualized {
+                if !rows_compacted {
+                    crate::solve::compact_rows_in_place(&mut rows, &self.kept_index_explicit, r);
+                }
+                info = self.absorber.residualize(&mut rows, r, &opts, None, pool, ctx)?;
+                rows_residualized = true;
+            }
+            explained::solve_again(self.absorber.as_mut(), &mut rows, r, &hidden, &opts, info.coefs.as_mut(), pool, ctx)?;
+            (g, ss_res) = stats::gram(&rows, r, w.wv.as_deref(), pool);
+            fe1_t = None;
+        }
+        let absorbed = sizes.explained(&ss_res, ctol);
         let mut status = vec![STATUS_OK; nx];
         let y_absorbed = nx >= 1 && absorbed[0];
         if y_absorbed {
@@ -557,7 +585,7 @@ impl Session {
 
         // Stage 2: sweep the remaining regressors on the standardized scale.
         let cand: Vec<usize> = (1..r).filter(|&j| status[j - 1] == STATUS_OK).collect();
-        let (dropped, inv_cand) = stage2_collinear(&g, r, &cand, sd);
+        let (dropped, inv_cand) = stage2_collinear(&g, r, &cand, sd, COLLINEAR_TOL);
         for (c, &j) in cand.iter().enumerate() {
             if dropped[c] {
                 status[j - 1] = STATUS_COLLINEAR;
@@ -571,8 +599,33 @@ impl Session {
         // Coefficients on the standardized scale, then raw.
         let sd_y = sd[0];
         let xy_s: Vec<f64> = kept.iter().map(|&j| g[j * r] / (sd[j] * sd_y)).collect();
-        let b_s: Vec<f64> = (0..k).map(|a| (0..k).map(|b| inv_s[a * k + b] * xy_s[b]).sum()).collect();
-        let beta: Vec<f64> = (0..k).map(|a| b_s[a] * sd_y / sd[kept[a]]).collect();
+        let mut b_s: Vec<f64> = (0..k).map(|a| (0..k).map(|b| inv_s[a * k + b] * xy_s[b]).sum()).collect();
+        let mut beta: Vec<f64> = (0..k).map(|a| b_s[a] * sd_y / sd[kept[a]]).collect();
+        // The cross products of nearly collinear regressors have lost digits that the regressors have:
+        // these take a QR factorization, and the variances an orthonormal basis (but a kernel VCE's
+        // psd0/psda repair is about the regressors as they are).
+        let ill = nearly_collinear(&g, r, &kept, &inv_s, sd) && !y_absorbed;
+        let psd = matches!(&vce, Vce::Kernel(kv) if kv.psd != crate::api::Psd::None);
+        let mut basis = None;
+        if ill {
+            if !rows_residualized {
+                if !rows_compacted {
+                    crate::solve::compact_rows_in_place(&mut rows, &self.kept_index_explicit, r);
+                }
+                self.absorber.residualize(&mut rows, r, &opts, None, pool, ctx)?;
+                rows_residualized = true;
+            }
+            beta = wls::qr_coefs(&rows, r, 0, &kept, w.wv.as_deref(), pool);
+            b_s = (0..k).map(|a| beta[a] * sd[kept[a]] / sd_y).collect();
+            if !psd {
+                let net = |i: usize, a: &mut [f64]| {
+                    a.iter_mut().zip(&kept).for_each(|(a, &j)| *a = rows[i * r + j]);
+                    w.wv(i)
+                };
+                basis = vcov::Basis::new(&sub_block(&g, r, &kept), k, &vec![false; k], n, net, pool);
+            }
+        }
+        let basis = basis;
 
         // Pass C: residuals e = y~ - X~beta (materialized only when needed) and rss = sum w_v e^2.
         let resid_row = |row: &[f64]| -> f64 {
@@ -614,7 +667,7 @@ impl Session {
         let rss = if y_absorbed {
             0.0
         } else {
-            match e.is_none().then(rss_gram) {
+            match (e.is_none() && !ill).then(rss_gram) {
                 Some(v) if v.is_finite() && v > 1e-6 * g[0] => v,
                 _ => {
                     if !rows_residualized {
@@ -643,44 +696,72 @@ impl Session {
         let ybar_s = cs.wmean[0] / sd_y;
         let b0_s = ybar_s - means_s.iter().zip(&b_s).map(|(m, b)| m * b).sum::<f64>();
         let msize = k + usize::from(report_constant);
-        let bread = if report_constant { vcov::inv_ext(&inv_s, k, &means_s, w.n_const()) } else { inv_s.clone() };
         let mut b_full_s = b_s.clone();
         if report_constant {
             b_full_s.push(b0_s);
         }
 
-        // VCE on the standardized scale.
+        // VCE on the standardized scale: first of the coefficients and the mean outcome, on regressors net of
+        // their means, or in the basis; `posted` gives that of the coefficients and the constant.
         let df_a = dof.df_a as f64;
         let df_m = k as f64;
         let mut df_r = big_n - df_a - df_m;
         let mut notes = Vec::new();
         let mut v_s = vec![0.0; msize * msize];
         let mut n_clust: Option<(f64, Vec<f64>)> = None;
-        let use_fe1_t = fe1_t.is_some() && (y_absorbed || (g[0] > 0.0 && rss >= 1e-3 * g[0] && rss.is_finite()));
+        let use_fe1_t = fe1_t.is_some() && !ill && (y_absorbed || (g[0] > 0.0 && rss >= 1e-3 * g[0] && rss.is_finite()));
         if fe1_t.is_some() && !use_fe1_t && !rows_residualized {
             self.absorber.residualize(&mut rows, r, &opts, None, pool, ctx)?;
             rows_residualized = true;
         }
         let _ = rows_residualized;
-        // Raw-scale design row a_i = (x~_i + xbar if constant, 1 if constant); `scale` converts a raw
-        // meat to the standardized one: M_s(a,b) = M(a,b) / (sc_a*sc_b*sd_y^2).
         let xbar: Vec<f64> = kept.iter().map(|&j| cs.wmean[j]).collect();
+        // Design row a_i = (x~_i, 1 if constant), in the basis or not.
         let fill_row = |i: usize, a: &mut [f64]| {
-            let row = &rows[i * r..(i + 1) * r];
             for (p, &j) in kept.iter().enumerate() {
-                a[p] = row[j] + if report_constant { xbar[p] } else { 0.0 };
+                a[p] = rows[i * r + j];
+            }
+            if let Some(b) = &basis {
+                b.turn(&mut a[..k]);
             }
             if report_constant {
                 a[k] = 1.0;
             }
         };
         let sc: Vec<f64> = kept.iter().map(|&j| sd[j]).chain(report_constant.then_some(1.0)).collect();
-        let standardize_meat = |m: &mut [f64]| {
-            for a in 0..msize {
-                for b in 0..msize {
-                    m[a * msize + b] /= sc[a] * sc[b] * sd_y * sd_y;
-                }
+        let standardize = |v: &mut [f64]| {
+            for ab in 0..msize * msize {
+                v[ab] *= sc[ab / msize] * sc[ab % msize];
             }
+        };
+        // The meat of the raw rows on the standardized scale: M_s(a,b) = M(a,b) / (sc_a*sc_b*sd_y^2); in the
+        // basis, which is orthonormal, only the outcome has a scale.
+        let standardize_meat = |m: &mut [f64]| {
+            for ab in 0..msize * msize {
+                let scale = if basis.is_some() { 1.0 } else { sc[ab / msize] * sc[ab % msize] };
+                m[ab] /= scale * sd_y * sd_y;
+            }
+        };
+        let bread = vcov::inv_at_means(basis.as_ref().map_or(&inv_s, |b| &b.inner), k, msize, w.n_const());
+        // The variance in the basis, for the F test, and the rounding error of V where it can matter.
+        let (v_test, rounding) = (std::cell::RefCell::new(None), std::cell::Cell::new(0.0));
+        let posted = |v: Vec<f64>| match &basis {
+            Some(b) => {
+                let mut means = xbar.clone();
+                b.turn(&mut means);
+                let (mut out, error) = b.back(&v, msize, &means);
+                standardize(&mut out);
+                rounding.set(error);
+                v_test.replace(Some(v));
+                out
+            }
+            None => vcov::at_zero(v, k, msize, &means_s),
+        };
+        let sandwich = |meat: &[f64], scale: f64| {
+            if ill && basis.is_none() {
+                rounding.set(vcov::sandwich_rounding(&bread, meat, msize));
+            }
+            posted(vcov::sandwich(&bread, meat, msize, scale))
         };
         let mut extra: Vec<(&str, f64)> = Vec::new();
         let mut macros: Vec<(String, String)> = Vec::new();
@@ -737,7 +818,7 @@ impl Session {
             match &vce {
                 Vce::Unadjusted => {
                     let adj = big_n / df_r;
-                    v_s = bread.iter().map(|x| (rss_s / big_n) * adj * x).collect();
+                    v_s = posted(bread.iter().map(|x| (rss_s / big_n) * adj * x).collect());
                 }
                 Vce::Robust => {
                     let mut meat = vcov::robust_meat(n, msize, pool, |i, a| {
@@ -745,8 +826,10 @@ impl Session {
                         w.robust_mult(i, res_e(i))
                     });
                     standardize_meat(&mut meat);
-                    v_s = vcov::sandwich(&bread, &meat, msize, big_n / (big_n - df_a - df_m));
+                    v_s = sandwich(&meat, big_n / (big_n - df_a - df_m));
                 }
+                // One cluster: no variance, which reghdfe posts as 0.
+                Vce::Cluster(_) if g_min <= 1.0 => {}
                 Vce::Cluster(_) => {
                     let mut meat = if use_fe1_t {
                         if y_absorbed || k == 0 {
@@ -806,8 +889,9 @@ impl Session {
                         })?
                     };
                     standardize_meat(&mut meat);
-                    v_s = vcov::sandwich(&bread, &meat, msize, q_cluster);
+                    v_s = sandwich(&meat, q_cluster);
                     if self.clusters.len() > 1 && vcov::fix_psd(&mut v_s, msize, report_constant) {
+                        v_test.replace(None);
                         notes.push("Warning: VCV matrix was non-positive semi-definite; adjustment from Cameron, Gelbach & Miller applied.".to_string());
                     }
                 }
@@ -817,24 +901,19 @@ impl Session {
                     let hc3 = vce == Vce::Hc3;
                     let h_fe = stata_vce::fe_leverage(&self.terms, has_intercept, self.weights.as_deref(), n, ctx, pool)?;
                     let h_fe = vcov::to_row_order(&h_fe, self.absorber.row_order(), pool)?;
-                    let ginv: Vec<f64> = (0..k * k).map(|ab| inv_s[ab] / (sd[kept[ab / k]] * sd[kept[ab % k]])).collect();
+                    let ginv: Vec<f64> = match &basis {
+                        Some(b) => b.inner.clone(),
+                        None => (0..k * k).map(|ab| inv_s[ab] / (sd[kept[ab / k]] * sd[kept[ab % k]])).collect(),
+                    };
                     let fw = w.kind == WeightKind::Fweight;
                     let mut meat = vcov::robust_meat(n, msize, pool, |i, a| {
-                        let row = &rows[i * r..(i + 1) * r];
-                        let mut q = 0.0;
-                        for (p, &jp) in kept.iter().enumerate() {
-                            let mut acc = 0.0;
-                            for (c, &jc) in kept.iter().enumerate() {
-                                acc += ginv[p * k + c] * row[jc];
-                            }
-                            q += row[jp] * acc;
-                        }
-                        let h = h_fe[i] + w.wv(i) * q;
                         fill_row(i, a);
+                        let q: f64 = (0..k).map(|p| a[p] * (0..k).map(|c| ginv[p * k + c] * a[c]).sum::<f64>()).sum();
+                        let h = h_fe[i] + w.wv(i) * q;
                         stata_vce::hc_mult(hc3, res_e(i) * w.wv(i), if fw { w.wv(i) } else { 1.0 }, h)
                     });
                     standardize_meat(&mut meat);
-                    v_s = vcov::sandwich(&bread, &meat, msize, 1.0);
+                    v_s = sandwich(&meat, 1.0);
                 }
                 Vce::Crv3(_) => {
                     let cols = raw_cols.as_ref().expect("raw columns kept for CRV3");
@@ -951,27 +1030,22 @@ impl Session {
                     standardize_meat(&mut meat);
                     // reghdfe: no nested adjustment.
                     let adj = (big_n - 1.0) / (big_n - df_m - df_a) * g_min / (g_min - 1.0);
-                    v_s = vcov::sandwich(&bread, &meat, msize, adj);
-                    vcov::fix_psd(&mut v_s, msize, report_constant);
+                    v_s = sandwich(&meat, adj);
+                    if vcov::fix_psd(&mut v_s, msize, report_constant) {
+                        v_test.replace(None);
+                    }
                     extra.push(("dkraay_bw", bw_used as f64));
                 }
                 Vce::Kernel(_) => {
                     let plan = kplan.as_mut().expect("kernel plan built");
-                    // ivreghdfe on OLS: Z = X~ (no constant). The meat is taken on b_i = (x~_i, 1),
-                    // psd0/psda act on the x~ block (ivreghdfe's S), then a_i = T b_i.
+                    // ivreghdfe on OLS: Z = X~ (no constant); psd0/psda act on the x~ block (its S).
                     if plan.auto_pending {
                         let f: Vec<f64> = (0..n).map(|i| res_e(i) * kept.iter().map(|&j| rows[i * r + j]).sum::<f64>()).collect();
                         plan.resolve_auto(&f, big_n, pool);
                     }
                     let mut meat = plan.meat(1, msize, big_n, false, pool, |i, b| {
-                        let row = &rows[i * r..(i + 1) * r];
                         b[0] = res_e(i);
-                        for (p, &j) in kept.iter().enumerate() {
-                            b[1 + p] = row[j];
-                        }
-                        if report_constant {
-                            b[1 + k] = 1.0;
-                        }
+                        fill_row(i, &mut b[1..]);
                         w.wv(i)
                     })?;
                     if plan.psd != crate::api::Psd::None {
@@ -981,15 +1055,12 @@ impl Session {
                             meat[(ab / k) * msize + ab % k] = sx[ab];
                         }
                     }
-                    if report_constant {
-                        meat = shift_constant(&meat, msize, &xbar);
-                    }
                     standardize_meat(&mut meat);
                     let adj = match plan.n_clust() {
                         Some(g) => (big_n - 1.0) / (big_n - df_m - sdof) * g / (g - 1.0),
                         None => big_n / (big_n - df_m - sdof),
                     };
-                    v_s = vcov::sandwich(&bread, &meat, msize, adj);
+                    v_s = sandwich(&meat, adj);
                     notes.append(&mut plan.notes);
                 }
                 Vce::Conley(cv) => {
@@ -999,7 +1070,7 @@ impl Session {
                         res_e(i) * w.wv(i)
                     })?;
                     standardize_meat(&mut meat);
-                    v_s = vcov::sandwich(&bread, &meat, msize, big_n / (big_n - df_m - df_a));
+                    v_s = sandwich(&meat, big_n / (big_n - df_m - df_a));
                     extra.push(("cutoff", cutoff));
                 }
             }
@@ -1037,8 +1108,20 @@ impl Session {
         let mut f_stat = f64::NAN;
         let is_boot = matches!(vce, Vce::Bootstrap(_));
         if k > 0 {
-            let vkk = sub_block(&v_s, msize, &(0..k).collect::<Vec<_>>());
-            let (inv_v, dropped_v) = vcov::invsym_greedy(&vkk, k, 1e-9);
+            let v_test = v_test.into_inner();
+            // In the basis the coefficients are raw, but on the scale of the outcome.
+            let b_test = match (&basis, &v_test) {
+                (Some(b), Some(_)) => b.coefs(&beta).iter().map(|b| b / sd_y).collect(),
+                _ => b_s.clone(),
+            };
+            let vkk = sub_block(v_test.as_ref().unwrap_or(&v_s), msize, &(0..k).collect::<Vec<_>>());
+            let (inv_v, dropped_v) = vcov::invsym_greedy(&vkk, k, COLLINEAR_TOL);
+            if rounding.get() > SE_REL {
+                notes.push(format!(
+                    "warning: regressors are nearly collinear; the standard errors are accurate only to about {} times their size",
+                    fmt_e(rounding.get(), 1)
+                ));
+            }
             if dropped_v.iter().any(|&d| d) {
                 if is_boot {
                     notes.push("warning: missing chi2 statistic; dropped variables due to collinearity or too few clusters".to_string());
@@ -1046,7 +1129,7 @@ impl Session {
                     notes.push("warning: missing F statistic; dropped variables due to collinearity or too few clusters".to_string());
                 }
             } else {
-                let q: f64 = (0..k).map(|a| (0..k).map(|b| b_s[a] * inv_v[a * k + b] * b_s[b]).sum::<f64>()).sum();
+                let q: f64 = (0..k).map(|a| (0..k).map(|b| b_test[a] * inv_v[a * k + b] * b_test[b]).sum::<f64>()).sum();
                 if is_boot {
                     if q.is_finite() {
                         extra.push(("chi2", q));
@@ -1175,26 +1258,36 @@ impl Session {
                 crate::wildboot::reject_absorbed_cons(wb_hyp, nx)?;
             }
             let kept_pos: Vec<usize> = kept.iter().map(|&j| j - 1).chain(explicit_cons.then_some(nx)).collect();
-            let hyp_kept = crate::wildboot::filter_hypothesis_by_kept(wb_hyp, &kept_pos, k_all)?;
+            let mut hyp_kept = crate::wildboot::filter_hypothesis_by_kept(wb_hyp, &kept_pos, k_all)?;
 
+            // With a basis, all of it is about the coefficients there.
+            let mut means = xbar.clone();
+            if let Some(b) = &basis {
+                b.turn(&mut means);
+                let turned = |p: usize| match (p / k_eff, p % k_eff) {
+                    (a, c) if a < k && c < k => b.matrices().0[a * k + c],
+                    (a, c) => f64::from(u8::from(a == c)),
+                };
+                hyp_kept = crate::wildboot::turned_hypothesis(&hyp_kept, &(0..k_eff * k_eff).map(turned).collect::<Vec<_>>());
+            }
             let mut x_wb = par::alloc_vec(n * k_eff, 0.0)?;
+            let mut row = vec![0.0; msize];
             for i in 0..n {
-                let src = &rows[i * r..(i + 1) * r];
-                for (p, &j) in kept.iter().enumerate() {
-                    x_wb[i * k_eff + p] = src[j] + if explicit_cons { xbar[p] } else { 0.0 };
+                fill_row(i, &mut row);
+                for p in 0..k {
+                    x_wb[i * k_eff + p] = row[p] + if explicit_cons { means[p] } else { 0.0 };
                 }
                 if explicit_cons {
                     x_wb[i * k_eff + k] = 1.0;
                 }
             }
-            let mut inv_raw = vec![0.0; k * k];
-            for a in 0..k {
-                for b in 0..k {
-                    inv_raw[a * k + b] = inv_s[a * k + b] / (sd[kept[a]] * sd[kept[b]]);
-                }
-            }
-            let bread_wb = if explicit_cons { vcov::inv_ext(&inv_raw, k, &xbar, w.n_const()) } else { inv_raw };
-            let beta_wb: Vec<f64> = beta.iter().copied().chain(explicit_cons.then_some(b0)).collect();
+            let inv_raw = match &basis {
+                Some(b) => b.inner.clone(),
+                None => (0..k * k).map(|ab| inv_s[ab] / (sd[kept[ab / k]] * sd[kept[ab % k]])).collect(),
+            };
+            let bread_wb = if explicit_cons { vcov::inv_ext(&inv_raw, k, &means, w.n_const()) } else { inv_raw };
+            let coefs = basis.as_ref().map_or_else(|| beta.clone(), |b| b.coefs(&beta));
+            let beta_wb: Vec<f64> = coefs.into_iter().chain(explicit_cons.then_some(b0)).collect();
             let synth_const: Vec<crate::session::Term> = if self.terms.is_empty() && !report_constant {
                 vec![crate::session::Term {
                     factors: Vec::new(),
@@ -1260,9 +1353,17 @@ impl Session {
     }
 }
 
+/// Whether the regressors `kept` are so close to collinear that their cross products `g` (r x r) and the
+/// inverse of these for unit standard deviations `sd` lose too many digits.
+fn nearly_collinear(g: &[f64], r: usize, kept: &[usize], inv_s: &[f64], sd: &[f64]) -> bool {
+    let k = kept.len();
+    kept.iter().enumerate().any(|(p, &j)| g[j * r + j] / (sd[j] * sd[j]) * inv_s[p * k + p] > vcov::INFLATED)
+}
+
 /// Completes unweighted `Vce::Unadjusted` OLS estimation from the absorbed within-Gram matrix `g`,
 /// residual column energies `ss_res`, [`ColStats`], and [`Dof`]. Returns `Ok(None)` under a rare
-/// near-exact fit (`rss <= 1e-6 * g[0]`) so callers fall back to materialized residuals.
+/// near-exact fit (`rss <= 1e-6 * g[0]`), for nearly collinear regressors and for columns with a very large
+/// mean so callers fall back to materialized residuals.
 #[allow(clippy::too_many_arguments)]
 pub fn finish_unadjusted_from_gram(
     n: usize,
@@ -1284,7 +1385,11 @@ pub fn finish_unadjusted_from_gram(
     let sd = &cs.sd;
 
     let ctol = collinear_tol(s.tol);
-    let absorbed = stage1_absorbed(ss_res, &cs.sumsq, ctol);
+    let sizes = Sizes::of(cs, has_intercept);
+    if !sizes.hidden(ss_res, ctol).is_empty() {
+        return Ok(None);
+    }
+    let absorbed = sizes.explained(ss_res, ctol);
     let mut status = vec![STATUS_OK; nx];
     let y_absorbed = nx >= 1 && absorbed[0];
     if y_absorbed {
@@ -1300,7 +1405,7 @@ pub fn finish_unadjusted_from_gram(
     }
 
     let cand: Vec<usize> = (1..r).filter(|&j| status[j - 1] == STATUS_OK).collect();
-    let (dropped, inv_cand) = stage2_collinear(&g, r, &cand, sd);
+    let (dropped, inv_cand) = stage2_collinear(&g, r, &cand, sd, COLLINEAR_TOL);
     for (c, &j) in cand.iter().enumerate() {
         if dropped[c] {
             status[j - 1] = STATUS_COLLINEAR;
@@ -1310,6 +1415,9 @@ pub fn finish_unadjusted_from_gram(
     let kept: Vec<usize> = keep_pos.iter().map(|&c| cand[c]).collect();
     let k = kept.len();
     let inv_s = sub_block(&inv_cand, cand.len(), &keep_pos);
+    if nearly_collinear(&g, r, &kept, &inv_s, sd) && !y_absorbed {
+        return Ok(None);
+    }
 
     let sd_y = sd[0];
     let xy_s: Vec<f64> = kept.iter().map(|&j| g[j * r] / (sd[j] * sd_y)).collect();
@@ -1359,7 +1467,7 @@ pub fn finish_unadjusted_from_gram(
     let mut f_stat = f64::NAN;
     if k > 0 {
         let vkk = sub_block(&v_s, msize, &(0..k).collect::<Vec<_>>());
-        let (inv_v, dropped_v) = vcov::invsym_greedy(&vkk, k, 1e-9);
+        let (inv_v, dropped_v) = vcov::invsym_greedy(&vkk, k, COLLINEAR_TOL);
         if dropped_v.iter().any(|&d| d) {
             notes.push("warning: missing F statistic; dropped variables due to collinearity or too few clusters".to_string());
         } else {

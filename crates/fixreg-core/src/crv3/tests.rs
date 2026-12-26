@@ -367,9 +367,12 @@ fn interrupt_stops_the_refits() {
     let p = s.problem(Case { model: JkModel::Poisson, iv: false, weighted: false, offset: false, fe: Fe::Cross }, &zero);
     for threads in [1, 4] {
         let calls = Cell::new(0usize);
+        // Only the calling thread asks: the others may finish all refits while it asks 40 times. The first two
+        // calls come before the refits.
+        let after = if threads == 1 { 40 } else { 4 };
         let interrupt = || {
             calls.set(calls.get() + 1);
-            calls.get() > 40
+            calls.get() > after
         };
         let ctx = Ctx { threads, verbose: 0, interrupt: &interrupt, log: &discard };
         let r = with_pool(threads, |pool| leave_cluster_out(&p, &s.cluster, s.g, &ctx, pool)).unwrap();

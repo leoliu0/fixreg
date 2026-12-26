@@ -163,3 +163,79 @@ def test_fit_result_fields():
     v = out.state.vcov("hetero")
     assert v["kind"] == "hetero" and v["vcov"].shape == (1, 1)
     np.testing.assert_allclose(out.coef[0], np.polyfit(x - pd.Series(x).groupby(g).transform("mean"), y - pd.Series(y).groupby(g).transform("mean"), 1)[0], rtol=1e-10)
+
+
+def _panel(n_firm=60, n_year=8):
+    rng = np.random.default_rng(5)
+    firm, year = np.repeat(np.arange(n_firm), n_year), np.tile(np.arange(n_year), n_firm)
+    effects = rng.normal(size=n_firm)[firm] + rng.normal(size=n_year)[year]
+    x = np.round(rng.normal(size=firm.size) * 2**20) / 2**20
+    y = np.round((0.5 * x + effects + rng.normal(size=firm.size)) * 2**20) / 2**20
+    count = rng.poisson(np.exp(0.3 * x + 0.2 * effects))
+    return pd.DataFrame({"firm": firm, "year": year, "effects": effects, "x": x, "y": y, "count": count})
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("mean", [0.0, 1e3, 1e6])
+def test_variables_that_the_fixed_effects_explain_are_omitted(dtype, mean):
+    """At every mean, also if they have only the digits of single precision."""
+    df = _panel().assign(z=lambda d: (mean + d.effects).astype(dtype))
+    for fit, y in ((fixreg.feols, "y"), (fixreg.fepois, "count")):
+        with pytest.warns(UserWarning, match="multicollinearity") as caught:
+            m = fit(f"{y} ~ x + z | firm + year", df)
+        assert len(caught) == 1, [str(c.message) for c in caught]
+        assert list(m.coef().index) == ["x"]
+        assert m.coef()["x"] == pytest.approx(fit(f"{y} ~ x | firm + year", df).coef()["x"], abs=1e-6)
+
+
+@pytest.mark.parametrize("fe", ["", " | firm", " | firm + year"])
+@pytest.mark.parametrize("vcov", ["iid", "hetero", {"CRV1": "firm"}, {"CRV3": "firm"}])
+def test_a_large_mean_does_not_change_the_estimates(fe, vcov):
+    df = _panel().assign(far=lambda d: d.x + 2.0**20, y_far=lambda d: d.y + 2.0**20)
+    for fit, y, y_far in ((fixreg.feols, "y", "y_far"), (fixreg.fepois, "count", "count")):
+        near = fit(f"{y} ~ x{fe}", df, vcov=vcov, fixef_tol=1e-10)
+        far = fit(f"{y_far} ~ far{fe}", df, vcov=vcov, fixef_tol=1e-10)
+        assert far.coef()["far"] == pytest.approx(near.coef()["x"], rel=1e-6)
+        assert far.se()["far"] == pytest.approx(near.se()["x"], rel=1e-6)
+
+
+@pytest.mark.parametrize("seed", [19, 73, 127, 211])
+def test_slopes_with_few_rows_and_uneven_weights_match_dense_least_squares(seed):
+    """Up to 0.6.3 these estimates were off by up to 0.2 standard errors."""
+    r = np.random.default_rng(seed)
+    n, per = int(r.integers(60, 400)), int(r.integers(2, 6))
+    d = pd.DataFrame({"f": r.integers(0, max(2, n // per), n), "g": r.integers(0, max(2, n // (per * 4)), n), "h": r.integers(0, 6, n)})
+    scale = 10.0 ** r.integers(-3, 4)
+    d["z"], d["v"] = (r.normal(size=n) + r.choice([0, 0, 30, 3000])) * scale, r.normal(size=n)
+    d["x1"], d["x2"] = r.normal(size=n) + 0.2 * d.f % 3, r.normal(size=n) + 0.1 * d.v * d.h
+    d["w"] = 10.0 ** r.uniform(-2, 2, n)
+    d["y"] = 0.3 * d.x1 - 0.2 * d.x2 + 0.01 * d.f + d.v * d.h / 7 + r.normal(size=n)
+
+    def levels(c):
+        return (d[c].to_numpy()[:, None] == np.unique(d[c])).astype(float)
+
+    f, w = levels("f"), np.sqrt(d.w.to_numpy())[:, None]
+    fe = np.c_[f, f * d.z.to_numpy()[:, None], levels("g")] * w
+    size = np.linalg.norm(fe, axis=0)
+    u, s, _ = np.linalg.svd(fe[:, size > 0] / size[size > 0], full_matrices=False)
+    u = u[:, s > 1e-10 * s[0]]
+    rest = d[["y", "x1", "x2"]].to_numpy() * w
+    for _ in range(2):
+        rest = rest - u @ (u.T @ rest)
+    y, x = rest[:, 0], rest[:, 1:]
+    inv = np.linalg.inv(x.T @ x)
+    b = inv @ x.T @ y
+    e = y - x @ b
+    se = np.sqrt(np.diag(inv @ (x.T * e**2) @ x @ inv))
+    m = fixreg.feols("y ~ x1 + x2 | f[z] + g", d, weights="w", vcov="HC1", ssc=fixreg.ssc(k_adj=False, G_adj=False), fixef_rm="none")
+    assert np.all(np.abs(m.coef().to_numpy() - b) < 1e-7 * se)
+    ratio = m.se().to_numpy() / se
+    assert abs(ratio[0] / ratio[1] - 1) < 1e-7
+
+
+def test_an_outcome_that_the_fixed_effects_explain():
+    df = _panel().assign(z=lambda d: d.firm / 7.0, one=1.0)
+    for y in ("z", "one"):
+        with pytest.warns(UserWarning, match="explain the dependent variable"):
+            m = fixreg.feols(f"{y} ~ x | firm", df)
+        assert abs(m.coef()["x"]) < 1e-12

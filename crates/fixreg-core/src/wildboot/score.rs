@@ -13,6 +13,7 @@ use super::{
 use crate::absorber::{Absorber, SolveOpts};
 use crate::api::{Ctx, Family, GlmCollinear};
 use crate::error::RfError;
+use crate::level_basis::in_level_bases;
 use crate::glm::check;
 use crate::glm::family;
 use crate::glm::irls::{self, IrlsCfg, START_INNER_TOL, fmt_e};
@@ -370,6 +371,8 @@ fn linear_score_common(cfg: LinearScoreCfg<'_>, absorber: Option<&mut dyn Absorb
 
 /// Runs wild score bootstrap for GLM (Poisson PPML or Logit).
 pub(crate) fn glm_score(input: GlmScoreInput<'_>, mut absorber: Option<&mut dyn Absorber>, ctx: &Ctx, pool: &Pool) -> Result<WildBootResult, RfError> {
+    let terms = in_level_bases(input.terms, input.n, pool)?.terms;
+    let input = GlmScoreInput { terms: &terms, ..input };
     input.spec.validate(input.hyp.q)?;
     if input.hyp.k != input.k {
         return Err(RfError::InvalidInput("wildboot: hypothesis column count does not match kept regressors".into()));
@@ -786,9 +789,10 @@ fn restricted_glm_fit<'b, 'obj>(
             x: x_new,
             cols: (0..m).collect(),
             sd_x,
+            center: vec![0.0; m],
             off: Some(off_new),
             tw: input.tw.map(<[f64]>::to_vec),
-            pre_const_lny: None,
+            pre_const_lny: None, raw: None,
         };
         let highest = 1e-12_f64.max((0.1 * input.glm_tol).min(input.fixef_tol));
         let cfg = IrlsCfg {
@@ -818,7 +822,7 @@ fn restricted_glm_fit<'b, 'obj>(
         };
         let abs = absorber.ok_or_else(|| RfError::Internal("wildboot GLM restricted fit requires absorber when FEs exist".into()))?;
         let out = irls::irls(abs, &d, &mut mu, &mut eta, &cfg, pool, ctx)?;
-        let gap = check::total_gap(&d, &mu, &eta, input.terms, abs.row_order(), false, pool);
+        let gap = check::total_gap(&d, &mu, &eta, &[], input.terms, abs.row_order(), false, pool);
         if !(out.converged && gap <= check::TOTAL_GAP) {
             return Err(RfError::Code(430, format!("wild bootstrap: the fit under the null hypothesis has not converged (its fitted totals are off by {})", fmt_e(gap, 1))));
         }

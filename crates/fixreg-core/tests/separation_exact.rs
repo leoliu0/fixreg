@@ -16,6 +16,10 @@
 //! seven are nearly separated or nearly collinear: 7016, 7029 and 7055 came back with coefficients off by up
 //! to 10 % (with y and the weights spread out, 7016, 173 and 326 have no fit that can be told in double
 //! precision), and 320 and 448 failed with an error about the weights.
+//! `sep_near_copies.csv` has regressors that nearly equal others, next to some with very uneven values
+//! (`gen_sep_near_copies.py`). Earlier versions dropped up to 5 observations that are not separated, kept
+//! a regressor that they omit without the check, or found no fit. `sep_rounding.csv` has such models in which
+//! rounding decides whether a regressor is omitted.
 
 use fixreg_core::engine::{GlmEngineOpts, glm_fit};
 use fixreg_core::fit::{self, FactorCol, FeTerm, FitInput, FitSpec, FixefRm, Flavor, Model};
@@ -24,6 +28,7 @@ use fixreg_core::{
     WeightKind,
 };
 
+#[derive(Clone)]
 struct Problem {
     id: usize,
     n_lp: usize,
@@ -33,6 +38,8 @@ struct Problem {
     kept: Vec<bool>,
     /// Slope variable of the first FE.
     slope: Option<Vec<f64>>,
+    /// The first FE has the slope only.
+    slope_only: bool,
     noconstant: bool,
     weights: Option<Vec<f64>>,
     offset: Option<Vec<f64>>,
@@ -61,7 +68,7 @@ fn spread(mut p: Problem) -> Problem {
 fn problems() -> Vec<Problem> {
     let files = match std::env::var("SEP_FILE") {
         Ok(f) => vec![f],
-        Err(_) => ["sep_random", "sep_random_more", "sep_hard"].map(|f| format!("{}/tests/data/{f}.csv", env!("CARGO_MANIFEST_DIR"))).to_vec(),
+        Err(_) => ["sep_random", "sep_random_more", "sep_hard", "sep_near_copies"].map(|f| format!("{}/tests/data/{f}.csv", env!("CARGO_MANIFEST_DIR"))).to_vec(),
     };
     let text: String = files.iter().map(|f| std::fs::read_to_string(f).unwrap()).collect();
     parse(&text)
@@ -84,6 +91,7 @@ fn parse(text: &str) -> Vec<Problem> {
                 y: nums(f[4 + nfe + k]),
                 kept: f[5 + nfe + k].chars().map(|c| c == '1').collect(),
                 slope: (f.get(6 + nfe + k) == Some(&"S")).then(|| nums(f[7 + nfe + k])),
+                slope_only: false,
                 noconstant: f.get(6 + nfe + k) == Some(&"Z"),
                 weights: None,
                 offset: None,
@@ -157,7 +165,7 @@ fn fit_by(path: Path, p: &Problem, on: &[usize], relu: bool, tol: f64, threads: 
     let prep = Prep {
         n: y.len(),
         factors: codes.iter().map(|c| FactorValues::Num(c)).collect(),
-        absorb: (0..codes.len()).map(|q| AbsorbTerm { factors: vec![q], intercept: true, slopes: if q == 0 && slope.is_some() { vec![0] } else { vec![] }, save: false }).collect(),
+        absorb: (0..codes.len()).map(|q| AbsorbTerm { factors: vec![q], intercept: q > 0 || !p.slope_only, slopes: if q == 0 && slope.is_some() { vec![0] } else { vec![] }, save: false }).collect(),
         slope_vars: slope.iter().map(Vec::as_slice).collect(),
         weights: weights.as_deref(),
         weight_kind: if weights.is_some() { WeightKind::Pweight } else { WeightKind::None },
@@ -347,6 +355,45 @@ fn python_ir_check_drops_exactly_the_separated_observations() {
     assert!(25 * unsure < n, "{unsure} fits were not sure of the right sample");
 }
 
+/// Regressors that are next to combinations of the others: rounding decides, and so the processor, which of
+/// them are omitted. The estimates must be those of the model without them. A version that found one of them
+/// collinear only after the fit gave coefficients of neither model.
+#[test]
+fn estimates_are_those_of_the_model_without_the_omitted_regressors() {
+    let all = parse(&std::fs::read_to_string(format!("{}/tests/data/sep_rounding.csv", env!("CARGO_MANIFEST_DIR"))).unwrap());
+    let (mut bad, mut compared) = (Vec::new(), 0usize);
+    for p in all.iter().cloned().chain(all.iter().cloned().map(spread)) {
+        let every: Vec<usize> = (0..p.y.len()).collect();
+        let want: Vec<usize> = every.iter().copied().filter(|&i| p.kept[i]).collect();
+        for path in [Path::Newton, Path::Irls, Path::Mu] {
+            if path == Path::Irls && p.weights.is_some() {
+                continue;
+            }
+            // Some have no fit in double precision.
+            let Ok((got, Some(res), true)) = fit_by(path, &p, &every, true, 1e-8, 1) else { continue };
+            assert_eq!(got, want, "{} {path:?}", p.id);
+            let (b, se) = estimates(&res);
+            let mut without = p.clone();
+            (0..p.x.len()).filter(|&j| se[j] == 0.0).for_each(|j| without.x[j].fill(0.0));
+            let Ok((_, truth)) = tight_fit(&without, &want, false, 1) else { continue };
+            let (tb, tse) = estimates(&truth);
+            if (0..b.len()).any(|j| (se[j] == 0.0) != (tse[j] == 0.0)) {
+                continue;
+            }
+            compared += 1;
+            let claim = stated_accuracy(&res).unwrap_or(0.0) + stated_accuracy(&truth).unwrap_or(0.0);
+            for j in 0..b.len() {
+                if (b[j] - tb[j]).abs() > (1e-5 + claim) * tb[j].abs().max(tse[j]) {
+                    bad.push(format!("{} {path:?}: b[{j}] {} vs {}, without {:?}", p.id, b[j], tb[j], (0..p.x.len()).filter(|&j| se[j] == 0.0).collect::<Vec<_>>()));
+                }
+            }
+        }
+    }
+    println!("{compared} fits compared");
+    assert!(bad.is_empty(), "{} failures:\n{}", bad.len(), bad.join("\n"));
+    assert!(compared >= 6, "only {compared} fits compared");
+}
+
 fn check_paths(what: &str, all: &[Problem]) {
     let (mut bad, mut open, mut unsure) = (Vec::new(), 0usize, 0usize);
     for p in all {
@@ -395,13 +442,23 @@ fn check_paths(what: &str, all: &[Problem]) {
                 if !sure {
                     continue;
                 }
-                bad.push(format!("{} {path:?}: a fit, though there is none at any tolerance on the right sample", p.id));
+                bad.push(format!("{} {path:?}: a fit, though there is none at any tolerance on the right sample: {:?}", p.id, estimates(&res)));
                 continue;
             };
             // A fit may be less accurate if it says so, and by how much; so may the tight one.
             let claim = stated_accuracy(&res).unwrap_or(0.0) + stated_accuracy(truth).unwrap_or(0.0);
             let claim_se = stated_se_accuracy(&res).unwrap_or(0.0) + stated_se_accuracy(truth).unwrap_or(0.0);
-            let ((got_b, got_se), (b, se)) = (estimates(&res), estimates(truth));
+            let ((got_b, got_se), (mut b, mut se)) = (estimates(&res), estimates(truth));
+            // Another regressor is omitted: a fault, and a worse one if the estimates are not those of the model without
+            // it, which follow.
+            let omitted: Vec<usize> = (0..p.x.len()).filter(|&j| got_se[j] == 0.0 && se[j] > 0.0).collect();
+            if !omitted.is_empty() {
+                bad.push(format!("{} {path:?}: omits regressors {omitted:?}", p.id));
+                let mut smaller = p.clone();
+                omitted.iter().for_each(|&j| smaller.x[j].fill(0.0));
+                let Ok((_, truth)) = tight_fit(&smaller, &want, false, 1) else { continue };
+                (b, se) = estimates(&truth);
+            }
             for (j, (u, v)) in got_b.iter().zip(&b).enumerate() {
                 // That of a fit that is all but perfect is rounding error.
                 if (got_se[j] - se[j]).abs() > (5e-5 + claim_se) * se[j] + 1e-9 * v.abs() {
@@ -496,6 +553,7 @@ fn nearly_separated(tiny: f64, slope: bool) -> Problem {
         y,
         kept: odd.iter().map(|&odd| !(odd && tiny == 0.0)).collect(),
         slope: None,
+        slope_only: false,
         noconstant: false,
         weights: None,
         offset: None,
@@ -555,6 +613,42 @@ fn what_cannot_be_told_is_not_dropped() {
     }
 }
 
+/// A regressor that differs from its value where y > 0 only in observations with y = 0, by anything from 1e-10
+/// to 100. All of these are separated. Those with small values hardly moved during the fit, stayed when it
+/// dropped the others, and it went on without end.
+#[test]
+fn values_of_any_size_separate_observations() {
+    let mut state = 11u64;
+    let mut unit = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 33) as f64 + 0.5) / (1u64 << 31) as f64
+    };
+    let mut all = Vec::new();
+    for (id, (fes, level)) in [(0usize, 0.0), (0, 3.0), (1, 0.0), (1, 1.0), (2, 0.0), (2, -40.0)].into_iter().enumerate() {
+        let n = 3000;
+        let mut p = Problem { id, n_lp: 0, codes: vec![vec![]; fes], x: vec![vec![]; 3], y: vec![], kept: vec![], slope: None, slope_only: false, noconstant: false, weights: None, offset: None };
+        for i in 0..n {
+            let g = [(i % 40) as f64, (i / 40 % 25) as f64];
+            p.codes.iter_mut().zip(g).for_each(|(c, g)| c.push(g));
+            let (a, b, u) = (unit() - 0.5, unit() - 0.5, unit());
+            let zero = u < 0.5 + 0.3 * a;
+            p.y.push(if zero { 0.0 } else { (0.5 * a + 0.02 * g[0] + 2.0 * unit()).exp() });
+            let sep = zero && unit() < 0.03;
+            let apart = if sep { 10f64.powf(-10.0 + 12.0 * unit()) } else { 0.0 };
+            // With one fixed effect a value for each of its levels, if any.
+            let value = if fes == 1 { level * g[0] } else { level };
+            for (x, v) in p.x.iter_mut().zip([a, value + apart, b]) {
+                x.push(v);
+            }
+            p.n_lp += usize::from(sep);
+            p.kept.push(!sep);
+        }
+        assert!(p.n_lp > 20);
+        all.push(p);
+    }
+    check_paths("values of any size", &all);
+}
+
 /// Models with nearly identical regressors whose difference is what separates observations. Double precision
 /// cannot prove that, and the check used to report such samples as complete: N counted the separated
 /// observations, and the standard errors were up to 0.23 percent too small without a warning.
@@ -582,4 +676,131 @@ fn separated_observations_are_not_kept_in_silence() {
         }
     }
     assert!(warned > 0, "nothing left to warn about");
+}
+
+/// Copies of a regressor. One that differs from it only in observations with y = 0 separates these, however small
+/// the difference. One that differs by the rounding of its values is omitted, the later of the two in any order of
+/// the observations: with a tolerance of the size of such differences, rounding errors chose which one was, and
+/// whether.
+#[test]
+fn copies_of_a_regressor_are_omitted_unless_they_separate_observations() {
+    let mut state = 5u64;
+    let mut unit = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 33) as f64 + 0.5) / (1u64 << 31) as f64
+    };
+    for fes in 0..3usize {
+        let n = 600;
+        let mut p = Problem { id: fes, n_lp: 0, codes: vec![vec![]; fes], x: vec![vec![]; 2], y: vec![], kept: vec![true; n], slope: None, slope_only: false, noconstant: false, weights: None, offset: None };
+        for i in 0..n {
+            p.codes.iter_mut().zip([i % 12, i / 12 % 10]).for_each(|(c, g)| c.push(g as f64));
+            let (a, b) = (unit() - 0.5, unit() - 0.5);
+            p.y.push(if unit() < 0.3 { 0.0 } else { (0.5 * a - 0.3 * b + 0.02 * (i % 12) as f64 + unit()).exp() });
+            p.x[0].push(a);
+            p.x[1].push(b);
+        }
+        let every: Vec<usize> = (0..n).collect();
+        let backwards: Vec<usize> = every.iter().rev().copied().collect();
+        let odd: Vec<bool> = p.y.iter().map(|&y| y == 0.0 && unit() < 0.2).collect();
+        let with = |copy: Vec<f64>| Problem { codes: p.codes.clone(), x: vec![p.x[0].clone(), p.x[1].clone(), copy], y: p.y.clone(), kept: p.kept.clone(), slope: None, weights: None, offset: None, ..p };
+        // (the copy, the observations that remain)
+        let mut cases: Vec<(Vec<f64>, Vec<usize>)> = [1e5, 1e6, 3e6].map(|digits| (p.x[0].iter().map(|a| (a * digits).round() / digits).collect(), every.clone())).into();
+        for apart in [1e-6, 1e-5] {
+            let copy = p.x[0].iter().zip(&odd).map(|(a, &odd)| a + if odd { apart } else { 0.0 }).collect();
+            cases.push((copy, every.iter().copied().filter(|&i| !odd[i]).collect()));
+        }
+        for (case, (copy, want)) in cases.into_iter().enumerate() {
+            let (right_b, right_se) = estimates(&tight_fit(&p, &want, false, 1).unwrap().1);
+            let q = with(copy);
+            for path in [Path::Newton, Path::Irls, Path::Mu] {
+                for on in [&every, &backwards] {
+                    let what = format!("{fes} fixed effects, copy {case}, {path:?}");
+                    let (mut kept, res, _) = fit_by(path, &q, on, true, 1e-10, 1).unwrap();
+                    kept.sort_unstable();
+                    assert_eq!(kept, want, "{what}");
+                    let (b, se) = estimates(&res.unwrap());
+                    assert_eq!((b[2], se[2]), (0.0, 0.0), "{what}: the copy is in the model");
+                    for j in 0..2 {
+                        assert!((b[j] - right_b[j]).abs() < 1e-6 * right_se[j] && (se[j] / right_se[j] - 1.0).abs() < 1e-6, "{what}: {} ({}) vs {} ({})", b[j], se[j], right_b[j], right_se[j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Slopes of a fixed effect, with its intercept and without, that separate observations or do not: the sample is known,
+/// and the estimates are those of the model with the slopes as regressors.
+#[test]
+fn slopes_separate_what_the_same_regressors_do() {
+    let mut state = 9u64;
+    let mut unit = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 33) as f64 + 0.5) / (1u64 << 31) as f64
+    };
+    let (n, firms) = (600usize, 12usize);
+    // Slopes without intercepts and with them; the year effects, which contain the constant.
+    for (slope_only, years) in [(true, true), (true, false), (false, true), (false, false)] {
+        let firm = |i: usize| i % firms;
+        let (mut x, mut z, mut y) = (vec![], vec![], vec![]);
+        for i in 0..n {
+            x.push(unit() - 0.5);
+            z.push(unit() - 0.5);
+            y.push(if unit() < 0.35 { 0.0 } else { (0.6 * x[i] + 0.3 * z[i] + 0.03 * (i / firms % 10) as f64 + unit()).exp() });
+        }
+        let mut apart = vec![false; n];
+        for i in 0..n {
+            match firm(i) {
+                // Only zero outcomes, slopes of both signs: an intercept separates them all, a slope none.
+                0 => (y[i], apart[i]) = (0.0, !slope_only),
+                // Slopes of one sign: separated either way.
+                1 => (y[i], z[i], apart[i]) = (0.0, z[i].abs() + 0.1, true),
+                2 => (y[i], z[i], apart[i]) = (0.0, -z[i].abs() - 0.1, true),
+                // 0 where y > 0, and above it elsewhere, by next to nothing for some.
+                3 if y[i] > 0.0 => z[i] = 0.0,
+                3 => (z[i], apart[i]) = (z[i].abs() * [1.0, 1e-4, 1e-8][i / firms % 3], true),
+                // The same around another value, which only an intercept can take up.
+                4 if y[i] > 0.0 => z[i] = 0.75,
+                4 => (z[i], apart[i]) = (0.75 + 0.1 * unit(), !slope_only),
+                // On both sides of the value: none.
+                5 if y[i] > 0.0 => z[i] = 0.0,
+                _ => {}
+            }
+        }
+        // A regressor that is 1 where y > 0 and more elsewhere, which separates if there is a constant.
+        let mut level = vec![1.0; n];
+        for i in (0..n).filter(|&i| firm(i) == 6 && y[i] == 0.0) {
+            level[i] += unit();
+            apart[i] = !slope_only || years;
+        }
+        let codes: Vec<Vec<f64>> = [Some((0..n).map(|i| firm(i) as f64).collect()), years.then(|| (0..n).map(|i| (i / firms % 10) as f64).collect())].into_iter().flatten().collect();
+        let kept: Vec<bool> = apart.iter().map(|a| !a).collect();
+        let p = Problem { id: 0, n_lp: 0, codes, x: vec![x.clone(), level.clone()], y: y.clone(), kept, slope: Some(z.clone()), slope_only, noconstant: false, weights: None, offset: None };
+        let want: Vec<usize> = (0..n).filter(|&i| !apart[i]).collect();
+        // The reference: slopes as regressors, for the levels that have any left.
+        let mut listed = vec![x, level];
+        for g in 0..firms {
+            if want.iter().any(|&i| firm(i) == g && z[i] != 0.0) {
+                listed.push((0..n).map(|i| if firm(i) == g { z[i] } else { 0.0 }).collect());
+            }
+        }
+        let codes: Vec<Vec<f64>> = p.codes[usize::from(slope_only)..].to_vec();
+        let noconstant = codes.is_empty();
+        let reference = Problem { id: 0, n_lp: 0, codes, x: listed, y, kept: vec![true; n], slope: None, slope_only: false, noconstant, weights: None, offset: None };
+        let (right_b, right_se) = estimates(&fit(&reference, &want, false, 1e-12, 1).unwrap().1);
+        let (every, backwards): (Vec<usize>, Vec<usize>) = ((0..n).collect(), (0..n).rev().collect());
+        for path in [Path::Newton, Path::Irls, Path::Mu, Path::Fixest, Path::Alone] {
+            for on in [&every, &backwards] {
+                let what = format!("slope only {slope_only}, years {years}, {path:?}");
+                let (mut got, res, sure) = fit_by(path, &p, on, true, 1e-11, 1).unwrap();
+                got.sort_unstable();
+                assert_eq!(got, want, "{what}");
+                assert!(sure, "{what}: not sure");
+                let Some(res) = res else { continue };
+                let (b, se) = estimates(&res);
+                println!("{what}: {} observations, {} ({}), as regressors {} ({})", want.len(), b[0], se[0], right_b[0], right_se[0]);
+                assert!((b[0] - right_b[0]).abs() < 1e-6 * right_se[0] && (se[0] / right_se[0] - 1.0).abs() < 1e-6, "{what}: {} ({}) vs {} ({})", b[0], se[0], right_b[0], right_se[0]);
+            }
+        }
+    }
 }

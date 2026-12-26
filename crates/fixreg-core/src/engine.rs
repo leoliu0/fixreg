@@ -12,10 +12,11 @@ use crate::absorber::SolveOpts;
 use crate::api::{Ctx, DofOptions, EstResult, Family, GlmCollinear, GlmConvention, GlmOptions, Guess, IvOptions, Layout, Separation, Spec, WeightKind};
 use crate::dof;
 use crate::error::RfError;
+use crate::explained::{self, Sizes};
 use crate::fe_recovery;
-use crate::glm::GlmEngineExtra;
+use crate::glm::{GlmEngineExtra, wls};
 use crate::hac;
-use crate::ols::{STATUS_ABSORBED, STATUS_COLLINEAR, STATUS_OK, Weights, stage1_absorbed, sub_block};
+use crate::ols::{STATUS_ABSORBED, STATUS_COLLINEAR, STATUS_OK, Weights, sub_block};
 use crate::ols::stata_vce;
 use crate::par::{self, CHUNK, Pool};
 use crate::session::Session;
@@ -157,6 +158,9 @@ pub struct OlsEngineOut {
     pub v_unscaled: Vec<f64>,
     /// Raw meat matrix (size `msize x msize`), when computed (`None` for `EngineVce::Ols`).
     pub meat_raw: Option<Vec<f64>>,
+    /// Bound on the relative rounding error of the variances in `v_unscaled`, where nearly collinear
+    /// regressors or ones far from 0 can make it matter (0 elsewhere): worth a warning if above 1e-6.
+    pub v_rounding: f64,
     pub n_clust: Option<f64>,
     pub clust_counts: Vec<f64>,
     /// For `Cluster { per_subset_g_adj: true }`: `(1-based dim indices, n_groups)` per subset.
@@ -354,6 +358,20 @@ fn extend_const_inv(inv: &[f64], k: usize, xbar: &[f64], n_c: f64) -> Vec<f64> {
     vcov::inv_ext(inv, k, xbar, n_c)
 }
 
+/// The cross products `meat` (m x m) of scores of the regressors as they are, from those of regressors net of
+/// their `means` (if m > k, with the constant last) and in terms of `basis`, if any.
+fn meat_as_is(meat: &[f64], k: usize, m: usize, means: &[f64], basis: Option<&vcov::Basis>) -> Vec<f64> {
+    let s = |a: usize, b: usize| match (a < k, b < k) {
+        (true, true) => basis.map_or(f64::from(u8::from(a == b)), |t| t.matrices().1[b * k + a]),
+        (true, false) => means[a],
+        (false, _) => f64::from(u8::from(a == b)),
+    };
+    let half: Vec<f64> = (0..m * m).map(|p| (0..m).map(|c| s(p / m, c) * meat[c * m + p % m]).sum()).collect();
+    let mut out: Vec<f64> = (0..m * m).map(|p| (0..m).map(|c| half[p / m * m + c] * s(p % m, c)).sum()).collect();
+    vcov::make_symmetric(&mut out, m);
+    out
+}
+
 /// Core OLS / FE-OLS estimation engine over an initialized `Session`.
 ///
 /// `rows` has size `sess.n() * (1 + nx)` in [`Session::row_order`] with layout `[y, x_0..x_{nx-1}]`.
@@ -435,8 +453,8 @@ fn ols_fit_in_pool(sess: &mut Session, rows: &mut [f64], nx: usize, opts: &OlsEn
 
     // Residualize or center.
     let want_coefs = has_terms && (opts.want_d || (opts.want_fe && sess.terms.iter().any(|t| t.save)));
-    let (ic, solve_coefs) = if has_terms {
-        let sopts = SolveOpts { tol: opts.tol, maxiter: opts.maxiter, want_coefs };
+    let sopts = SolveOpts { tol: opts.tol, maxiter: opts.maxiter, want_coefs };
+    let (ic, mut solve_coefs) = if has_terms {
         let info = sess.absorber.residualize(rows, r, &sopts, None, pool, ctx)?;
         (info.iterations, info.coefs)
     } else {
@@ -464,13 +482,19 @@ fn ols_fit_in_pool(sess: &mut Session, rows: &mut [f64], nx: usize, opts: &OlsEn
     };
     ctx.check()?;
 
-    let (mut g, ss_res) = stats::gram(rows, r, w.wv.as_deref(), pool);
+    let (mut g, mut ss_res) = stats::gram(rows, r, w.wv.as_deref(), pool);
 
     // Stage 1 (with FEs): check if dependent variable or remaining regressors are absorbed by FEs.
     let mut y_absorbed = false;
     if has_terms {
         let ctol = crate::ols::collinear_tol(opts.tol);
-        let absorbed = stage1_absorbed(&ss_res, &cs.sumsq, ctol);
+        let sizes = Sizes::of(&cs, sess.has_intercept());
+        let hidden = sizes.hidden(&ss_res, ctol);
+        if !hidden.is_empty() {
+            explained::solve_again(sess.absorber.as_mut(), rows, r, &hidden, &sopts, solve_coefs.as_mut(), pool, ctx)?;
+            (g, ss_res) = stats::gram(rows, r, w.wv.as_deref(), pool);
+        }
+        let absorbed = sizes.explained(&ss_res, ctol);
         y_absorbed = nx >= 1 && absorbed[0];
         if y_absorbed {
             pool.install(|| rows.par_chunks_mut(r).for_each(|row| row[0] = 0.0));
@@ -510,9 +534,26 @@ fn ols_fit_in_pool(sess: &mut Session, rows: &mut [f64], nx: usize, opts: &OlsEn
     let k = kept.len();
     let inv_xx = sub_block(&inv_cand, kc, &keep_pos);
 
-    // Solve beta on raw scale.
-    let xy: Vec<f64> = kept.iter().map(|&j| g[(1 + j) * r]).collect();
-    let beta_kept: Vec<f64> = (0..k).map(|a| (0..k).map(|b| inv_xx[a * k + b] * xy[b]).sum()).collect();
+    // Solve beta on raw scale. The cross products of nearly collinear regressors have lost digits that the
+    // regressors have: these take a QR factorization, and the variances an orthonormal basis.
+    let g_kept = sub_block(&g_cand, kc, &keep_pos);
+    let ill = vcov::inflation(&g_kept, &inv_xx, k, &[], 0.0) > vcov::INFLATED;
+    let beta_kept: Vec<f64> = if ill {
+        let cols: Vec<usize> = kept.iter().map(|&j| 1 + j).collect();
+        wls::qr_coefs(rows, r, 0, &cols, w.wv.as_deref(), pool)
+    } else {
+        let xy: Vec<f64> = kept.iter().map(|&j| g[(1 + j) * r]).collect();
+        (0..k).map(|a| (0..k).map(|b| inv_xx[a * k + b] * xy[b]).sum()).collect()
+    };
+    let basis = if ill {
+        let net = |i: usize, a: &mut [f64]| {
+            a.iter_mut().zip(&kept).for_each(|(a, &j)| *a = rows[i * r + 1 + j]);
+            w.wv(i)
+        };
+        vcov::Basis::new(&g_kept, k, &vec![false; k], n, net, pool)
+    } else {
+        None
+    };
     let mut beta = vec![0.0; nx];
     for (a, &j) in kept.iter().enumerate() {
         beta[j] = beta_kept[a];
@@ -523,7 +564,28 @@ fn ols_fit_in_pool(sess: &mut Session, rows: &mut [f64], nx: usize, opts: &OlsEn
     let bread_has_cons = has_const || (has_terms && opts.report_constant);
     let b0 = if bread_has_cons { cs.wmean[0] - xbar_kept.iter().zip(&beta_kept).map(|(m, b)| m * b).sum::<f64>() } else { 0.0 };
     let msize = k + usize::from(bread_has_cons);
-    let bread = if bread_has_cons { extend_const_inv(&inv_xx, k, &xbar_kept, w.n_const()) } else { inv_xx.clone() };
+    let means: &[f64] = if bread_has_cons { &xbar_kept } else { &[] };
+    // Of the regressors in the basis, if any, net of their means, and that of the mean outcome.
+    let inner = basis.as_ref().map_or(&inv_xx, |b| &b.inner);
+    let bread_at_means = vcov::inv_at_means(inner, k, msize, w.n_const());
+    // The variance of the coefficients and the constant from that at the means, and its rounding error.
+    let at_zero = |v: Vec<f64>| match &basis {
+        Some(b) => {
+            let mut turned = xbar_kept.clone();
+            b.turn(&mut turned);
+            b.back(&v, msize, &turned)
+        }
+        None => (vcov::at_zero(v, k, msize, means), 0.0),
+    };
+    let bread = if basis.is_some() {
+        at_zero(bread_at_means.clone()).0
+    } else if bread_has_cons {
+        extend_const_inv(&inv_xx, k, &xbar_kept, w.n_const())
+    } else {
+        inv_xx.clone()
+    };
+    // Regressors far from 0 are next to collinear with the constant: sums over them net of their means.
+    let net = basis.is_some() || vcov::inflation(&g_kept, &inv_xx, k, means, w.n_const()) > vcov::INFLATED;
 
     // Residuals e = y~ - X~ beta (in `row_order`), plus rss = sum w_v e^2.
     let need_e = opts.want_resid || !matches!(opts.vce, EngineVce::Ols);
@@ -562,7 +624,7 @@ fn ols_fit_in_pool(sess: &mut Session, rows: &mut [f64], nx: usize, opts: &OlsEn
         let gxx: f64 = kept.iter().zip(&beta_kept).map(|(&ja, ba)| ba * kept.iter().zip(&beta_kept).map(|(&jb, bb)| bb * g[(1 + ja) * r + (1 + jb)]).sum::<f64>()).sum();
         g[0] - 2.0 * gy + gxx
     };
-    let rss = match e_row.is_none().then(rss_gram) {
+    let rss = match (e_row.is_none() && !ill).then(rss_gram) {
         Some(v) if v.is_finite() && v > 1e-6 * g[0] => v,
         _ => par::sum_chunks(pool, n, CHUNK, 1, |range, acc| {
             for i in range {
@@ -578,11 +640,25 @@ fn ols_fit_in_pool(sess: &mut Session, rows: &mut [f64], nx: usize, opts: &OlsEn
     let fill_row = |i: usize, a: &mut [f64]| {
         let row = &rows[i * r..(i + 1) * r];
         for (p, &j) in kept.iter().enumerate() {
-            a[p] = if bread_has_cons { row[1 + j] + xbar_kept[p] } else { row[1 + j] };
+            a[p] = if bread_has_cons && !net { row[1 + j] + xbar_kept[p] } else { row[1 + j] };
+        }
+        if let Some(b) = &basis {
+            b.turn(&mut a[..k]);
         }
         if bread_has_cons {
             a[k] = 1.0;
         }
+    };
+
+    let v_rounding = std::cell::Cell::new(0.0);
+    // The variance from the meat of the rows that `fill_row` gives, and the meat of the regressors as they are.
+    let sandwich = |meat: Vec<f64>| {
+        if !net {
+            return (vcov::sandwich(&bread, &meat, msize, 1.0), Some(meat));
+        }
+        let (v, rounding) = at_zero(vcov::sandwich(&bread_at_means, &meat, msize, 1.0));
+        v_rounding.set(if ill && basis.is_none() { vcov::sandwich_rounding(&bread_at_means, &meat, msize) } else { rounding });
+        (v, Some(meat_as_is(&meat, k, msize, means, basis.as_ref())))
     };
 
     let mut seen_obs = n;
@@ -597,8 +673,7 @@ fn ols_fit_in_pool(sess: &mut Session, rows: &mut [f64], nx: usize, opts: &OlsEn
                 fill_row(i, a);
                 w.robust_mult(i, res_e(i))
             });
-            let v = vcov::sandwich(&bread, &meat, msize, 1.0);
-            (v, Some(meat))
+            sandwich(meat)
         }
         EngineVce::Hc2 | EngineVce::Hc3 => {
             let hc3 = matches!(opts.vce, EngineVce::Hc3);
@@ -607,19 +682,24 @@ fn ols_fit_in_pool(sess: &mut Session, rows: &mut [f64], nx: usize, opts: &OlsEn
             let h_fe = vcov::to_row_order(&h_fe, row_order, pool)?;
             let fw = w.kind == WeightKind::Fweight;
             let meat = vcov::robust_meat(n, msize, pool, |i, a| {
-                let row = &rows[i * r..(i + 1) * r];
-                let q: f64 = kept.iter().enumerate().map(|(p, &ja)| {
-                    row[1 + ja] * kept.iter().enumerate().map(|(c, &jb)| inv_xx[p * k + c] * row[1 + jb]).sum::<f64>()
-                }).sum();
-                fill_row(i, a);
+                let q: f64 = if net {
+                    fill_row(i, a);
+                    (0..k).map(|p| a[p] * (0..k).map(|c| inner[p * k + c] * a[c]).sum::<f64>()).sum()
+                } else {
+                    let row = &rows[i * r..(i + 1) * r];
+                    let q = kept.iter().enumerate().map(|(p, &ja)| {
+                        row[1 + ja] * kept.iter().enumerate().map(|(c, &jb)| inv_xx[p * k + c] * row[1 + jb]).sum::<f64>()
+                    }).sum();
+                    fill_row(i, a);
+                    q
+                };
                 let wv_i = w.wv(i);
                 let hi = h_fe[i] + wv_i * q;
                 let s = res_e(i) * wv_i;
                 let tau = if fw { wv_i } else { 1.0 };
                 stata_vce::hc_mult(hc3, s, tau, hi)
             });
-            let v = vcov::sandwich(&bread, &meat, msize, 1.0);
-            (v, Some(meat))
+            sandwich(meat)
         }
         EngineVce::Cluster { per_subset_g_adj } => {
             if sess.clusters.is_empty() {
@@ -667,8 +747,7 @@ fn ols_fit_in_pool(sess: &mut Session, rows: &mut [f64], nx: usize, opts: &OlsEn
                         fill_row(i, a);
                         res_e(i) * w.wv(i)
                     })?;
-                    let v = vcov::sandwich(&bread, &meat, msize, 1.0);
-                    (v, Some(meat))
+                    sandwich(meat)
                 }
             } else if *per_subset_g_adj && dims[0].g <= 1 {
                 subset_counts.push((vec![1], dims[0].g));
@@ -686,8 +765,7 @@ fn ols_fit_in_pool(sess: &mut Session, rows: &mut [f64], nx: usize, opts: &OlsEn
                     res_e(i) * w.wv(i)
                 })?;
                 let meat = if scale == 1.0 { meat } else { meat.into_iter().map(|v| v * scale).collect() };
-                let v = vcov::sandwich(&bread, &meat, msize, 1.0);
-                (v, Some(meat))
+                sandwich(meat)
             }
         }
         EngineVce::NeweyWest { lag, time, delta, panel } => {
@@ -701,8 +779,7 @@ fn ols_fit_in_pool(sess: &mut Session, rows: &mut [f64], nx: usize, opts: &OlsEn
                 res_e(i) * w.wv(i)
             })?;
             seen_obs = seen;
-            let v = vcov::sandwich(&bread, &meat, msize, 1.0);
-            (v, Some(meat))
+            sandwich(meat)
         }
         EngineVce::DriscollKraay { lag, time_codes, n_periods } => {
             let t_ord = vcov::to_row_order(time_codes, row_order, pool)?;
@@ -714,8 +791,7 @@ fn ols_fit_in_pool(sess: &mut Session, rows: &mut [f64], nx: usize, opts: &OlsEn
             let c = hac::lag_cross_dense(&hsum, &pos, msize, (*lag).min(n_periods.saturating_sub(1)));
             let wts = hac::bartlett_weights(*lag);
             let meat = hac::hac_combine(&c, &wts[..c.len().min(wts.len())], msize);
-            let v = vcov::sandwich(&bread, &meat, msize, 1.0);
-            (v, Some(meat))
+            sandwich(meat)
         }
     };
 
@@ -762,6 +838,7 @@ fn ols_fit_in_pool(sess: &mut Session, rows: &mut [f64], nx: usize, opts: &OlsEn
         bread_has_cons,
         v_unscaled,
         meat_raw,
+        v_rounding: v_rounding.get(),
         n_clust,
         clust_counts,
         subset_counts,

@@ -366,6 +366,8 @@ pub(crate) fn solve_poisson(
     let mut subiter = 0usize;
     let (mut unsettled, mut waited) = (0.0f64, 0usize);
     let mut prev_halved = false;
+    let noise = std::cell::OnceCell::new();
+    let noise = || *noise.get_or_init(|| irls::deviance_noise(d, pool));
     let mut final_crhs = None;
     let mut x_fe_warm: Option<PooledF64> = None;
     let mut final_x_fe: Option<PooledF64> = None;
@@ -631,7 +633,8 @@ pub(crate) fn solve_poisson(
         }
         let mut cand_dev = irls::finish_deviance(upd.dev_sum + const_lny, n);
         let mut h = 0usize;
-        while h < 16 && (!upd.all_finite || !cand_dev.is_finite() || ((iter > 1 || dev.is_finite()) && cand_dev > dev + 1e-9 * dev.abs().max(1.0))) {
+        let higher = |cand: f64| (iter > 1 || dev.is_finite()) && cand > dev + 1e-9 * dev.abs().max(1.0) && cand > dev + noise();
+        while h < 16 && (!upd.all_finite || !cand_dev.is_finite() || higher(cand_dev)) {
             if let Some((pw, crhs_n)) = next_opt.take() {
                 recycle_prepared(pw);
                 recycle_crhs(crhs_n);
@@ -794,6 +797,9 @@ pub(crate) fn solve_poisson(
             prev_eps = eps;
             let denom = dev.min(old_dev).max(0.1);
             eps = delta.abs() / denom;
+            if iter >= irls::NOISE_ITER && eps >= c.tol && (old_dev - dev).abs() <= noise() {
+                eps = 0.0;
+            }
         } else if old_dev.is_finite() {
             let denom = dev.min(old_dev).max(0.1);
             init_eps1 = delta.abs() / denom;
@@ -828,7 +834,7 @@ pub(crate) fn solve_poisson(
                 // that need a regressor to separate. The rest of the fit judges them.
                 if let Some(v) = found.filter(|v| 4 * v.left <= v.found) {
                     candidates = separation::step_candidates(&d.y, eta, &eta_cand.0, 0.5, pool);
-                    verdict = Some(separation::Certified::Separated(v.separated, v.z));
+                    verdict = Some(separation::Certified::Separated(v.z));
                 } else if settled && (converged || s.gap(level)) {
                     let floor = if converged { (10.0 * s.max_pos).max(1e-5) } else { level };
                     candidates = separation::step_candidates(&d.y, eta, &eta_cand.0, floor, pool);
@@ -1471,9 +1477,10 @@ mod tests {
             x,
             cols: (0..k).collect(),
             sd_x: vec![1.0; k],
+            center: vec![0.0; k],
             off: None,
             tw: None,
-            pre_const_lny: None,
+            pre_const_lny: None, raw: None,
         };
         (terms, d)
     }

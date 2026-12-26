@@ -179,6 +179,7 @@ impl State {
                 normal: self.normal,
                 rows: &self.rows,
                 r: self.r,
+                gram: None,
                 design: &self.design,
                 resid: &self.resid,
                 w: w_rows.as_deref(),

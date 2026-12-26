@@ -7,11 +7,12 @@ use super::blocked::{self, Draws11, HeteroLanes, LANES};
 use super::weights::{ClusterDraws, draw_chunk, draw_one, fill_from_rng, hetero_chunk_rng, resolve_reps};
 use super::{
     BootMethod, BootType, Cells, ClusterConfig, Hypothesis, NonNestedPlan, StatType, WildBootResult, WildBootSpec, accumulate_dnn_groups, classify_non_nested,
-    compute_pvalue, invert_ci_search, invert_ci_wcu, path2_project_matrices, quad_inv_sym, sym_pinv, to_kept_u32,
+    compute_pvalue, invert_ci_search, invert_ci_wcu, path2_project_matrices, quad_inv_sym, sym_ginv, sym_pinv, to_kept_u32,
 };
 use crate::absorber::Absorber;
 use crate::api::Ctx;
 use crate::error::RfError;
+use crate::level_basis::in_level_bases;
 use crate::leverage::{FeCols, fe_hat};
 use crate::par::{self, CHUNK, Pool};
 use crate::session::Term;
@@ -172,6 +173,8 @@ pub(crate) fn linear_num_obs(beta: &[f64], hyp: &Hypothesis) -> (Vec<f64>, Optio
 
 /// Dispatches OLS wild bootstrap inference.
 pub(crate) fn run(input: OlsBootInput<'_>, absorber: Option<&mut dyn Absorber>, ctx: &Ctx, pool: &Pool) -> Result<WildBootResult, RfError> {
+    let terms = in_level_bases(input.terms, input.n, pool)?.terms;
+    let input = OlsBootInput { terms: &terms, ..input };
     input.spec.validate(input.hyp.q)?;
     if input.hyp.k != input.k {
         return Err(RfError::InvalidInput("wildboot: hypothesis column count does not match kept regressors".into()));
@@ -1171,7 +1174,7 @@ pub(crate) fn run_hetero(hi: HeteroInput<'_>, ctx: &Ctx, pool: &Pool) -> Result<
                     }
                 }
             });
-            FeProj::Dense { m_fe, g_pinv: sym_pinv(&g_fe, m_fe, 1e-10) }
+            FeProj::Dense { m_fe, g_pinv: sym_ginv(&g_fe, m_fe, 1e-10)? }
         } else {
             notes.push("warning: heteroskedastic wild bootstrap with large multi-term fixed effects approximates residual FE partial-out".into());
             FeProj::Approx
