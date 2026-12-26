@@ -64,8 +64,10 @@ observations when groups with a constant outcome are removed) are listed in `?bi
 Not implemented: `fixef.rm = "infinite_coef"`, the panel operators `l()`/`f()`/`d()`,
 `mvsw()`, the `.[]`/`..ctrl` formula macros, and variances given as functions or matrices.
 
-Installing from source needs Rust (cargo, rustc >= 1.85); the source tarball on the GitHub
+Installing from source needs Rust (cargo, rustc >= 1.89); the source tarball on the GitHub
 release page bundles every Rust dependency, so the build needs no network.
+On Windows it needs Rust 1.100 or older as long as Rtools has GNU ld before 2.44: with newer
+Rust such a build crashes R, so the installation stops and says what to do.
 
 The same core powers the Stata commands `fixreg`/`fixppml`/`fixlogit` and the Python package
 `fixreg`: see <https://github.com/leoliu0/fixreg>.

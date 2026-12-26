@@ -499,4 +499,30 @@ foreach v in robust "cluster id" {
 restore
 di as result "regressors equal in separated observations passed"
 
+* ---------------------------------------------------------------------------
+* a difference that is 0 but for rounding errors is omitted, as in reghdfe and ppmlhdfe
+* ---------------------------------------------------------------------------
+preserve
+clear
+set seed 11
+set obs 3000
+gen int id = ceil(_n / 10)
+gen double x = rnormal()
+gen double z = x + rnormal()
+gen double noise = cond(mod(_n, 20) == 0, 1e-17 * rnormal(), 0)
+gen y = rpoisson(exp(0.3 * x))
+gen byte d = runiform() < invlogit(0.3 * x)
+foreach m in "fixreg y x" "fixppml y x" "fixlogit d x" "fixreg y (x = z)" {
+	foreach fe in "absorb(id)" noabsorb {
+		`m', `fe' vce(cluster id)
+		local b = _b[x]
+		local se = _se[x]
+		`m' noise, `fe' vce(cluster id)
+		assert _b[noise] == 0 & _se[noise] == 0
+		assert reldif(_b[x], `b') < 1e-9 & reldif(_se[x], `se') < 1e-9
+	}
+}
+restore
+di as result "rounding errors as a regressor passed"
+
 di as result "test_edge passed"

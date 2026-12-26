@@ -411,3 +411,35 @@ fn explained_variables_are_omitted_at_every_mean() {
     }
     assert!(bad.is_empty(), "{} of them, such as\n{}", bad.len(), bad.iter().take(30).cloned().collect::<Vec<_>>().join("\n"));
 }
+
+/// A difference that should be 0 but for its rounding errors, as in reghdfe and ppmlhdfe. A variable in tiny units
+/// stays.
+#[test]
+fn rounding_errors_are_omitted_and_tiny_units_are_not() {
+    let d = data();
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs();
+    for kind in KINDS {
+        let c = columns(&d, kind);
+        for terms in TERMS {
+            for weights in [false, true] {
+                let run = |scale: f64, every: usize| {
+                    let mut c = c.clone();
+                    c.0[2].iter_mut().enumerate().for_each(|(i, v)| *v *= if i % every == 0 { scale } else { 0.0 });
+                    stata(&d, &c, kind, terms, &Vce::Robust, weights, 1e-10, false).unwrap()
+                };
+                let what = format!("{kind:?} {terms:?} weights {weights}");
+                let without = run(0.0, 1);
+                for scale in [1e-16, 1e-18, 1e-30] {
+                    let got = run(scale, 25);
+                    assert!(got.omitted[1] && !got.omitted[0], "{what} scale {scale:e}: {got:?}");
+                    assert!(close(got.b[0], without.b[0]) && close(got.v[0], without.v[0]), "{what} scale {scale:e}: {got:?}, not {without:?}");
+                }
+                let (good, got) = (run(1.0, 1), run(1e-11, 1));
+                let p = good.b.len();
+                assert!(!got.omitted.contains(&true), "{what}: {got:?}");
+                assert!((got.b[1] * 1e-11 - good.b[1]).abs() < 1e-7 * good.v[p + 1].sqrt(), "{what}: {got:?}, not {good:?}");
+                assert!((got.v[p + 1].sqrt() * 1e-11 / good.v[p + 1].sqrt() - 1.0).abs() < 1e-6, "{what}: {got:?}, not {good:?}");
+            }
+        }
+    }
+}

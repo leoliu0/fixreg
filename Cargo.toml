@@ -8,7 +8,7 @@ resolver = "3"
 edition = "2024"
 version = "0.6.4"
 # Minimum supported Rust version (edition 2024); the R package checks it in configure.
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT"
 authors = ["Leo Liu <auleo.liu@gmail.com>"]
 repository = "https://github.com/leoliu0/fixreg"

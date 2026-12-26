@@ -134,7 +134,7 @@ plotting and DiD helpers. `Felogit.bias_corr()` and `Felogit.get_apes()` follow 
 ## R
 
 ```r
-# Linux, or any R >= 4.2 with Rust (cargo, rustc >= 1.85) installed:
+# Linux, or any R >= 4.2 with Rust (cargo, rustc >= 1.89) installed:
 install.packages("https://github.com/leoliu0/fixreg/releases/download/v0.6.4/fixreg_0.6.4.tar.gz",
                  repos = NULL, type = "source")
 ```

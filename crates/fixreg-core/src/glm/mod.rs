@@ -120,12 +120,15 @@ impl GlmData {
 /// steps vanish ([`separation::LAST_STEP`]), which the caller's limit may not have in mind.
 const SEP_MAXITER: usize = 200;
 
-/// Rounding errors of the residual of a row whose outcome is fitted perfectly, as a share of 1 + |eta|.
-pub(crate) const PERFECT: f64 = 64.0 * f64::EPSILON;
+/// Largest residual of a row with the linear predictor `eta` that is only rounding, if those of all rows are. ppmlhdfe
+/// takes values within 1e-12 for 0.
+fn rounding(eta: f64) -> f64 {
+    (64.0 * f64::EPSILON * (1.0 + eta.abs())).max(1e-12)
+}
 
 /// Whether the weighted sum of squared residuals `rss` (weights with the sum `n`) is one of rounding errors only.
 pub(crate) fn fits_perfectly(rss: f64, n: f64, eta: &[f64]) -> bool {
-    let limit = |eta: f64| n * (PERFECT * (1.0 + eta)).powi(2);
+    let limit = |eta: f64| n * rounding(eta).powi(2);
     rss <= limit(1e3) && rss <= limit(eta.iter().fold(0.0, |m, e| e.abs().max(m)))
 }
 
@@ -1640,25 +1643,33 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
             _ => None,
         };
         let mut d = GlmData { family: fam, n: n0, y, k: nx, x, cols: (0..nx).collect(), sd_x, center: vec![0.0; nx], off: offset, tw, pre_const_lny, raw: None };
+        let mut status = vec![STATUS_OK; nx];
+        let squares = |j: usize| sums[2 + 2 * j + 1];
+        if g.collinear == GlmCollinear::Ppmlhdfe {
+            // Regressors that are 0 but for rounding errors; ppmlhdfe takes values within 1e-12 for 0.
+            let zero = |j: usize| squares(j) > 0.0 && squares(j) <= ols::ZERO_SS.max(1e-24 * nf) * d.sd_x[j] * d.sd_x[j];
+            let keep: Vec<usize> = (0..nx).filter(|&j| !zero(j)).collect();
+            if keep.len() < nx {
+                (0..nx).filter(|&j| zero(j)).for_each(|j| status[j] = STATUS_COLLINEAR);
+                keep_columns(&mut d, &keep, pool)?;
+            }
+        }
         if self.has_intercept() && has_const {
             // Means of more than 1e4 standard deviations.
-            let far = |j: &usize| {
-                let (sum, squares) = (sums[2 + 2 * j], sums[2 + 2 * j + 1]);
-                squares - sum * sum / nf <= 1e-8 * squares
-            };
-            center_columns(&mut d, &(0..nx).filter(far).collect::<Vec<_>>(), pool);
+            let far = |j: usize| squares(j) - sums[2 + 2 * j] * sums[2 + 2 * j] / nf <= 1e-8 * squares(j);
+            let far: Vec<usize> = (0..d.k).filter(|&c| far(d.cols[c])).collect();
+            center_columns(&mut d, &far, pool);
         }
-        let mut status = vec![STATUS_OK; nx];
         let defer_collinear = fam == Family::Poisson
             && g.separation.relu
             && self.sep_fe
-            && nx > 0
+            && d.k > 0
             && d.tw.is_none()
             && !d.is_centered()
             && !self.terms.is_empty()
-            && self.absorber.as_fe_solver_mut().is_some_and(|fe| fe.can_rule_out_separation(nx));
+            && self.absorber.as_fe_solver_mut().is_some_and(|fe| fe.can_rule_out_separation(d.k));
         let deferred_x_sumsq = if defer_collinear {
-            Some((0..nx).map(|j| sums[2 + 2 * j + 1] / (d.sd_x[j] * d.sd_x[j])).collect())
+            Some(d.cols.iter().zip(&d.sd_x).map(|(&j, sd)| squares(j) / (sd * sd)).collect())
         } else {
             // By the fixest and pyfixest rules the first IRLS iteration decides on collinearity. The separation
             // check needs columns of full rank and sees to that itself ([`Session::glm_separate`]).
@@ -1990,7 +2001,7 @@ fn scale_yx_minpos_chunk(yc: &mut [f64], xc: &mut [f64], inv_sd_y: f64, inv_sd_x
                 ctx.log(&format!("{{txt}}Converged in {iter} iterations and {subiter} HDFE sub-iterations (tol = {})", fmt_e(g.tol, 1)));
                 ctx.check()?;
                 // In a perfect fit, only the rounding of the linear predictor is left.
-                if !out.resid.is_empty() && out.resid.iter().zip(&eta).all(|(r, e)| r.abs() <= PERFECT * (1.0 + e.abs())) {
+                if !out.resid.is_empty() && out.resid.iter().zip(&eta).all(|(r, e)| r.abs() <= rounding(*e)) {
                     out.resid.fill(0.0);
                 }
                 let mut again = None;

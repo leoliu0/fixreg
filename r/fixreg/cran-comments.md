@@ -30,7 +30,7 @@ references single-threaded, as in the previous submission.
   `src/rust/vendor.tar.xz` (xz) and built offline (`cargo build --offline -j 2`), with
   `CARGO_HOME` inside the build directory, so nothing is downloaded or written to `~/.cargo`.
 * `configure` / `configure.win` look for `cargo` and `rustc` on the PATH and in `~/.cargo/bin`,
-  check rustc >= 1.85 and print installation instructions otherwise; the rustc and cargo
+  check rustc >= 1.89 and print installation instructions otherwise; the rustc and cargo
   versions are reported in the installation log before compilation.
 * The authors and licenses of every bundled crate are listed in `inst/AUTHORS`; they are
   credited in Authors@R as contributors and copyright holders.

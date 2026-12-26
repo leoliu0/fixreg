@@ -1,7 +1,7 @@
 #!/bin/sh
 # Checks for the Rust toolchain and writes src/Makevars.win from src/Makevars.win.in.
 
-MSRV="1.85.0"
+MSRV="1.89.0"
 
 export PATH="$PATH:$USERPROFILE/.cargo/bin"
 
@@ -37,5 +37,27 @@ else
   RUST_TARGET="x86_64-pc-windows-gnu"
 fi
 echo "fixreg: Rust target $RUST_TARGET"
+
+# From Rust 1.101 on, code for this target uses native thread-local storage (rust-lang/rust#159021). GNU ld before
+# 2.44 (Rtools 45 has 2.43) links it wrongly, and R would crash at the first model.
+LD_MIN="2.44"
+if [ "$RUST_TARGET" = x86_64-pc-windows-gnu ] && printf '1.101\n%s\n' "$version" | sort -t. -k1,1n -k2,2n -C; then
+  ld=$($cc -print-prog-name=ld 2>/dev/null)
+  ld_version=$("${ld:-ld}" --version 2>/dev/null | sed -n '1s/.* \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+  echo "fixreg: GNU ld ${ld_version:-of unknown version}"
+  if ! printf '%s\n%s\n' "$LD_MIN" "${ld_version:-0}" | sort -t. -k1,1n -k2,2n -C; then
+    cat <<EOF
+---------------------- THIS RUST DOES NOT WORK WITH RTOOLS ----------------------
+Libraries built with Rust 1.101 or later crash R when they are linked with GNU ld
+before $LD_MIN, the one in Rtools. Install the binary package of the release at
+  https://github.com/leoliu0/fixreg/releases
+or build with Rust 1.100: run
+  rustup toolchain install 1.100.1 --target x86_64-pc-windows-gnu
+set the environment variable RUSTUP_TOOLCHAIN to 1.100.1, and install fixreg again.
+---------------------------------------------------------------------------------
+EOF
+    exit 1
+  fi
+fi
 
 sed -e "s|@RUST_TARGET@|$RUST_TARGET|" src/Makevars.win.in > src/Makevars.win

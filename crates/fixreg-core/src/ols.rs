@@ -60,9 +60,16 @@ pub(crate) fn stage2_collinear_ordered(g: &[f64], r: usize, cols: &[usize], sd: 
     vcov::invsym(&standardized(g, r, cols, sd), cols.len(), COLLINEAR_TOL).1
 }
 
-/// The block `cols` of the r x r Gram `g`, entry (a,b) divided by sd_a*sd_b.
+/// Sum of squares of a regressor in units of its standard deviation (or of 1e-3, if that is larger) up to which
+/// Mata's `invsym`, and with it reghdfe, takes it for 0. Such regressors are the rounding errors of differences.
+pub(crate) const ZERO_SS: f64 = 1e-19;
+
+/// The block `cols` of the r x r Gram `g`, entry (a,b) divided by sd_a*sd_b; 0 for a regressor that is 0 up to
+/// [`ZERO_SS`].
 fn standardized(g: &[f64], r: usize, cols: &[usize], sd: &[f64]) -> Vec<f64> {
-    cols.iter().flat_map(|&a| cols.iter().map(move |&b| g[a * r + b] / (sd[a] * sd[b]))).collect()
+    let zero = |a: usize| g[a * r + a] <= ZERO_SS * sd[a] * sd[a];
+    let entry = |a: usize, b: usize| if zero(a) || zero(b) { 0.0 } else { g[a * r + b] / (sd[a] * sd[b]) };
+    cols.iter().flat_map(|&a| cols.iter().map(move |&b| entry(a, b))).collect()
 }
 
 /// Extracts the sub-block of a k x k matrix on `keep` (indices into 0..k).
