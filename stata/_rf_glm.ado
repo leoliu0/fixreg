@@ -1,4 +1,4 @@
-*! version 0.6.3  fixreg: estimation engine shared by fixppml (Poisson) and fixlogit (logit)
+*! version 0.6.4  fixreg: estimation engine shared by fixppml (Poisson) and fixlogit (logit)
 *! Syntax, messages and e() of fixppml mirror ppmlhdfe 2.3.3 (Correia, Guimaraes, Zylkin).
 *
 * Usage (from fixppml.ado / fixlogit.ado):  _rf_glm poisson|logit <command arguments>
@@ -772,7 +772,7 @@ program _rf_glm, eclass
 	}
 
 // --------------------------------------------------------------------------
-// tagsep(): the ReLU separation check alone; tag the separated observations and exit (ppmlhdfe)
+// tagsep(): the separation check alone; tag the separated observations and exit (ppmlhdfe)
 // --------------------------------------------------------------------------
 	if (`is_tagsep') {
 		* As ppmlhdfe, an existing variable of that exact name is replaced, unless the model uses it
@@ -806,11 +806,11 @@ program _rf_glm, eclass
 			capture drop `outvars'
 			exit `rc'
 		}
-		label variable `tagsep' "[fixppml: ReLU] Obs. is separated"
+		label variable `tagsep' "[fixppml: separation] Obs. is separated"
 		format %1.0f `tagsep'
 		if ("`zvarname'" != "") {
 			mata: _rf_prettify_z("`zvarname'", "`touse'")
-			label variable `zvarname' "[fixppml: ReLU] Certificate of separation"
+			label variable `zvarname' "[fixppml: separation] Certificate of separation"
 			format %10.2g `zvarname'
 		}
 		if (`verbose' > -1) {
@@ -819,7 +819,7 @@ program _rf_glm, eclass
 			di as text "(tagged {res}`nsep_s'{txt} separated observation`=cond(`nsep' == 1, "", "s")' in {res}`tagsep'{txt}" ///
 				`"`=cond("`zvarname'" != "", "; certificate of separation in {res}`zvarname'{txt}", "")')"'
 			if (scalar(__rf_separation_complete) == 0) {
-				di as err "warning: the ReLU separation check stopped before certifying its result; more observations may be separated"
+				di as err "warning: the separation check could not be completed; more observations may be separated"
 			}
 		}
 		c_local rf_tagsep 1
@@ -977,13 +977,9 @@ program _rf_glm, eclass
 	local post_clusters `clustervars'
 	if ("`vcetype'" == "dkraay") local post_clusters `tvar'
 	local post_ncl : word count `post_clusters'
-	local _rf_need_mata = (`post_ncl' > 1 | inlist("`vcetype'", "dkraay", "conley") | `hac')
-	* Stata posts a V that is not positive semidefinite only when the matrix was stored by Mata, as
-	* ppmlhdfe stores it; -matrix- or a plugin give "variance matrix is nonsymmetric or highly
-	* singular". Skip Mata on guaranteed-PSD VCEs with r(506) fallback.
-	if (`_rf_need_mata') {
-		mata: st_matrix(st_local("V"), st_matrix(st_local("V")))
-	}
+	* ppmlhdfe also stores V by Mata. Stata zeroes a V stored otherwise, without an error, if rounding
+	* errors make it not positive semidefinite, as with few clusters.
+	mata: st_matrix(st_local("V"), st_matrix(st_local("V")))
 	matrix colnames `b' = `colnames'
 	matrix colnames `V' = `colnames'
 	matrix rownames `V' = `colnames'
@@ -1000,24 +996,7 @@ program _rf_glm, eclass
 		local _rf_tmp : subinstr local _rf_fvchk "#" "", count(local _rf_gfv2)
 		local _rf_fvopt = cond(`_rf_gfv1' | `_rf_gfv2', "buildfvinfo", "")
 	}
-	if (`_rf_need_mata') {
-		ereturn post `b' `V', esample(`touse') `_rf_fvopt' depname(`depvar')
-	}
-	else {
-		tempname _rf_bsav _rf_Vsav
-		matrix `_rf_bsav' = `b'
-		matrix `_rf_Vsav' = `V'
-		capture ereturn post `b' `V', esample(`touse') `_rf_fvopt' depname(`depvar')
-		if (_rc == 506) {
-			mata: st_matrix(st_local("_rf_Vsav"), st_matrix(st_local("_rf_Vsav")))
-			ereturn post `_rf_bsav' `_rf_Vsav', esample(`touse') `_rf_fvopt' depname(`depvar')
-		}
-		else {
-			local _rf_erc = _rc
-			capture matrix drop `_rf_bsav' `_rf_Vsav'
-			if (`_rf_erc') exit `_rf_erc'
-		}
-	}
+	ereturn post `b' `V', esample(`touse') `_rf_fvopt' depname(`depvar')
 
 	local nsep = scalar(__rf_num_separated)
 	if ("`family'" == "poisson") {

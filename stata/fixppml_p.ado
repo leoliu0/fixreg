@@ -1,4 +1,4 @@
-*! version 0.6.3  fixppml: predict (port of ppmlhdfe_p.ado of ppmlhdfe 2.3.3, MIT, (c) Sergio Correia, Paulo Guimaraes, Thomas Zylkin)
+*! version 0.6.4  fixppml: predict (port of ppmlhdfe_p.ado of ppmlhdfe 2.3.3, MIT, (c) Sergio Correia, Paulo Guimaraes, Thomas Zylkin)
 program define fixppml_p
 	version 16
 	_assert "`e(cmd)'" == "fixppml"

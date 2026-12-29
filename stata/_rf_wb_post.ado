@@ -1,4 +1,4 @@
-*! version 0.6.3  fixreg: post wild bootstrap scalars, macros, CI matrix, and savet vector
+*! version 0.6.4  fixreg: post wild bootstrap scalars, macros, CI matrix, and savet vector
 program _rf_wb_post, eclass
 	version 16
 	syntax , Level(real) Method(string) Boottype(string) Weights(string) ///
