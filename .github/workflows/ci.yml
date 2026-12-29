@@ -36,9 +36,17 @@ jobs:
           key: ${{ matrix.os }}
 
       # fixreg-py is a Python extension module (no Rust tests; linking a test binary needs libpython).
-      # A round takes hours, so --no-fail-fast makes it run every test file.
+      # Without link-time optimization, which takes hours for these 30 programs. The library first: compiling it
+      # together with its unit tests takes 12 GB with Rust 1.101 (16 GB and more with link-time optimization, more than
+      # the Linux machines have). The plugin below is built as it ships.
       - name: Rust tests
-        run: cargo test --workspace --release --no-fail-fast --exclude fixreg-py
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --workspace --release --exclude fixreg-py
+          cargo test --workspace --release --no-fail-fast --exclude fixreg-py
 
       - name: Build plugin
         shell: bash

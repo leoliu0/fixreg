@@ -475,8 +475,8 @@ fn check_paths(what: &str, all: &[Problem]) {
     println!("{what}: {} problems, {} failures", all.len(), bad.len());
     println!("{} fits under the fixest conventions reported that they did not converge: {open:?}, {unsure} fits were not sure of the right sample", open.len());
     assert!(bad.is_empty(), "{} failures:\n{}", bad.len(), bad.join("\n"));
-    // With spread outcomes the same 19 on all three processor paths, and 320 (see above) where the last digits of the data or
-    // of the platform's `exp` and `ln` keep it from settling: room for a few more of that kind.
+    // With spread outcomes the same 19 on all three processor paths, and 320 (see above) where the last digits of the
+    // data or of the platform's `exp` and `ln` keep it from settling: room for a few more of that kind.
     assert!(16 * open.len() < all.len() + 16, "{} fits under the fixest conventions did not converge: {open:?}", open.len());
     assert!(10 * unsure < all.len(), "{unsure} fits on five paths were not sure of the right sample");
 }
