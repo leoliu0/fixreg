@@ -2,7 +2,7 @@
 * the job do-file that run.py writes before calling `do run_stata.do`:
 *   RF_DATA  .dta path               RF_VARS  variables to load
 *   RF_CMD   estimation command      RF_T     threads (set processors)
-*   RF_REPS  timed runs after the burn-in (1 if the burn-in exceeds 60 s)
+*   RF_REPS  timed runs after the burn-in (1 if the burn-in exceeds RF_SLOW seconds, default 60)
 *   RF_OUT   result file: one `RESULT {json}` line per run
 *   RF_PRE   optional command run once after loading (e.g. a version check)
 * Only the estimation call is timed (timer 1), on in-memory data, under -quietly-.
@@ -12,6 +12,7 @@ clear all
 set more off
 set linesize 255
 set processors $RF_T
+if "$RF_SLOW" == "" global RF_SLOW 60
 
 tempname fh
 file open `fh' using `"$RF_OUT"', write text replace
@@ -43,9 +44,11 @@ while `i' < `nrun' {
         continue, break
     }
     local coefs ""
+    local ses ""
     local nc 0
     capture matrix __b = e(b)
     if !_rc {
+        matrix __V = e(V)
         local names : colnames __b
         local j 0
         foreach nm of local names {
@@ -55,13 +58,15 @@ while `i' < `nrun' {
             local s = strtrim(strofreal(__b[1, `j'], "%24.16e"))
             local sep = cond(`nc' > 0, ",", "")
             local coefs `"`coefs'`sep'"`nm'":`s'"'
+            local s = strtrim(strofreal(sqrt(__V[`j', `j']), "%24.16e"))
+            local ses `"`ses'`sep'"`nm'":`s'"'
             local ++nc
         }
     }
     local nobs = e(N)
     if missing(`nobs') local nobs null
-    file write `fh' `"RESULT {"run":"`phase'","idx":`i',"ok":true,"time":`ts',"n_obs":`nobs',"coefs":{`coefs'}}"' _n
-    if `i' == 0 & `t' > 60 local nrun 2
+    file write `fh' `"RESULT {"run":"`phase'","idx":`i',"ok":true,"time":`ts',"n_obs":`nobs',"coefs":{`coefs'},"ses":{`ses'}}"' _n
+    if `i' == 0 & `t' > $RF_SLOW local nrun 2
     local ++i
 }
 file close `fh'

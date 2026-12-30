@@ -58,6 +58,33 @@ ppmlhdfe 2.3.3, xhdfe 2.28.1, fixest 0.14.2, pyfixest 0.60.0. Full tables:
 [`bench/RESULTS.md`](bench/RESULTS.md); method: [`bench/ENVIRONMENT.md`](bench/ENVIRONMENT.md);
 rerun with `cd bench && uv run python run.py --grid gate`.
 
+### Compared with `fereg`
+
+[`fereg`](https://github.com/johannes-schmieder/fereg) by Johannes Schmieder is another Stata package
+with a Rust plugin, for linear (`fereg`) and Poisson (`feppml`) models. Seconds per call on the same
+data, both packages with their default settings on the same processors:
+
+| Model | 1M, 1 thread | | 1M, 4 threads | | 10M, 4 threads | |
+|---|---:|---:|---:|---:|---:|---:|
+| | fixreg | fereg | fixreg | fereg | fixreg | fereg |
+| OLS, 1 regressor, 2 FEs | 0.014 | 0.093 | 0.005 | 0.053 | 0.063 | 0.691 |
+| OLS, 1 regressor, 3 FEs | 0.025 | 0.123 | 0.013 | 0.068 | 0.118 | 0.907 |
+| OLS, 10 regressors, 3 FEs | 0.071 | 0.335 | 0.027 | 0.196 | 0.333 | 2.36 |
+| OLS, 5 regressors, 3 FEs, clustered | 0.050 | 0.237 | 0.017 | 0.131 | 0.231 | 1.86 |
+| OLS, 1 regressor, 3 FEs, difficult | 0.135 | 0.444 | 0.041 | 0.278 | 0.132 | 8.35 |
+| OLS, 2 FEs and slopes by firm | 0.108 | 0.611 | 0.044 | 0.251 | 1.07 | 6.77 |
+| Poisson, 1 regressor, 2 FEs, robust | 0.140 | 1.23 | 0.067 | 0.755 | 0.989 | 11.1 |
+| Poisson, 1 regressor, 3 FEs, robust | 0.091 | 8.23 | 0.033 | 3.08 | 0.725 | 71.7 |
+| Poisson, 5 regressors, 3 FEs, robust | 0.200 | 14.1 | 0.067 | 4.10 | — | — |
+| Poisson, 1 regressor, 3 FEs, difficult, robust | 0.096 | 16.8 | 0.033 | 7.00 | — | — |
+
+fixreg is 3 to 63 times as fast in the linear models and 9 to 212 times in the Poisson models. Both
+use the same observations and agree to 3e-13 (coefficients) and 1e-7 (standard errors).
+
+M = million observations; — = not measured. Best of 5 timed runs after a warm-up, fixreg 0.6.4 and
+fereg 0.6.8, 30 December 2026, on four cores of a Ryzen 9 9950X3D2. Data and "difficult" as above. All
+runs: [`bench/results/fereg.csv`](bench/results/fereg.csv); rerun with `bench/run_fereg.py`.
+
 ## Stata
 
 ```stata
@@ -94,6 +121,10 @@ bias-corrected intervals (`estat bootstrap`). See `help fixreg`, `help fixppml` 
 ```sh
 pip install fixreg
 ```
+
+Up to version 0.5.1 this package was called `fereg`. Its functions have kept their names, so in older
+scripts it is enough to replace `import fereg` with `import fixreg`. The same goes for `library(fereg)`
+in R. The Stata package `fereg` by Johannes Schmieder is a different project.
 
 Wheels are provided for CPython 3.10–3.14 on Linux (x86-64, aarch64), macOS (Apple Silicon,
 Intel) and Windows (x86-64). Other platforms build from the source distribution, which needs
