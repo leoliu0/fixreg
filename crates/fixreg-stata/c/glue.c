@@ -93,11 +93,20 @@ static int rf_cpu_simd_level(void) {
     cached = lvl;
     return lvl;
 }
+#ifdef RF_TEST_ISA /* tests only: the same limit as `max_isa` in fixreg-core's par.rs */
+#include <stdlib.h>
+static int rf_max_isa(void) {
+    const char *isa = getenv("FIXREG_TEST_ISA");
+    return isa && !strcmp(isa, "plain") ? 0 : isa && !strcmp(isa, "avx2") ? 1 : 2;
+}
+#else
+#define rf_max_isa() 2
+#endif
 static int rf_has_avx2(void) {
-    return rf_cpu_simd_level() >= 1;
+    return rf_max_isa() >= 1 && rf_cpu_simd_level() >= 1;
 }
 static int rf_has_avx512(void) {
-    return rf_cpu_simd_level() >= 2;
+    return rf_max_isa() >= 2 && rf_cpu_simd_level() >= 2;
 }
 #else
 #define RF_HAVE_X86_AVX2 0

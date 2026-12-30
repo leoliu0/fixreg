@@ -187,6 +187,7 @@ Requires Rust (stable) and a C compiler.
 
 ```sh
 cargo test --workspace --exclude fixreg-py --release   # the Rust core and the Stata plugin crate
+scripts/test-paths.sh                                  # the same on each processor path: plain, AVX2, AVX-512 (Linux)
 scripts/build_plugin.sh        # builds the Stata plugin and copies it to stata/
 scripts/install_local.sh       # installs the ado files and plugin into your PERSONAL ado directory
 cd python && maturin develop --release                # the Python package (needs maturin)

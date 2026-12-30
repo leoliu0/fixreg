@@ -15,3 +15,8 @@ categories = ["science", "mathematics"]
 rayon.workspace = true
 faer.workspace = true
 approx-chol.workspace = true
+
+[features]
+# For tests only: the environment variable FIXREG_TEST_ISA (plain, avx2 or avx512) chooses the processor path
+# (`max_isa` in par.rs). No released build turns it on.
+test-isa = []

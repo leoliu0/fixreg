@@ -17,5 +17,9 @@ fixreg-core = { path = "../fixreg-core" }
 rayon.workspace = true
 faer.workspace = true
 
+[features]
+# For tests only, see fixreg-core.
+test-isa = ["fixreg-core/test-isa"]
+
 [build-dependencies]
 cc = "1"

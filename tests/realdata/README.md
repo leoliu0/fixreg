@@ -20,10 +20,19 @@ that both `fixppml` and `ppmlhdfe` get wrong still shows. A model it cannot sett
 cd <a folder on disk, not in git>
 python3 $REPO/tests/realdata/catalog.py catalog.jsonl <folders with .dta files>
 python3 $REPO/tests/realdata/harvest.py plan catalog.jsonl run1 --seed 1
-python3 $REPO/tests/realdata/harvest.py fit run1 fix --ado $REPO/stata     # then fix0, fix1 (needs the ISA switch), ref
+python3 $REPO/tests/realdata/harvest.py fit run1 fix --ado $REPO/stata     # then ref; fix0 and fix1: see below
 python3 $REPO/tests/realdata/referee.py run1 > run1/report.txt             # exit code 1 if anything is wrong
 python3 $REPO/tests/realdata/compare.py run1
 ```
+
+The arms `fix0` and `fix1` run the plain and the AVX2 code on a computer with AVX-512. They need a plugin with the
+test-only switch, in a folder of its own with the ado files of `stata/`:
+
+```sh
+cargo build --release -p fixreg-stata --features test-isa     # target/release/libfixreg_stata.so -> <folder>/fixreg.plugin
+```
+
+A plugin without the switch ignores the choice, and both arms then repeat `fix`.
 
 `plan ... --slopes 0.6` gives that share of the models with fixed effects slopes of a variable as well (`firm##c.x`),
 or slopes only. `--ado` needs the full path: Stata searches a relative one from the folder it works in.

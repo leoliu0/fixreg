@@ -152,10 +152,19 @@ loaddata collinear4
 check y x1 x2, noa tol(1e-10)
 loaddata collinear5
 check y x1 x2, noa tol(1e-10)
-* collinear6: x2 = x1 + e/18000; V is accurate only to ~1e-6 in any implementation and
-* ppmlhdfe reports a missing chi2 (rounding noise in its sweep)
+* collinear6: x2 = x1 + e/18000. ppmlhdfe's chi2 is missing, and its V changes with the number of
+* processors: off by about 1e-6 with 32, all 0 with 4 or fewer. So V and chi2 are compared with the
+* exact ones (Newton's method and the sandwich formula in 60-digit arithmetic).
 loaddata collinear6
-check y x1 x2, noa tol(1e-12) || vtol(1e-5) xs(chi2)
+check y x1 x2, noa tol(1e-12) || nov xs(chi2)
+matrix VX = (1146801.0016271135, -1146815.3261453473, 1.7213705258110553 \ ///
+	-1146815.3261453473, 1146829.6531267152, -1.7242712045548801 \ ///
+	1.7213705258110553, -1.7242712045548801, .0060946620732556432)
+mata: VX = st_matrix("VX"); SX = sqrt(diagonal(VX))
+mata: st_numscalar("dV", max(abs(st_matrix("e(V)") - VX) :/ (SX * SX')))
+di as text "collinear6: V off by " %9.1e dV ", chi2 by " %9.1e reldif(e(chi2), 1832.6480655121519)
+assert dV < 1e-6
+assert reldif(e(chi2), 1832.6480655121519) < 1e-6
 di as result "ppmlhdfe test-suite datasets passed"
 
 * ---------------------------------------------------------------------------

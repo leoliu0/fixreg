@@ -2013,43 +2013,13 @@ pub fn compact_split_glm_in_pool(
         ylny_lg: Option<(f64, f64)>,
     }
 
-    let has_avx512 = {
-        #[cfg(target_arch = "x86_64")]
-        {
-            std::arch::is_x86_feature_detected!("avx512f")
-                && std::arch::is_x86_feature_detected!("avx512dq")
-                && std::arch::is_x86_feature_detected!("avx512vl")
-                && std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            false
-        }
-    };
+    let has_avx2 = par::has_avx2_fma();
+    let has_avx512 = par::has_avx512() && has_avx2;
     let fast_ok = id_order && whole && is_poisson;
     let avx512_fast_yx = has_avx512 && fast_ok && nx == 1;
     let avx512_fast_r6 = has_avx512 && fast_ok && nx == 5;
-    let avx2_fast_yx = {
-        #[cfg(target_arch = "x86_64")]
-        {
-            !avx512_fast_yx && std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") && fast_ok && nx == 1
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            false
-        }
-    };
-    let avx2_fast_r6 = {
-        #[cfg(target_arch = "x86_64")]
-        {
-            !avx512_fast_r6 && std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") && fast_ok && nx == 5
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            false
-        }
-    };
+    let avx2_fast_yx = has_avx2 && !avx512_fast_yx && fast_ok && nx == 1;
+    let avx2_fast_r6 = has_avx2 && !avx512_fast_r6 && fast_ok && nx == 5;
 
     // On single-thread Zen 3, dual interleaved NT streams + scalar gap writes stall WC fill buffers;
     // normal WB stores are ~1.6x faster at T=1 and keep `yc` warm in L3 for separation checking.

@@ -8,7 +8,7 @@
 the dataset's own variables, chosen by their type and number of values. Besides the data as they are, some models
 use a random subsample (`sub`: many small groups) or the outcome's excess over its median (`exc`: many zeros).
 `fit` runs one Stata per dataset. Arm `fix` also refits each model on shuffled rows (`shuf`) and with rescaled
-regressors (`scal`); fix0 and fix1 use the plain and AVX2 code paths where the plugin has the ISA switch; `ref`
+regressors (`scal`); fix0 and fix1 use the plain and AVX2 code paths with a plugin built for it (README); `ref`
 runs ppmlhdfe, reghdfe, ivreghdfe and logit. The data are only read; copies of the variables used go to WORK.
 """
 
@@ -154,12 +154,12 @@ end
 """
 
 
-def command(m, j, name, shuffled=False, prefix="", ref=False):
+def command(m, j, name, ren={}, ref=False):
     y = f"_y{j}"
-    x = [prefix + v for v in m["x"]]
+    x = [ren.get(v, v) for v in m["x"]]
     rhs = " ".join(x)
     if m["kind"] == "iv":
-        rhs += f" ({' '.join(prefix + v for v in m['endog'])} = {' '.join(prefix + v for v in m['inst'])})"
+        rhs += f" ({' '.join(ren.get(v, v) for v in m['endog'])} = {' '.join(ren.get(v, v) for v in m['inst'])})"
     w = f" [{'pw' if m['kind'] == 'ppml' else 'aw'}={m['w']}]" if m.get("w") else ""
     if m["kind"] == "logit" and ref:
         fe = " ".join(f"i.{t}" if "#" not in t else "i._g" + str(j) + "_" + str(i) for i, t in enumerate(m["fe"]))
@@ -208,9 +208,9 @@ def dofile(d, arm, ado):
             t.append("ereturn clear")
             t += ["sort _u", f"capture {command(m, j, name)}", f"put {j} shuf `=_rc'", "sort _row"]
             allx = [*m["x"], *m.get("endog", []), *m.get("inst", [])]
-            t += [f"quietly gen double S_{v[:28]} = {v} * {s}" for v, s in zip(allx, [1024, 1 / 4096, 16, 1 / 64, 2, 1 / 8])]
-            if all(len(v) <= 28 for v in allx):
-                t += [f"capture {command(m, j, name, prefix='S_')}", f"put {j} scal `=_rc'"]
+            ren = {v: f"S_{i}_{v[:26]}" for i, v in enumerate(allx)}
+            t += [f"quietly gen double {ren[v]} = {v} * {s}" for v, s in zip(allx, [1024, 1 / 4096, 16, 1 / 64, 2, 1 / 8])]
+            t += [f"capture {command(m, j, name, ren=ren)}", f"put {j} scal `=_rc'"]
             t.append("capture drop S_*")
     t += ["file close R", "drop _u"] + (['quietly save "used.dta", replace'] if arm == "fix" else []) + ['display "@@ done"']
     return "\n".join(t) + "\n"
@@ -225,7 +225,7 @@ def fit(a):
         folder = Path(a.work, f"d{d['id']:04d}").resolve()
         folder.mkdir(exist_ok=True)
         (folder / f"{a.arm}.do").write_text(dofile(d, a.arm, a.ado))
-        env = dict(os.environ, **({"ISA": a.arm[3]} if a.arm in ("fix0", "fix1") else {}))
+        env = dict(os.environ, **({"FIXREG_TEST_ISA": {"fix0": "plain", "fix1": "avx2"}[a.arm]} if a.arm in ("fix0", "fix1") else {}))
         try:
             subprocess.run(["nice", "stata-mp", "-q", "-b", "do", f"{a.arm}.do"], cwd=folder, env=env, timeout=a.timeout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:

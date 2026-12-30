@@ -38,22 +38,33 @@ jobs:
       # fixreg-py is a Python extension module (no Rust tests; linking a test binary needs libpython).
       # Without link-time optimization, which takes hours for these 30 programs. The library first: compiling it
       # together with its unit tests takes 12 GB with Rust 1.101 (16 GB and more with link-time optimization, more than
-      # the Linux machines have). The plugin below is built as it ships.
+      # the Linux machines have). With `test-isa` one build runs the tests on every processor path (scripts/test-paths.sh);
+      # whether a Linux machine here has AVX-512 is luck. The plugin below is built as it ships, without that feature.
       - name: Rust tests
         shell: bash
         env:
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
-          cargo build --workspace --release --exclude fixreg-py
-          cargo test --workspace --release --no-fail-fast --exclude fixreg-py
+          cargo build --workspace --release --exclude fixreg-py --features test-isa
+          if [ "$RUNNER_OS" = Linux ]; then
+            cp target/release/libfixreg_stata.so target/test-isa.plugin
+            scripts/test-paths.sh
+          else
+            cargo test --workspace --release --no-fail-fast --exclude fixreg-py --features test-isa
+          fi
+
+      # With the settings of the tests, which have already built it.
+      - name: Expected mock-host results
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: cargo run --release -p fixreg-core --features test-isa --example mock_expected
 
       - name: Build plugin
         shell: bash
         run: scripts/build_plugin.sh
-
-      - name: Expected mock-host results
-        run: cargo run --release -p fixreg-core --example mock_expected
 
       - name: Exported symbols (Linux)
         if: runner.os == 'Linux'
@@ -64,6 +75,7 @@ jobs:
           grep -qx pginit target/exports.txt
           grep -qx stata_call target/exports.txt
           test "$(wc -l < target/exports.txt)" -eq 2
+          if grep -q FIXREG_TEST_ISA stata/fixreg.plugin; then echo "the plugin has the test-only switch"; exit 1; fi
 
       - name: fixreg.pkg lists every ado and help file (Linux)
         if: runner.os == 'Linux'
@@ -77,6 +89,15 @@ jobs:
         run: |
           cc -O2 -DSYSTEM=OPUNIX -Icrates/fixreg-stata/c tests/mockhost/mockhost.c -ldl -o target/mockhost
           target/mockhost stata/fixreg.plugin
+
+      - name: Mock host on every processor path (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for isa in plain avx2 avx512; do
+            echo "== $isa"
+            FIXREG_TEST_ISA=$isa target/mockhost target/test-isa.plugin
+          done
 
       - name: MSVC environment (Windows)
         if: runner.os == 'Windows'

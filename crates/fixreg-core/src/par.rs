@@ -483,11 +483,29 @@ pub fn alloc_vec<T: Clone>(n: usize, value: T) -> Result<Vec<T>, RfError> {
     Ok(v)
 }
 
+/// The highest instruction set that the checks below may report: 0 none, 1 AVX2, 2 AVX-512.
+#[cfg(all(target_arch = "x86_64", not(feature = "test-isa")))]
+const fn max_isa() -> u8 {
+    2
+}
+
+/// As above, but set by the environment variable `FIXREG_TEST_ISA`, so that one computer can test every path.
+/// Libraries with their own checks (faer) keep using what the processor has.
+#[cfg(all(target_arch = "x86_64", feature = "test-isa"))]
+fn max_isa() -> u8 {
+    match std::env::var("FIXREG_TEST_ISA").as_deref() {
+        Ok("plain") => 0,
+        Ok("avx2") => 1,
+        Ok("avx512") | Err(std::env::VarError::NotPresent) => 2,
+        other => panic!("FIXREG_TEST_ISA must be plain, avx2 or avx512, not {other:?}"),
+    }
+}
+
 /// Cached runtime check for AVX2 + FMA on x86-64 (`false` elsewhere). Constant across all threads
 /// of a process, so dispatching on it preserves bitwise thread-count invariance and keeps the
 /// binary portable to baseline `x86-64-v2` hosts.
 #[inline(always)]
-pub(crate) fn has_avx2_fma() -> bool {
+pub fn has_avx2_fma() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         static FLAG: AtomicU8 = AtomicU8::new(0);
@@ -495,7 +513,9 @@ pub(crate) fn has_avx2_fma() -> bool {
             2 => true,
             1 => false,
             _ => {
-                let ok = std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
+                let ok = max_isa() >= 1
+                    && std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma");
                 FLAG.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
                 ok
             }
@@ -509,7 +529,7 @@ pub(crate) fn has_avx2_fma() -> bool {
 
 /// Cached runtime check for AVX-512 (`avx512f + avx512dq + avx512vl`) on x86-64 (`false` elsewhere).
 #[inline(always)]
-pub(crate) fn has_avx512() -> bool {
+pub fn has_avx512() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         static FLAG: AtomicU8 = AtomicU8::new(0);
@@ -517,7 +537,8 @@ pub(crate) fn has_avx512() -> bool {
             2 => true,
             1 => false,
             _ => {
-                let ok = std::arch::is_x86_feature_detected!("avx512f")
+                let ok = max_isa() >= 2
+                    && std::arch::is_x86_feature_detected!("avx512f")
                     && std::arch::is_x86_feature_detected!("avx512dq")
                     && std::arch::is_x86_feature_detected!("avx512vl");
                 FLAG.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
@@ -1364,6 +1385,23 @@ mod tests {
         })
         .unwrap();
         assert_eq!(nt, 1);
+    }
+
+    /// A test run on a chosen path must not pass on another one, say because the processor lacks AVX-512.
+    #[cfg(feature = "test-isa")]
+    #[test]
+    fn the_chosen_isa_is_in_use() {
+        let isa = if has_avx512() {
+            "avx512"
+        } else if has_avx2_fma() {
+            "avx2"
+        } else {
+            "plain"
+        };
+        println!("processor path: {isa}");
+        if let Ok(chosen) = std::env::var("FIXREG_TEST_ISA") {
+            assert_eq!(isa, chosen);
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
