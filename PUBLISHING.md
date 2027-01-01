@@ -3,8 +3,8 @@
 One tag builds and publishes everything: the Stata `net install` tree (branch `gh-pages`), and a
 GitHub Release with the Stata zip, 25 Python wheels (CPython 3.10–3.14 × Linux x86-64/aarch64,
 macOS arm64/x86-64, Windows x64), the Python sdist, the R source tarball (Rust crates vendored)
-and R binaries for macOS arm64/x86-64 and Windows. PyPI is published too once it is enabled
-(below). The workflow is `.github/workflows/release.yml`.
+and R binaries for macOS arm64/x86-64 and Windows. The Python files go to PyPI too. The workflow is
+`.github/workflows/release.yml`.
 
 ## Every release
 
@@ -33,18 +33,12 @@ and R binaries for macOS arm64/x86-64 and Windows. PyPI is published too once it
 
    The `version` job fails the run early if the tag and any version string disagree.
 
-## Once: enable PyPI
+## PyPI
 
-1. At <https://pypi.org/manage/account/publishing/>, add a pending publisher (GitHub) with
-   project name `fixreg`, owner `leoliu0`, repository `fixreg`, workflow `release.yml`,
-   environment `pypi`. A pending publisher does not reserve the name, so do this shortly before
-   the tag.
-2. `gh variable set PYPI_PUBLISH --body true -R leoliu0/fixreg`
-
-Without the variable the `pypi` job is skipped and the rest of the release still runs. To publish
-an existing tag later, set the variable and run the release workflow on the tag ref with
-`dry_run=false` (this also repeats the gh-pages and GitHub Release steps). Then `pip install
-fixreg` works and the `--find-links` part of the README's install command can go.
+Done on 2027-01-01: the PyPI project `fixreg` accepts uploads from this repository's `release.yml` in the
+environment `pypi` (a "trusted publisher", set at <https://pypi.org/manage/project/fixreg/settings/publishing/>), and
+the repository variable `PYPI_PUBLISH` is `true`. Without the variable the `pypi` job is skipped and the
+rest of the release still runs. If only the upload failed, repeat it with `gh run rerun <run> --failed`.
 
 ## Once: enable r-universe
 

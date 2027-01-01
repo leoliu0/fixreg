@@ -19,7 +19,7 @@ Recorded 2026-10-11 (plan Phase 0.3). Every version below was read from the inst
 | ivreghdfe | 1.1.4 (29nov2025) | `~/ado/plus/i`; uses ivreg2 4.1.12 and ranktest 2.0.04 |
 | ppmlhdfe | 2.3.3 (02nov2025) | `~/ado/plus/p` |
 | xhdfe | 2.28.1 (29sep2026), CPU-only net-install plugin | `net install xhdfe, from("https://raw.githubusercontent.com/reisportela/xhdfe-xfe/gh-pages/stata") replace` |
-| fereg, feppml (Johannes Schmieder) | 0.6.8 (22nov2026), only in `run_fereg.py` | `net install fereg, from("https://raw.githubusercontent.com/johannes-schmieder/fereg/v0.6.8/")` into a folder of its own |
+| fereg, feppml (Johannes Schmieder) | 0.6.8 (22nov2026), only in `run_compare.py` | `net install fereg, from("https://raw.githubusercontent.com/johannes-schmieder/fereg/v0.6.8/")` into a folder of its own |
 | R | 4.6.1 | system |
 | fixest | 0.14.2 | CRAN, installed to user library `~/R/library` (`R_LIBS_USER` set in `~/.Renviron`) |
 | data.table | 1.18.6.1 | CRAN, same library |
@@ -44,7 +44,7 @@ Recorded 2026-10-12, both built from repository commit `888d8ec` (version 0.2.1;
 | reghdfe, ppmlhdfe, ivreghdfe | Stata MP only | Defaults: tol 1e-8; reghdfe `iterate()` default; ppmlhdfe `vce(robust)`; ivreghdfe `robust`. |
 | xhdfe | `numthreads(T)` plus `OMP_NUM_THREADS=T` | Checked: `e(threads_used)` = 16 for `numthreads(16)`. |
 | fixreg / fixppml / fixlogit | `threads(T)` | Commands are built by `run.py`. They are installed later by `scripts/install_local.sh`; until then they fail with r(199). |
-| fereg / feppml | `threads(T)`, `set processors T` | `run_fereg.py`, recorded 2026-12-30 with fixreg 0.6.4 as released. Both packages run with their defaults on four processors (`--cpus 8-11`); the best of 5 timed runs counts. Results in `results/fereg.csv`. |
+| fereg / feppml | `threads(T)`, `set processors T` | Only in `run_compare.py`. |
 | fixest | `setFixest_nthreads(T)`, `nthreads = T`, `setDTthreads(T)` | Data loaded with `data.table::fread`. Timed with `system.time()[["elapsed"]]`, which has 1 ms resolution. |
 | pyfixest MAP | `RAYON_NUM_THREADS=T`, set before import | `demeaner=pf.MapDemeaner()`: fixef_tol 1e-6, fixef_maxiter 10000, Rust backend. |
 | pyfixest LSMR | same | `demeaner=pf.LsmrDemeaner()`: `within` backend (CPU, float64), additive-Schwarz preconditioner, atol = btol = 1e-8, fixef_maxiter 1000. |
@@ -54,6 +54,23 @@ Recorded 2026-10-12, both built from repository commit `888d8ec` (version 0.2.1;
 - `run.py` sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `RAYON_NUM_THREADS` and `NUMBA_NUM_THREADS` to T for every subprocess.
 - In the AKM groups G2/G3, fixest (`fixef.iter`) and pyfixest (`fixef_maxiter`) get 10000. This matches upstream `benchmark_akm_sweep.py`, which uses `build_standard_feols_benchmarkers(fixef_maxiter=10000)`.
 - Every other solver setting is the tool's default.
+
+## The comparison in the README (`run_compare.py`)
+
+`run.py` made the large grid in `RESULTS.md` in October 2026, on 16 threads and on 1. `run_compare.py` makes the
+table in the README: all packages on the same data, processors and number of threads, fixreg 0.6.4 as released.
+
+- Recorded 2027-01-01 with the versions listed above, on an AMD Ryzen 9 9950X3D2 (16 cores).
+- Four threads, every program kept on the same four cores (`--cpus 8-11`), because the computer was in use.
+- One untimed fit, then 5 timed ones (1 if the untimed fit took more than 10 s). The best time counts.
+- The Stata packages come from separate copies (`--fixreg`, `--fereg`, `--plus`), so no other version is on the ado path.
+- All packages agree on the coefficients to 1e-8 or better, except in the two models with difficult data: there fixest
+  and pyfixest MAP, which stop earlier by default (tolerance 1e-6), differ by up to 4e-6. pyfixest MAP does not converge in
+  the difficult Poisson model. Standard errors were recorded for the Stata packages only: they agree to 1e-7, and those of
+  ppmlhdfe in the difficult Poisson model to 1e-5. In logit, pyfixest and the Python package also
+  count the 8,710 observations of individuals whose outcome is always 1; they do not affect the coefficients.
+- Results: `results/compare.csv`. Its rows with 1 thread and with 10 million observations are fixreg against fereg
+  only, from 2026-12-30.
 
 ## xhdfe options (from `help xhdfe`, 2.28.1)
 

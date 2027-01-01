@@ -13,6 +13,7 @@ kv <- commandArgs(trailingOnly = TRUE)
 args <- setNames(sub("^[^=]*=", "", kv), sub("=.*$", "", kv))
 threads <- as.integer(args[["threads"]])
 reps <- as.integer(args[["reps"]])
+slow <- if (is.na(args["slow"])) 60 else as.numeric(args[["slow"]])  # one timed run if the burn-in takes longer
 setFixest_nthreads(threads)
 setDTthreads(threads)
 
@@ -60,6 +61,6 @@ while (i < nrun) {
   }
   cat(sprintf('RESULT {"run":"%s","idx":%d,"ok":true,"time":%s,"n_obs":%d,"coefs":%s}\n',
               phase, i, num(t), nobs(fit), json_coefs(coef(fit))))
-  if (i == 0 && t > 60) nrun <- 2
+  if (i == 0 && t > slow) nrun <- 2
   i <- i + 1
 }

@@ -63,7 +63,7 @@ def main() -> None:
         coefs = {str(k): float(v) for k, v in coef.items() if math.isfinite(v)}
         rec = {"run": phase, "idx": i, "ok": True, "time": t, "n_obs": int(fit._N), "coefs": coefs}
         print("RESULT " + json.dumps(rec), flush=True)
-        if i == 0 and t > 60:
+        if i == 0 and t > float(args.get("slow", 60)):
             nrun = 2
         i += 1
 
