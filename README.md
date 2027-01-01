@@ -39,6 +39,7 @@ coefficients agree across packages, and the standard errors across the Stata pac
 
 - **fixreg** is the Stata command here. The Python package takes 0.01 to 0.2 seconds on these
   models. The R package was not timed here.
+- **fereg** is the Stata package [`fereg`](https://github.com/johannes-schmieder/fereg) by Johannes Schmieder.
 - **reghdfe** includes `ivreghdfe` (IV) and `ppmlhdfe` (Poisson). For pyfixest, the faster of its two
   solvers counts. — means that the package has no such model.
 - **Difficult** data have fixed effects that iterative solvers need many steps for.
@@ -100,12 +101,6 @@ etable(m, iv, p)
 ```
 
 More: [R README](r/fixreg/README.md).
-
-## The old name
-
-Up to version 0.5.1 this project was called `fereg`. In older Python and R scripts it is enough to
-replace `fereg` with `fixreg`. The Stata package
-[`fereg`](https://github.com/johannes-schmieder/fereg) by Johannes Schmieder is a different project.
 
 ## Build from source
 
